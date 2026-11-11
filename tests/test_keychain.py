@@ -1,5 +1,8 @@
 """
 Tests for dayvault.keychain
+
+All tests that touch Keychain use a mock keyring backend to prevent
+wiping real production credentials stored in macOS Keychain.
 """
 
 import pytest
@@ -27,19 +30,32 @@ def test_mask_secret():
 
 
 def test_store_and_retrieve_credentials():
-    test_id = 98765432
-    test_hash = "abcdef0123456789abcdef0123456789"
+    """Test store/retrieve/clear using a mock keyring to avoid touching real Keychain."""
+    fake_store = {}
 
-    try:
+    def mock_set(service, account, password):
+        fake_store[(service, account)] = password
+
+    def mock_get(service, account):
+        return fake_store.get((service, account))
+
+    def mock_delete(service, account):
+        fake_store.pop((service, account), None)
+
+    with patch("dayvault.keychain.keyring.set_password", side_effect=mock_set), \
+         patch("dayvault.keychain.keyring.get_password", side_effect=mock_get), \
+         patch("dayvault.keychain.keyring.delete_password", side_effect=mock_delete):
+
+        test_id = 98765432
+        test_hash = "abcdef0123456789abcdef0123456789"
+
         store_credentials(test_id, test_hash)
         assert get_stored_api_id() == test_id
         assert get_stored_api_hash() == test_hash
-    finally:
-        clear_credentials()
 
-    # After clear
-    assert get_stored_api_id() is None
-    assert get_stored_api_hash() is None
+        clear_credentials()
+        assert get_stored_api_id() is None
+        assert get_stored_api_hash() is None
 
 
 def test_store_invalid_credentials():
@@ -54,17 +70,27 @@ def test_store_invalid_credentials():
 
 
 def test_get_telegram_credentials_no_prompt_when_missing():
-    clear_credentials()
-    with pytest.raises(KeychainError, match="not found in macOS Keychain"):
-        get_telegram_credentials(prompt_if_missing=False)
+    """Ensure KeychainError is raised when credentials absent and prompting disabled."""
+    with patch("dayvault.keychain.keyring.get_password", return_value=None):
+        with pytest.raises(KeychainError, match="not found in macOS Keychain"):
+            get_telegram_credentials(prompt_if_missing=False)
 
 
 def test_prompt_credentials_privately_mock():
-    with patch("getpass.getpass") as mock_getpass:
+    """Test the interactive credential prompt with mocked getpass and keyring."""
+    fake_store = {}
+
+    def mock_set(service, account, password):
+        fake_store[(service, account)] = password
+
+    def mock_get(service, account):
+        return fake_store.get((service, account))
+
+    with patch("dayvault.keychain.keyring.get_password", side_effect=mock_get), \
+         patch("dayvault.keychain.keyring.set_password", side_effect=mock_set), \
+         patch("getpass.getpass") as mock_getpass:
         mock_getpass.side_effect = ["12345678", "abcdef0123456789abcdef0123456789"]
-        try:
-            api_id, api_hash = get_telegram_credentials(prompt_if_missing=True)
-            assert api_id == 12345678
-            assert api_hash == "abcdef0123456789abcdef0123456789"
-        finally:
-            clear_credentials()
+
+        api_id, api_hash = get_telegram_credentials(prompt_if_missing=True)
+        assert api_id == 12345678
+        assert api_hash == "abcdef0123456789abcdef0123456789"
