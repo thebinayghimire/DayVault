@@ -1,2 +1,4 @@
 telethon>=1.36.0
 keyring>=24.0.0
+osxphotos>=0.70.0
+

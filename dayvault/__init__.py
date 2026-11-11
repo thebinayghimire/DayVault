@@ -17,6 +17,14 @@ from dayvault.client import (
     DayVaultTelegramClient,
     MediaUploadBlockedError,
 )
+from dayvault.photos import (
+    ApplePhotosManager,
+    compute_sha256,
+)
+from dayvault.sample_media import (
+    run_discovery_and_export_test,
+    generate_sample_mp4_video,
+)
 
 __version__ = "0.1.0"
 __all__ = [
@@ -29,4 +37,8 @@ __all__ = [
     "audit_session_permissions",
     "DayVaultTelegramClient",
     "MediaUploadBlockedError",
+    "ApplePhotosManager",
+    "compute_sha256",
+    "run_discovery_and_export_test",
+    "generate_sample_mp4_video",
 ]
