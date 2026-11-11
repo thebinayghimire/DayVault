@@ -109,6 +109,35 @@ def _convert_heic_to_jpeg(heic_path: Path, dest_dir: Path) -> Path:
     return preview_path
 
 
+def _extract_telegram_media_metadata(msg) -> Tuple[Optional[str], Optional[int], str]:
+    """Extract (file_id, file_size, delivered_type) from a Telethon Message."""
+    tg_file_id = None
+    tg_file_size = None
+    delivered_type = "unknown"
+
+    if msg and msg.media:
+        if isinstance(msg.media, MessageMediaPhoto) and msg.media.photo:
+            delivered_type = "photo_preview"
+            tg_file_id = str(msg.media.photo.id)
+            for sz in reversed(msg.media.photo.sizes or []):
+                if isinstance(sz, PhotoSize):
+                    tg_file_size = sz.size
+                    break
+                elif isinstance(sz, PhotoSizeProgressive) and sz.sizes:
+                    tg_file_size = sz.sizes[-1]
+                    break
+        elif isinstance(msg.media, MessageMediaDocument) and msg.media.document:
+            tg_file_id = str(msg.media.document.id)
+            tg_file_size = msg.media.document.size
+            has_video_attr = any(
+                isinstance(a, DocumentAttributeVideo)
+                for a in (msg.media.document.attributes or [])
+            )
+            delivered_type = "video_preview" if has_video_attr else "document"
+
+    return tg_file_id, tg_file_size, delivered_type
+
+
 class UploadSession:
     """
     A controlled, single-asset upload session.
@@ -234,6 +263,46 @@ class UploadSession:
         }
         return preview
 
+    def record_pending(self) -> int:
+        """Record the pending upload in SQLite tracker before transmission."""
+        if not self.exported_path or not os.path.exists(self.exported_path):
+            raise FileNotFoundError(f"Exported file not found: {self.exported_path}")
+        is_video = bool(self.photo_info.ismovie)
+        ext = Path(self.photo_info.original_filename).suffix.upper().lstrip(".")
+        self.row_id = self.tracker.record_upload(
+            uuid=self.photo_info.uuid,
+            original_filename=self.photo_info.original_filename,
+            media_type="video" if is_video else "photo",
+            format=ext,
+            capture_date=self.photo_info.date.isoformat() if self.photo_info.date else None,
+            original_filesize=os.path.getsize(self.exported_path),
+            source_sha256=self.source_sha256,
+            exported_path=self.exported_path,
+            upload_mode=self.upload_mode,
+            status="pending",
+        )
+        return self.row_id
+
+    def record_delivery(self, msg, converted: bool) -> Dict[str, Any]:
+        """Store Telegram delivery metadata from an already-sent Message."""
+        self.telegram_message = msg
+        tg_file_id, tg_file_size, delivered_type = _extract_telegram_media_metadata(msg)
+        self.tracker.update_telegram_delivery(
+            row_id=self.row_id,
+            telegram_message_id=msg.id,
+            telegram_file_id=tg_file_id,
+            telegram_file_size=tg_file_size,
+        )
+        return {
+            "telegram_message_id": msg.id,
+            "telegram_file_id": tg_file_id,
+            "telegram_file_size": tg_file_size,
+            "grouped_id": getattr(msg, "grouped_id", None),
+            "delivered_type": delivered_type,
+            "converted_for_preview": converted,
+            "delivered": True,
+        }
+
     async def upload_to_telegram(
         self,
         client: DayVaultTelegramClient,
@@ -247,7 +316,6 @@ class UploadSession:
 
         upload_target, converted = self._prepare_upload_target()
         is_video = bool(self.photo_info.ismovie)
-        ext = Path(self.photo_info.original_filename).suffix.upper().lstrip(".")
 
         if not caption:
             date_str = self.photo_info.date.strftime("%Y-%m-%d %H:%M") if self.photo_info.date else "N/A"
@@ -259,21 +327,8 @@ class UploadSession:
                 f"Orig SHA-256: {self.source_sha256[:16]}..."
             )
 
-        # Record pending upload in tracker
-        self.row_id = self.tracker.record_upload(
-            uuid=self.photo_info.uuid,
-            original_filename=self.photo_info.original_filename,
-            media_type="video" if is_video else "photo",
-            format=ext,
-            capture_date=self.photo_info.date.isoformat() if self.photo_info.date else None,
-            original_filesize=os.path.getsize(self.exported_path),
-            source_sha256=self.source_sha256,
-            exported_path=self.exported_path,
-            upload_mode=self.upload_mode,
-            status="pending",
-        )
+        self.record_pending()
 
-        # Upload via Telethon
         if self.upload_mode == "document":
             msg = await client.client.send_file(
                 "me",
@@ -283,7 +338,6 @@ class UploadSession:
                 attributes=[DocumentAttributeFilename(self.photo_info.original_filename)],
             )
         else:
-            # Preview default way
             msg = await client.client.send_file(
                 "me",
                 upload_target,
@@ -292,50 +346,7 @@ class UploadSession:
                 supports_streaming=is_video,
             )
 
-        self.telegram_message = msg
-
-        # Extract Telegram file metadata (Photo or Document)
-        tg_file_id = None
-        tg_file_size = None
-        delivered_type = "unknown"
-
-        if msg.media:
-            if isinstance(msg.media, MessageMediaPhoto) and msg.media.photo:
-                delivered_type = "photo_preview"
-                tg_file_id = str(msg.media.photo.id)
-                # Largest photo size entry holds Telegram's stored byte size
-                for sz in reversed(msg.media.photo.sizes or []):
-                    if isinstance(sz, PhotoSize):
-                        tg_file_size = sz.size
-                        break
-                    elif isinstance(sz, PhotoSizeProgressive) and sz.sizes:
-                        tg_file_size = sz.sizes[-1]
-                        break
-            elif isinstance(msg.media, MessageMediaDocument) and msg.media.document:
-                tg_file_id = str(msg.media.document.id)
-                tg_file_size = msg.media.document.size
-                has_video_attr = any(
-                    isinstance(a, DocumentAttributeVideo)
-                    for a in (msg.media.document.attributes or [])
-                )
-                delivered_type = "video_preview" if has_video_attr else "document"
-
-        # Update tracker with delivery details
-        self.tracker.update_telegram_delivery(
-            row_id=self.row_id,
-            telegram_message_id=msg.id,
-            telegram_file_id=tg_file_id,
-            telegram_file_size=tg_file_size,
-        )
-
-        return {
-            "telegram_message_id": msg.id,
-            "telegram_file_id": tg_file_id,
-            "telegram_file_size": tg_file_size,
-            "delivered_type": delivered_type,
-            "converted_for_preview": converted,
-            "delivered": True,
-        }
+        return self.record_delivery(msg, converted)
 
     async def verify_integrity(
         self,
@@ -426,3 +437,100 @@ class UploadSession:
         if self.row_id:
             return self.tracker.get_upload(self.row_id)
         return None
+
+
+class BatchUploadSession:
+    """
+    Controlled grouped-album upload session for uploading multiple assets (up to 10)
+    together in Telegram's default inline preview gallery format.
+    """
+
+    MAX_ALBUM_SIZE = 10
+
+    def __init__(
+        self,
+        photo_infos: list,
+        tracker: Optional[UploadTracker] = None,
+        staging_dir: Optional[Path] = None,
+        keep_temp: bool = True,
+        upload_mode: str = "preview",
+    ):
+        if not photo_infos:
+            raise ValueError("BatchUploadSession requires at least one asset.")
+        if len(photo_infos) > self.MAX_ALBUM_SIZE:
+            raise ValueError(
+                f"Telegram grouped albums support at most {self.MAX_ALBUM_SIZE} items per batch; "
+                f"got {len(photo_infos)}."
+            )
+        self.tracker = tracker or UploadTracker()
+        self.upload_mode = upload_mode
+        self.keep_temp = keep_temp
+        self.sessions = [
+            UploadSession(
+                photo_info=p,
+                tracker=self.tracker,
+                staging_dir=staging_dir,
+                keep_temp=keep_temp,
+                upload_mode=upload_mode,
+            )
+            for p in photo_infos
+        ]
+
+    def prepare_all(self) -> list[Dict[str, Any]]:
+        """Export originals and prepare preview upload targets for every asset in the batch."""
+        previews = []
+        for s in self.sessions:
+            previews.append(s.dry_run_preview())
+        return previews
+
+    async def upload_album(
+        self,
+        client: DayVaultTelegramClient,
+        album_caption: Optional[str] = None,
+    ) -> list[Dict[str, Any]]:
+        """
+        Upload all prepared items at once as a single Telegram grouped media album.
+        """
+        targets = []
+        converted_flags = []
+        for s in self.sessions:
+            if not s.exported_path or not os.path.exists(s.exported_path):
+                s.export_original()
+            target, converted = s._prepare_upload_target()
+            s.record_pending()
+            targets.append(target)
+            converted_flags.append(converted)
+
+        if album_caption is None:
+            names = ", ".join(s.photo_info.original_filename for s in self.sessions)
+            album_caption = f"📸 DayVault Album ({len(self.sessions)} items, {self.upload_mode})\n{names}"
+
+        # Put album caption on the first item only so Telegram displays it neatly under the album grid
+        captions = [album_caption] + [""] * (len(targets) - 1)
+
+        messages = await client.client.send_file(
+            "me",
+            targets,
+            caption=captions,
+            force_document=(self.upload_mode == "document"),
+        )
+        if not isinstance(messages, list):
+            messages = [messages]
+
+        if len(messages) != len(self.sessions):
+            raise RuntimeError(
+                f"Expected {len(self.sessions)} delivered album messages, got {len(messages)}."
+            )
+
+        deliveries = []
+        for s, msg, conv in zip(self.sessions, messages, converted_flags):
+            deliveries.append(s.record_delivery(msg, conv))
+        return deliveries
+
+    async def verify_all(self, client: DayVaultTelegramClient) -> list[Dict[str, Any]]:
+        """Inspect and verify all delivered album messages against their sources."""
+        verifications = []
+        for s in self.sessions:
+            verifications.append(await s.verify_integrity(client))
+        return verifications
+

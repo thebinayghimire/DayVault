@@ -10,7 +10,7 @@ import pytest
 from telethon.tl.types import MessageMediaPhoto, PhotoSize
 
 from dayvault.tracker import UploadTracker
-from dayvault.uploader import UploadSession
+from dayvault.uploader import UploadSession, BatchUploadSession
 
 
 def test_tracker_records_and_migrates(tmp_path):
@@ -179,5 +179,84 @@ async def test_upload_session_preview_upload_and_verify_mocked(tmp_path):
         assert verification["delivered_as_photo_preview"] is True
         assert verification["status"] == "verified_preview"
         assert verification["recompression_detected"] is True
+
+    tracker.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_upload_session_album(tmp_path):
+    from PIL import Image
+    from dayvault.photos import compute_sha256
+
+    staging = tmp_path / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    photos = []
+    export_returns = []
+    mock_msgs = []
+
+    for i in range(5):
+        p_file = staging / f"img_{i}.jpg"
+        Image.new("RGB", (120, 120), color=(i * 40, 100, 150)).save(p_file, "JPEG")
+        sha = compute_sha256(p_file)
+
+        mp = MagicMock()
+        mp.uuid = f"UUID-BATCH-{i}"
+        mp.original_filename = f"img_{i}.jpg"
+        mp.ismovie = False
+        mp.isphoto = True
+        mp.path = str(p_file)
+        mp.date = datetime.datetime(2026, 10, 27, 12, i, 0)
+        photos.append(mp)
+
+        export_returns.append({
+            "exported_path": str(p_file),
+            "filesize_bytes": p_file.stat().st_size,
+            "source_sha256": sha,
+            "checksum_verified": True,
+        })
+
+        psz = MagicMock(spec=PhotoSize)
+        psz.size = 500 + i
+        tg_photo = MagicMock()
+        tg_photo.id = 9000 + i
+        tg_photo.sizes = [psz]
+        media = MagicMock(spec=MessageMediaPhoto)
+        media.photo = tg_photo
+        msg = MagicMock()
+        msg.id = 50000 + i
+        msg.grouped_id = 7777777
+        msg.media = media
+        mock_msgs.append(msg)
+
+    mock_client = MagicMock()
+    mock_client.client = AsyncMock()
+    mock_client.client.send_file.return_value = mock_msgs
+
+    def fake_download(message, file):
+        Image.new("RGB", (120, 120), color="white").save(file, "JPEG", quality=85)
+        return file
+
+    mock_client.client.download_media.side_effect = fake_download
+    tracker = UploadTracker(db_path=tmp_path / "batch_db.sqlite")
+
+    with patch("dayvault.uploader.ApplePhotosManager") as mock_mgr_cls:
+        mock_mgr_cls.return_value.export_original_asset.side_effect = export_returns
+        batch = BatchUploadSession(
+            photo_infos=photos,
+            tracker=tracker,
+            staging_dir=staging,
+            upload_mode="preview",
+        )
+        batch.prepare_all()
+        deliveries = await batch.upload_album(mock_client)
+
+        assert len(deliveries) == 5
+        assert all(d["grouped_id"] == 7777777 for d in deliveries)
+        assert mock_client.client.send_file.call_args.kwargs["force_document"] is False
+
+        verifications = await batch.verify_all(mock_client)
+        assert len(verifications) == 5
+        assert all(v["delivered_as_photo_preview"] for v in verifications)
+        assert len(tracker.get_all_uploads(status="verified_preview")) == 5
 
     tracker.close()
