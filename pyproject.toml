@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dayvault"
+version = "0.1.0"
+description = "Secure DayVault Telegram storage and backup manager"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "telethon>=1.36.0",
+    "keyring>=24.0.0",
+]
+
+[project.scripts]
+dayvault = "dayvault.cli:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+

@@ -1,0 +1,36 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Telethon session and authentication files
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+.dayvault/
+sessions/
+
+# Virtual environment
+.venv/
+env/
+venv/
+ENV/
+
+# Secrets and environment variables
+.env
+*.key
+*.pem
+credentials.json
+
+# Logs
+*.log
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Build / packaging
+dist/
+build/
+*.egg-info/
