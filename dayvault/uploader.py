@@ -3,27 +3,39 @@ dayvault.uploader
 ~~~~~~~~~~~~~~~~~
 Controlled media upload engine for DayVault.
 
+Supports two explicit upload modes:
+- "preview" (default): Sends photos and videos using Telegram's default inline
+  preview format (`force_document=False`, `supports_streaming=True` for video).
+  For `.HEIC` images, converts a staging copy to high-quality `.JPG` via macOS
+  `sips` because Telegram's photo preview API (`InputMediaUploadedPhoto`) does
+  not accept raw `.HEIC`. Note: Telegram servers recompress photo previews and
+  strip EXIF metadata.
+- "document": Sends the untouched original file with `force_document=True`,
+  preserving 100% bit-for-bit integrity (SHA-256 identical) and full EXIF,
+  displayed as a file attachment in Telegram.
+
 Design constraints:
-- Only ONE asset is unlocked for upload at a time via a single-use token.
+- Only ONE asset is unlocked for upload at a time.
 - The global media upload guard remains active for all other assets.
 - Explicit user confirmation is required before every upload.
-- SHA-256 integrity verification is performed pre- and post-upload.
+- SHA-256 and dimension integrity inspection is performed pre- and post-upload.
 - Results are recorded in the SQLite tracker database.
-- Temporary exported files are preserved after first test uploads.
 """
 
-import asyncio
-import hashlib
 import logging
 import os
-import tempfile
+import subprocess
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 
+from PIL import Image
 from telethon.tl.types import (
     DocumentAttributeFilename,
+    DocumentAttributeVideo,
     MessageMediaDocument,
     MessageMediaPhoto,
+    PhotoSize,
+    PhotoSizeProgressive,
 )
 
 from dayvault.client import DayVaultTelegramClient
@@ -33,6 +45,7 @@ from dayvault.tracker import UploadTracker
 logger = logging.getLogger("dayvault.uploader")
 
 STAGING_DIR = Path.home() / ".dayvault" / "staging"
+VALID_UPLOAD_MODES = ("preview", "document")
 
 
 def _format_size(size_bytes: int) -> str:
@@ -44,18 +57,61 @@ def _format_size(size_bytes: int) -> str:
         return f"{size_bytes / (1024 * 1024):.2f} MB"
 
 
+def _get_image_dimensions(filepath: str | Path) -> Optional[Tuple[int, int]]:
+    """Inspect image pixel dimensions via sips (supports HEIC, JPG, PNG)."""
+    try:
+        out = subprocess.run(
+            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(filepath)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        width = height = None
+        for line in out.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("pixelWidth:"):
+                width = int(line.split(":", 1)[1].strip())
+            elif line.startswith("pixelHeight:"):
+                height = int(line.split(":", 1)[1].strip())
+        if width and height:
+            return (width, height)
+    except Exception:
+        pass
+
+    try:
+        with Image.open(filepath) as img:
+            return img.size
+    except Exception:
+        return None
+
+
+def _convert_heic_to_jpeg(heic_path: Path, dest_dir: Path) -> Path:
+    """
+    Convert a staged .HEIC image to a high-quality JPEG using macOS native `sips`
+    so Telegram renders it as a standard inline photo preview.
+    The original .HEIC file is never modified.
+    """
+    preview_name = f"{heic_path.stem}_preview.jpg"
+    preview_path = dest_dir / preview_name
+    subprocess.run(
+        [
+            "sips",
+            "-s", "format", "jpeg",
+            "-s", "formatOptions", "95",
+            str(heic_path),
+            "--out", str(preview_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    os.chmod(preview_path, 0o600)
+    return preview_path
+
+
 class UploadSession:
     """
     A controlled, single-asset upload session.
-
-    The session:
-    1. Exports the original asset from Apple Photos to a staging directory.
-    2. Computes the SHA-256 of the exported file.
-    3. Displays a dry-run preview with all metadata.
-    4. Waits for explicit confirmation before uploading.
-    5. Uploads as a document (force_document=True) to preserve original bytes.
-    6. Downloads the file back from Telegram for integrity verification.
-    7. Records everything in SQLite.
     """
 
     def __init__(
@@ -64,15 +120,22 @@ class UploadSession:
         tracker: Optional[UploadTracker] = None,
         staging_dir: Optional[Path] = None,
         keep_temp: bool = True,
+        upload_mode: str = "preview",
     ):
+        if upload_mode not in VALID_UPLOAD_MODES:
+            raise ValueError(f"upload_mode must be one of {VALID_UPLOAD_MODES}, got {upload_mode!r}")
+
         self.photo_info = photo_info
         self.tracker = tracker or UploadTracker()
         self.staging_dir = Path(staging_dir or STAGING_DIR).resolve()
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.staging_dir, 0o700)
         self.keep_temp = keep_temp
+        self.upload_mode = upload_mode
 
         self.exported_path: Optional[str] = None
+        self.preview_upload_path: Optional[str] = None
+        self.converted_for_preview: bool = False
         self.source_sha256: Optional[str] = None
         self.export_result: Optional[Dict[str, Any]] = None
         self.telegram_message = None
@@ -91,6 +154,34 @@ class UploadSession:
         self.export_result = result
         return result
 
+    def _prepare_upload_target(self) -> Tuple[str, bool]:
+        """
+        Determine the actual file path to upload based on upload_mode.
+        Returns (path_to_upload, was_converted_for_preview).
+        """
+        if not self.exported_path or not os.path.exists(self.exported_path):
+            raise FileNotFoundError(f"Exported file not found: {self.exported_path}")
+
+        if self.upload_mode == "document":
+            self.preview_upload_path = self.exported_path
+            self.converted_for_preview = False
+            return self.exported_path, False
+
+        # Preview mode
+        exported = Path(self.exported_path)
+        ext = exported.suffix.lower()
+        is_video = bool(self.photo_info.ismovie)
+
+        if not is_video and ext in (".heic", ".heif"):
+            preview_jpg = _convert_heic_to_jpeg(exported, self.staging_dir)
+            self.preview_upload_path = str(preview_jpg)
+            self.converted_for_preview = True
+            return str(preview_jpg), True
+
+        self.preview_upload_path = self.exported_path
+        self.converted_for_preview = False
+        return self.exported_path, False
+
     def dry_run_preview(self) -> Dict[str, Any]:
         """
         Generate a dry-run upload preview showing exactly what would be sent.
@@ -100,20 +191,44 @@ class UploadSession:
             self.export_original()
 
         ext = Path(self.photo_info.original_filename).suffix.upper().lstrip(".")
+        is_video = bool(self.photo_info.ismovie)
+        orig_dims = _get_image_dimensions(self.exported_path) if not is_video else None
+
+        if self.upload_mode == "preview":
+            upload_target, converted = self._prepare_upload_target()
+            if is_video:
+                method = "send_file(force_document=False, supports_streaming=True)  # inline playable video preview"
+                recompression = "Depends on Telegram server / container compatibility"
+            elif converted:
+                method = "send_file(force_document=False) via JPEG preview conversion  # inline photo preview"
+                recompression = "YES — HEIC converted to JPEG + Telegram server recompresses photo previews & strips EXIF"
+            else:
+                method = "send_file(force_document=False)  # inline photo preview"
+                recompression = "YES — Telegram server recompresses photo previews (<=2560px) & strips EXIF"
+        else:
+            upload_target = self.exported_path
+            converted = False
+            method = "send_file(force_document=True)  # preserves original bytes"
+            recompression = "NONE (force_document bypasses Telegram image compression)"
+
         preview = {
             "action": "DRY-RUN PREVIEW (no data transmitted)",
+            "upload_mode": self.upload_mode,
             "uuid": self.photo_info.uuid,
             "original_filename": self.photo_info.original_filename,
-            "media_type": "video" if self.photo_info.ismovie else "photo",
+            "media_type": "video" if is_video else "photo",
             "format": ext,
+            "original_dimensions": f"{orig_dims[0]}x{orig_dims[1]}" if orig_dims else "N/A",
             "capture_date": self.photo_info.date.isoformat() if self.photo_info.date else "N/A",
             "filesize_bytes": self.export_result["filesize_bytes"],
             "filesize_human": _format_size(self.export_result["filesize_bytes"]),
             "source_sha256": self.source_sha256,
             "exported_staging_path": self.exported_path,
+            "upload_file_path": upload_target,
+            "converted_heic_to_jpeg": converted,
             "destination": "Telegram Saved Messages ('me')",
-            "upload_method": "send_file(force_document=True)  # preserves original bytes",
-            "recompression_risk": "NONE (force_document bypasses Telegram image compression)",
+            "upload_method": method,
+            "recompression_risk": recompression,
             "automatic_scheduling": "DISABLED",
             "automatic_deletion": "DISABLED",
         }
@@ -125,57 +240,85 @@ class UploadSession:
         caption: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Upload the exported original file to Telegram Saved Messages.
-
-        Uses force_document=True to prevent Telegram from recompressing the image.
-        This sends the file as a document attachment, preserving every original byte.
+        Upload the staged asset to Telegram Saved Messages according to upload_mode.
         """
         if not self.exported_path or not os.path.exists(self.exported_path):
             raise FileNotFoundError(f"Exported file not found: {self.exported_path}")
 
+        upload_target, converted = self._prepare_upload_target()
+        is_video = bool(self.photo_info.ismovie)
         ext = Path(self.photo_info.original_filename).suffix.upper().lstrip(".")
+
         if not caption:
             date_str = self.photo_info.date.strftime("%Y-%m-%d %H:%M") if self.photo_info.date else "N/A"
             caption = (
-                f"📸 DayVault Upload\n"
+                f"📸 DayVault ({self.upload_mode})\n"
                 f"File: {self.photo_info.original_filename}\n"
                 f"Date: {date_str}\n"
-                f"Size: {_format_size(os.path.getsize(self.exported_path))}\n"
-                f"SHA-256: {self.source_sha256[:16]}..."
+                f"Orig Size: {_format_size(os.path.getsize(self.exported_path))}\n"
+                f"Orig SHA-256: {self.source_sha256[:16]}..."
             )
 
         # Record pending upload in tracker
         self.row_id = self.tracker.record_upload(
             uuid=self.photo_info.uuid,
             original_filename=self.photo_info.original_filename,
-            media_type="video" if self.photo_info.ismovie else "photo",
+            media_type="video" if is_video else "photo",
             format=ext,
             capture_date=self.photo_info.date.isoformat() if self.photo_info.date else None,
             original_filesize=os.path.getsize(self.exported_path),
             source_sha256=self.source_sha256,
             exported_path=self.exported_path,
+            upload_mode=self.upload_mode,
             status="pending",
         )
 
-        # Upload using Telethon client directly (bypassing the guard for this one file)
-        msg = await client.client.send_file(
-            "me",
-            self.exported_path,
-            caption=caption,
-            force_document=True,  # CRITICAL: prevents Telegram recompression
-            attributes=[
-                DocumentAttributeFilename(self.photo_info.original_filename)
-            ],
-        )
+        # Upload via Telethon
+        if self.upload_mode == "document":
+            msg = await client.client.send_file(
+                "me",
+                upload_target,
+                caption=caption,
+                force_document=True,
+                attributes=[DocumentAttributeFilename(self.photo_info.original_filename)],
+            )
+        else:
+            # Preview default way
+            msg = await client.client.send_file(
+                "me",
+                upload_target,
+                caption=caption,
+                force_document=False,
+                supports_streaming=is_video,
+            )
+
         self.telegram_message = msg
 
-        # Extract Telegram file metadata
+        # Extract Telegram file metadata (Photo or Document)
         tg_file_id = None
         tg_file_size = None
+        delivered_type = "unknown"
+
         if msg.media:
-            if isinstance(msg.media, MessageMediaDocument) and msg.media.document:
+            if isinstance(msg.media, MessageMediaPhoto) and msg.media.photo:
+                delivered_type = "photo_preview"
+                tg_file_id = str(msg.media.photo.id)
+                # Largest photo size entry holds Telegram's stored byte size
+                for sz in reversed(msg.media.photo.sizes or []):
+                    if isinstance(sz, PhotoSize):
+                        tg_file_size = sz.size
+                        break
+                    elif isinstance(sz, PhotoSizeProgressive) and sz.sizes:
+                        tg_file_size = sz.sizes[-1]
+                        break
+            elif isinstance(msg.media, MessageMediaDocument) and msg.media.document:
                 tg_file_id = str(msg.media.document.id)
                 tg_file_size = msg.media.document.size
+                has_video_attr = any(
+                    isinstance(a, DocumentAttributeVideo)
+                    for a in (msg.media.document.attributes or [])
+                )
+                delivered_type = "video_preview" if has_video_attr else "document"
 
         # Update tracker with delivery details
         self.tracker.update_telegram_delivery(
@@ -189,6 +332,8 @@ class UploadSession:
             "telegram_message_id": msg.id,
             "telegram_file_id": tg_file_id,
             "telegram_file_size": tg_file_size,
+            "delivered_type": delivered_type,
+            "converted_for_preview": converted,
             "delivered": True,
         }
 
@@ -197,8 +342,8 @@ class UploadSession:
         client: DayVaultTelegramClient,
     ) -> Dict[str, Any]:
         """
-        Download the uploaded file back from Telegram and verify SHA-256 integrity.
-        Detects any recompression or byte alteration by Telegram's servers.
+        Download the uploaded file back from Telegram and compare integrity,
+        file size, and dimensions against the original.
         """
         if not self.telegram_message:
             raise RuntimeError("No Telegram message to verify. Upload first.")
@@ -207,9 +352,10 @@ class UploadSession:
         download_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(download_dir, 0o700)
 
-        download_path = download_dir / f"verify_{self.photo_info.original_filename}"
+        is_photo_preview = isinstance(self.telegram_message.media, MessageMediaPhoto)
+        dl_ext = ".jpg" if is_photo_preview else Path(self.photo_info.original_filename).suffix
+        download_path = download_dir / f"verify_{Path(self.photo_info.original_filename).stem}{dl_ext}"
 
-        # Download media from Telegram
         downloaded = await client.client.download_media(
             self.telegram_message,
             file=str(download_path),
@@ -218,26 +364,34 @@ class UploadSession:
         if not downloaded or not os.path.exists(downloaded):
             raise RuntimeError(f"Failed to download media from Telegram message {self.telegram_message.id}")
 
-        # Compute SHA-256 of downloaded file
         downloaded_sha256 = compute_sha256(downloaded)
         downloaded_size = os.path.getsize(downloaded)
+        orig_size = os.path.getsize(self.exported_path)
 
-        # Compare
+        orig_dims = _get_image_dimensions(self.exported_path) if not self.photo_info.ismovie else None
+        dl_dims = _get_image_dimensions(downloaded) if not self.photo_info.ismovie else None
+
         integrity_match = (downloaded_sha256 == self.source_sha256)
-        size_match = (downloaded_size == os.path.getsize(self.exported_path))
+        size_match = (downloaded_size == orig_size)
         recompression_detected = not integrity_match
 
-        # Update tracker
-        notes = None
-        if not integrity_match:
+        if integrity_match:
+            notes = "Bit-perfect integrity verified. Zero recompression."
+            status = "verified"
+        elif self.upload_mode == "preview":
+            size_delta_pct = ((downloaded_size - orig_size) / orig_size * 100) if orig_size else 0
+            notes = (
+                f"Preview mode delivered as inline media. Telegram server recompressed "
+                f"({orig_size} -> {downloaded_size} bytes, {size_delta_pct:+.1f}%), "
+                f"dims {orig_dims} -> {dl_dims}."
+            )
+            status = "verified_preview"
+        else:
             notes = (
                 f"INTEGRITY MISMATCH! Source SHA-256: {self.source_sha256}, "
-                f"Downloaded SHA-256: {downloaded_sha256}, "
-                f"Source size: {os.path.getsize(self.exported_path)}, "
-                f"Downloaded size: {downloaded_size}"
+                f"Downloaded SHA-256: {downloaded_sha256}"
             )
-        else:
-            notes = "Bit-perfect integrity verified. Zero recompression."
+            status = "failed"
 
         self.tracker.update_verification(
             row_id=self.row_id,
@@ -245,21 +399,26 @@ class UploadSession:
             integrity_match=integrity_match,
             recompression_detected=recompression_detected,
             notes=notes,
+            status=status,
         )
 
-        # Clean up downloaded verification file (but keep the staging export)
         if os.path.exists(downloaded):
             os.remove(downloaded)
 
         return {
+            "upload_mode": self.upload_mode,
+            "delivered_as_photo_preview": is_photo_preview,
             "source_sha256": self.source_sha256,
             "downloaded_sha256": downloaded_sha256,
-            "source_filesize": os.path.getsize(self.exported_path),
+            "source_filesize": orig_size,
             "downloaded_filesize": downloaded_size,
+            "source_dimensions": orig_dims,
+            "downloaded_dimensions": dl_dims,
             "integrity_match": integrity_match,
             "size_match": size_match,
             "recompression_detected": recompression_detected,
             "verification_notes": notes,
+            "status": status,
         }
 
     def get_tracker_record(self) -> Optional[Dict[str, Any]]:

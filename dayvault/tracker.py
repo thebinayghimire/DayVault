@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS uploads (
     original_filename     TEXT NOT NULL,
     media_type            TEXT NOT NULL,  -- 'photo' or 'video'
     format                TEXT,           -- file extension (HEIC, JPG, PNG, MOV, MP4)
+    upload_mode           TEXT NOT NULL DEFAULT 'preview', -- 'preview' or 'document'
     capture_date          TEXT,           -- ISO 8601 from Apple Photos
     original_filesize     INTEGER NOT NULL,
     source_sha256         TEXT NOT NULL,
@@ -37,7 +38,7 @@ CREATE TABLE IF NOT EXISTS uploads (
     recompression_detected BOOLEAN,       -- True if Telegram altered the file
     upload_timestamp      TEXT NOT NULL,   -- ISO 8601 upload time
     verification_timestamp TEXT,
-    status                TEXT NOT NULL DEFAULT 'pending',  -- pending, uploaded, verified, failed
+    status                TEXT NOT NULL DEFAULT 'pending',  -- pending, uploaded, verified, verified_preview, failed
     notes                 TEXT,
     UNIQUE(uuid, telegram_message_id)
 );
@@ -65,6 +66,7 @@ class UploadTracker:
 
         # Create tables
         self.conn.executescript(CREATE_UPLOADS_TABLE + CREATE_INDEX)
+        self._migrate_schema()
         self.conn.commit()
 
         # Enforce restrictive permissions on database file
@@ -72,6 +74,14 @@ class UploadTracker:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
+
+    def _migrate_schema(self) -> None:
+        """Ensure backward compatibility for existing databases."""
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(uploads)").fetchall()}
+        if "upload_mode" not in cols:
+            self.conn.execute(
+                "ALTER TABLE uploads ADD COLUMN upload_mode TEXT NOT NULL DEFAULT 'document'"
+            )
 
     def record_upload(
         self,
@@ -86,6 +96,7 @@ class UploadTracker:
         telegram_message_id: Optional[int] = None,
         telegram_file_id: Optional[str] = None,
         telegram_file_size: Optional[int] = None,
+        upload_mode: str = "preview",
         status: str = "pending",
         notes: Optional[str] = None,
     ) -> int:
@@ -93,13 +104,13 @@ class UploadTracker:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         cursor = self.conn.execute(
             """INSERT INTO uploads (
-                uuid, original_filename, media_type, format, capture_date,
+                uuid, original_filename, media_type, format, upload_mode, capture_date,
                 original_filesize, source_sha256, exported_path,
                 telegram_message_id, telegram_file_id, telegram_file_size,
                 upload_timestamp, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                uuid, original_filename, media_type, format, capture_date,
+                uuid, original_filename, media_type, format, upload_mode, capture_date,
                 original_filesize, source_sha256, exported_path,
                 telegram_message_id, telegram_file_id, telegram_file_size,
                 now, status, notes,
@@ -134,10 +145,11 @@ class UploadTracker:
         integrity_match: bool,
         recompression_detected: bool,
         notes: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> None:
         """Update a record with post-upload integrity verification results."""
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        status = "verified" if integrity_match else "failed"
+        resolved_status = status or ("verified" if integrity_match else "failed")
         self.conn.execute(
             """UPDATE uploads SET
                 downloaded_sha256 = ?,
@@ -147,7 +159,7 @@ class UploadTracker:
                 status = ?,
                 notes = COALESCE(?, notes)
             WHERE id = ?""",
-            (downloaded_sha256, integrity_match, recompression_detected, now, status, notes, row_id),
+            (downloaded_sha256, integrity_match, recompression_detected, now, resolved_status, notes, row_id),
         )
         self.conn.commit()
 

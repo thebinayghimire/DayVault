@@ -58,6 +58,7 @@ def list_recent_photos(count: int = 15) -> List[Dict[str, Any]]:
 async def run_single_upload_test(
     photo_info: osxphotos.PhotoInfo,
     keep_temp: bool = True,
+    upload_mode: str = "preview",
 ) -> Dict[str, Any]:
     """
     Execute a single-asset upload test:
@@ -72,6 +73,7 @@ async def run_single_upload_test(
         photo_info=photo_info,
         tracker=tracker,
         keep_temp=keep_temp,
+        upload_mode=upload_mode,
     )
 
     # Step 1: Export and preview
