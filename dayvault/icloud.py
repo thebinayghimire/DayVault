@@ -333,12 +333,13 @@ class ICloudZeroStorageUploader:
         item: ICloudMediaItem,
         client: DayVaultTelegramClient,
         caption: Optional[str] = None,
+        include_caption: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute the zero-storage upload lifecycle:
         1. Stream asset from iCloud to transient file.
         2. Compute SHA-256.
-        3. Upload to Telegram Saved Messages.
+        3. Upload to Telegram Saved Messages (clean media by default, no caption text unless requested).
         4. Record in SQLite tracker.
         5. GUARANTEED: Delete transient file in finally block.
         """
@@ -369,9 +370,12 @@ class ICloudZeroStorageUploader:
                     upload_target = preview_converted_path
                     converted = True
 
-            if not caption:
+            final_caption: Optional[str] = None
+            if caption is not None:
+                final_caption = caption if caption.strip() else None
+            elif include_caption:
                 date_str = item.created.strftime("%Y-%m-%d %H:%M") if item.created else "N/A"
-                caption = (
+                final_caption = (
                     f"☁️ DayVault iCloud Stream ({self.upload_mode})\n"
                     f"File: {item.filename}\n"
                     f"Date: {date_str}\n"
@@ -400,7 +404,7 @@ class ICloudZeroStorageUploader:
                 msg = await client.client.send_file(
                     "me",
                     upload_target,
-                    caption=caption,
+                    caption=final_caption,
                     force_document=True,
                     attributes=[DocumentAttributeFilename(item.filename)],
                 )
@@ -408,7 +412,7 @@ class ICloudZeroStorageUploader:
                 msg = await client.client.send_file(
                     "me",
                     upload_target,
-                    caption=caption,
+                    caption=final_caption,
                     force_document=False,
                     supports_streaming=item.is_video,
                 )

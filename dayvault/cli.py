@@ -306,7 +306,11 @@ def cmd_icloud_stream(args):
         await client.connect()
         try:
             for item in items:
-                res = await uploader.stream_and_upload(item, client)
+                res = await uploader.stream_and_upload(
+                    item,
+                    client,
+                    include_caption=getattr(args, "include_caption", False),
+                )
                 if res.get("status") == "skipped":
                     print(f"[SKIPPED] {item.filename} (already uploaded)")
                 else:
@@ -386,6 +390,7 @@ def main():
     parser_is.add_argument("--filename", help="Target specific filename (e.g. IMG_2255.MOV)")
     parser_is.add_argument("--limit", type=int, default=1, help="Number of items to stream (default: 1)")
     parser_is.add_argument("--mode", choices=["preview", "document"], default="preview", help="Upload mode (default: preview)")
+    parser_is.add_argument("--include-caption", action="store_true", help="Include text caption with metadata in Telegram message")
     parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")
     parser_is.add_argument("-y", "--yes", action="store_true", help="Confirm upload without interactive prompt")
     parser_is.set_defaults(func=cmd_icloud_stream)
