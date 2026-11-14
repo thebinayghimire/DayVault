@@ -17,6 +17,7 @@ from dayvault.keychain import (
     mask_secret,
     prompt_credentials_privately,
     clear_credentials,
+    clear_apple_credentials,
 )
 from dayvault.photos import ApplePhotosManager
 from dayvault.sample_media import run_discovery_and_export_test
@@ -215,6 +216,10 @@ def cmd_photos_export_test(args):
 
 def cmd_icloud_auth(args):
     """Authenticate with Apple iCloud Photos and store session securely."""
+    if getattr(args, "reset", False):
+        clear_apple_credentials()
+        print("Cleared stored Apple ID credentials from Keychain.", file=sys.stderr)
+
     mgr = ICloudPhotosManager(apple_id=args.apple_id)
     try:
         mgr.authenticate(interactive=True)
@@ -224,7 +229,16 @@ def cmd_icloud_auth(args):
         print("\nAuthentication aborted by user.", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
-        print(f"\niCloud Authentication Failed: {e}", file=sys.stderr)
+        err_msg = str(e)
+        if "Invalid email/password" in err_msg:
+            clear_apple_credentials()
+            print("\n[!] Invalid Apple ID or Password. Credentials have been removed from Keychain so you can retry cleanly.", file=sys.stderr)
+            print("Tip: If you have Advanced Data Protection enabled, ensure 'Access iCloud Data on the Web' is enabled in your Apple Account settings.", file=sys.stderr)
+        elif "503" in err_msg:
+            print("\n[!] Apple servers temporarily throttled the request (503 Service Temporarily Unavailable).", file=sys.stderr)
+            print("Apple applies a short cooldown (~2-3 minutes) after repeated login attempts. Please wait 2 minutes before retrying.", file=sys.stderr)
+        else:
+            print(f"\niCloud Authentication Failed: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -353,6 +367,7 @@ def main():
     # icloud-auth
     parser_ia = subparsers.add_parser("icloud-auth", help="Authenticate with Apple iCloud Photos and handle 2FA")
     parser_ia.add_argument("--apple-id", help="Apple ID email address (optional, prompted if omitted)")
+    parser_ia.add_argument("--reset", action="store_true", help="Clear existing Apple credentials and re-enter them")
     parser_ia.set_defaults(func=cmd_icloud_auth)
 
     # icloud-discover
