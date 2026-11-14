@@ -7,7 +7,10 @@ Command line interface for DayVault Telegram secure configuration.
 import argparse
 import asyncio
 import json
+import logging
+import signal
 import sys
+from pathlib import Path
 
 from dayvault.auth import run_setup_and_auth, verify_connection
 from dayvault.client import DayVaultTelegramClient, MediaUploadBlockedError
@@ -308,17 +311,21 @@ def cmd_icloud_stream(args):
         try:
             total_items = len(items)
             for idx, item in enumerate(items, 1):
-                res = await uploader.stream_and_upload(
-                    item,
-                    client,
-                    include_caption=getattr(args, "include_caption", False),
-                )
-                if res.get("status") == "skipped":
-                    print(f"[{idx}/{total_items}] [SKIPPED] {item.filename} (already uploaded)")
-                else:
-                    print(f"[{idx}/{total_items}] [UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Msg ID: {res['telegram_message_id']}")
-                    print(f"             SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
-                    await asyncio.sleep(1.5)
+                try:
+                    res = await uploader.stream_and_upload(
+                        item,
+                        client,
+                        include_caption=getattr(args, "include_caption", False),
+                    )
+                    if res.get("status") == "skipped":
+                        print(f"[{idx}/{total_items}] [SKIPPED] {item.filename} (already uploaded)")
+                    else:
+                        print(f"[{idx}/{total_items}] [UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Msg ID: {res['telegram_message_id']}")
+                        print(f"             SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
+                        await asyncio.sleep(1.5)
+                except Exception as err:
+                    print(f"[{idx}/{total_items}] [ERROR] {item.filename}: {err}")
+                    await asyncio.sleep(2.0)
         finally:
             await client.disconnect()
 
@@ -330,6 +337,202 @@ def cmd_icloud_stream(args):
     except Exception as e:
         print(f"iCloud Streaming Failed: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+def cmd_web(args):
+    """Run the local dashboard, scheduler, and background sync coordinator."""
+    from dayvault.coordinator import DayVaultEngine, SyncCoordinator
+    from dayvault.events import EventBus
+    from dayvault.notifications import Notifier
+    from dayvault.scheduler import Scheduler
+    from dayvault.settings import SettingsStore
+    from dayvault.system_monitor import SystemMonitor
+    from dayvault.tracker import UploadTracker
+    from dayvault.uploader import STAGING_DIR
+    from dayvault.web_server import InstanceLockError, WebApp, WebServer
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+    tracker = UploadTracker()
+    settings_store = SettingsStore()
+    events = EventBus()
+    monitor = SystemMonitor()
+    notifier = Notifier()
+    staging_dir = STAGING_DIR
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    reconciled = tracker.reconcile_pending(
+        "Interrupted by application restart or shutdown."
+    )
+    if reconciled:
+        logging.getLogger("dayvault.cli").info(
+            "Marked %d stale pending upload(s) as interrupted.", reconciled
+        )
+
+    cleanup = monitor.cleanup_transient_files(staging_dir, older_than_seconds=3600)
+    if cleanup.get("removed"):
+        logging.getLogger("dayvault.cli").info(
+            "Removed %d stale DayVault transient file(s), %d bytes.",
+            cleanup["removed"],
+            cleanup.get("freed_bytes", 0),
+        )
+
+    engine = DayVaultEngine(tracker=tracker, staging_dir=staging_dir)
+    coordinator = SyncCoordinator(
+        engine=engine,
+        tracker=tracker,
+        settings=settings_store,
+        events=events,
+        monitor=monitor,
+        notifier=notifier,
+        staging_dir=staging_dir,
+    )
+    scheduler = Scheduler(
+        coordinator=coordinator,
+        tracker=tracker,
+        settings=settings_store,
+        events=events,
+        monitor=monitor,
+    )
+    app = WebApp(
+        tracker=tracker,
+        settings=settings_store,
+        events=events,
+        coordinator=coordinator,
+        scheduler=scheduler,
+        monitor=monitor,
+        notifier=notifier,
+        staging_dir=staging_dir,
+    )
+    web = WebServer(
+        app,
+        host="127.0.0.1",
+        port=args.port,
+        lock_path=Path.home() / ".dayvault" / "web.lock",
+    )
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        app.loop = loop
+        stop_event = asyncio.Event()
+
+        def request_stop(*_args):
+            loop.call_soon_threadsafe(stop_event.set)
+
+        for signal_name in ("SIGINT", "SIGTERM"):
+            signum = getattr(signal, signal_name, None)
+            if signum is None:
+                continue
+            try:
+                loop.add_signal_handler(signum, request_stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        try:
+            host, port = web.start()
+        except InstanceLockError as exc:
+            print(f"DayVault is already running: {exc}", file=sys.stderr)
+            await engine.close()
+            tracker.close()
+            raise SystemExit(1)
+
+        if not args.no_scheduler:
+            await scheduler.start()
+        else:
+            events.publish("scheduler_disabled", {"message": "Scheduler disabled by CLI flag."})
+
+        print(f"DayVault dashboard: http://{host}:{port}", file=sys.stderr)
+        if args.daemon:
+            print("Running under launchd (no fork).", file=sys.stderr)
+        else:
+            print("Press Ctrl+C to stop.", file=sys.stderr)
+
+        try:
+            await stop_event.wait()
+        finally:
+            web.stop()
+            try:
+                await scheduler.stop()
+            except Exception:
+                pass
+            if coordinator.is_running():
+                coordinator.request_cancel()
+                try:
+                    await asyncio.wait_for(coordinator.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    logging.getLogger("dayvault.cli").warning(
+                        "Sync session did not stop within the shutdown grace period."
+                    )
+            await engine.close()
+            tracker.close()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        web.stop()
+
+
+def cmd_install_daemon(args):
+    """Install and load the DayVault LaunchAgent (explicit user action)."""
+    from dayvault.daemon import DaemonError, install_agent
+
+    try:
+        result = install_agent(port=args.port, force=args.force)
+    except DaemonError as exc:
+        print(f"LaunchAgent installation failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print("DayVault LaunchAgent installed and loaded.")
+    print(f"  Label: {result['label']}")
+    print(f"  Plist: {result['plist']}")
+    print(f"  Logs:  {result['logs']}")
+    print(f"  URL:   http://127.0.0.1:{args.port}")
+    print()
+    print("Remove it later with: dayvault uninstall-daemon")
+
+
+def cmd_uninstall_daemon(args):
+    """Unload and remove the DayVault LaunchAgent."""
+    from dayvault.daemon import DaemonError, uninstall_agent
+
+    try:
+        result = uninstall_agent()
+    except DaemonError as exc:
+        print(f"LaunchAgent removal failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if result.get("removed"):
+        print("DayVault LaunchAgent unloaded and removed.")
+    else:
+        print("DayVault LaunchAgent was not installed.")
+
+
+def cmd_daemon_status(args):
+    """Show LaunchAgent installation and run state."""
+    from dayvault.daemon import agent_status
+
+    status = agent_status()
+    if args.json:
+        print(json.dumps(status, indent=2, sort_keys=True))
+        return
+
+    print("DayVault LaunchAgent")
+    print(f"  Installed: {'yes' if status.get('installed') else 'no'}")
+    print(f"  Loaded:    {'yes' if status.get('loaded') else 'no'}")
+    print(f"  Running:   {'yes' if status.get('running') else 'no'}")
+    if status.get("pid"):
+        print(f"  PID:       {status['pid']}")
+    if status.get("last_exit_status") is not None:
+        print(f"  Last exit: {status['last_exit_status']}")
+    print(f"  Plist:     {status.get('plist')}")
+    if status.get("error"):
+        print(f"  Note:      {status['error']}")
 
 
 def main():
@@ -398,6 +601,26 @@ def main():
     parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")
     parser_is.add_argument("-y", "--yes", action="store_true", help="Confirm upload without interactive prompt")
     parser_is.set_defaults(func=cmd_icloud_stream)
+
+    # web dashboard
+    parser_web = subparsers.add_parser("web", help="Run the local dashboard, scheduler, and sync service")
+    parser_web.add_argument("--port", type=int, default=8080, help="Loopback HTTP port (default: 8080)")
+    parser_web.add_argument("--daemon", action="store_true", help="Run as a launchd-managed service (no fork)")
+    parser_web.add_argument("--no-scheduler", action="store_true", help="Start the dashboard without automatic scheduling")
+    parser_web.set_defaults(func=cmd_web)
+
+    # launchd management
+    parser_install = subparsers.add_parser("install-daemon", help="Install and load the DayVault LaunchAgent")
+    parser_install.add_argument("--port", type=int, default=8080, help="Loopback HTTP port (default: 8080)")
+    parser_install.add_argument("--force", action="store_true", help="Replace an existing installation")
+    parser_install.set_defaults(func=cmd_install_daemon)
+
+    parser_uninstall = subparsers.add_parser("uninstall-daemon", help="Unload and remove the DayVault LaunchAgent")
+    parser_uninstall.set_defaults(func=cmd_uninstall_daemon)
+
+    parser_daemon_status = subparsers.add_parser("daemon-status", help="Show LaunchAgent installation and run state")
+    parser_daemon_status.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser_daemon_status.set_defaults(func=cmd_daemon_status)
 
     args = parser.parse_args()
     if not args.command:

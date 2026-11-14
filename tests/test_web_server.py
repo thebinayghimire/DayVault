@@ -1,0 +1,535 @@
+"""
+Tests for dayvault.web_server — API shape, security controls, SSE.
+"""
+
+import asyncio
+import http.client
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from dayvault.events import EventBus
+from dayvault.settings import SettingsStore
+from dayvault.tracker import UploadTracker
+from dayvault.web_server import (
+    InstanceLock,
+    InstanceLockError,
+    WebApp,
+    WebServer,
+)
+
+
+class FakeEngine:
+    def __init__(self):
+        self.discover_calls = []
+
+    async def discover_media(self, media_type):
+        self.discover_calls.append(media_type)
+        return []
+
+
+class FakeCoordinator:
+    def __init__(self):
+        self.started = []
+        self.busy = False
+        self.cancelled = 0
+        self.paused = 0
+        self.resumed = 0
+        self.engine = FakeEngine()
+        self._state = "idle"
+
+    def is_running(self):
+        return self.busy
+
+    def snapshot(self):
+        return {
+            "state": "running" if self.busy else self._state,
+            "active": self.busy,
+            "trigger": None,
+            "session_id": None,
+            "items_uploaded": 0,
+            "items_skipped": 0,
+            "items_failed": 0,
+            "items_discovered": 0,
+            "items_pending": 0,
+            "items_processed": 0,
+            "bytes_transferred": 0,
+            "overall_percent": 0.0,
+            "current_item": None,
+            "paused": False,
+            "pause_reason": None,
+            "last_error": None,
+            "auth_required": None,
+            "report": None,
+            "engine": {
+                "telegram_connected": True,
+                "telegram_account": "tester",
+                "icloud_authenticated": True,
+            },
+        }
+
+    async def request_start(self, trigger="manual", retry_only=False):
+        if self.busy:
+            from dayvault.coordinator import SyncBusyError
+
+            raise SyncBusyError("busy")
+        self.started.append((trigger, retry_only))
+        return self.snapshot()
+
+    def request_cancel(self):
+        self.cancelled += 1
+        return True
+
+    def request_pause(self):
+        self.paused += 1
+        return True
+
+    def resume(self):
+        self.resumed += 1
+        return True
+
+
+class FakeScheduler:
+    def __init__(self):
+        self.wakes = 0
+        self.next_run_at = "2026-11-14T13:00:00+00:00"
+
+    def snapshot(self):
+        return {
+            "running": True,
+            "next_run_at": self.next_run_at,
+            "next_run_in_seconds": 3600,
+            "last_skip_reason": None,
+            "auto_sync_enabled": True,
+            "automation_paused": False,
+            "schedule": "hourly",
+        }
+
+    def prompt_wake(self):
+        self.wakes += 1
+
+
+class FakeMonitor:
+    def get_power_snapshot(self):
+        return {
+            "source": "AC",
+            "battery_percent": 100,
+            "charging": True,
+            "low_power_mode": False,
+            "available": True,
+        }
+
+    def get_network_status(self, force=False):
+        return "online"
+
+    def get_disk_status(self, path):
+        return {"available": True, "free_bytes": 10**10, "total_bytes": 10**11}
+
+    def staging_status(self, path):
+        return {
+            "size_bytes": 0,
+            "file_count": 0,
+            "transient_files": 0,
+            "transient_bytes": 0,
+            "state": "clean",
+        }
+
+    def emergency_cleanup(self, path):
+        return {
+            "removed": 2,
+            "failed": 0,
+            "freed_bytes": 2048,
+            "verified": True,
+            "errors": [],
+        }
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.tests = 0
+
+    def test(self):
+        self.tests += 1
+        return {"ok": True, "error": None}
+
+
+@pytest.fixture
+def web_env(tmp_path):
+    tracker = UploadTracker(db_path=tmp_path / "dayvault.db")
+    settings = SettingsStore(path=tmp_path / "settings.json")
+    events = EventBus(history_size=100)
+    coordinator = FakeCoordinator()
+    scheduler = FakeScheduler()
+    monitor = FakeMonitor()
+    notifier = FakeNotifier()
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    app = WebApp(
+        tracker=tracker,
+        settings=settings,
+        events=events,
+        coordinator=coordinator,
+        scheduler=scheduler,
+        monitor=monitor,
+        notifier=notifier,
+        staging_dir=tmp_path / "staging",
+        loop=loop,
+        static_dir=Path(__file__).resolve().parents[1] / "dayvault" / "static",
+        version="0.2.0-test",
+    )
+    (tmp_path / "staging").mkdir()
+    server = WebServer(
+        app,
+        host="127.0.0.1",
+        port=0,
+        lock_path=tmp_path / "web.lock",
+    )
+    host, port = server.start()
+    yield {
+        "app": app,
+        "server": server,
+        "tracker": tracker,
+        "settings": settings,
+        "events": events,
+        "coordinator": coordinator,
+        "scheduler": scheduler,
+        "monitor": monitor,
+        "notifier": notifier,
+        "host": host,
+        "port": port,
+    }
+    server.stop()
+    tracker.close()
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=3)
+    loop.close()
+
+
+def http_request(port, method, path, body=None, headers=None, host=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    request_headers = dict(headers or {})
+    if host:
+        request_headers["Host"] = host
+    payload = None
+    if body is not None:
+        payload = json.dumps(body)
+        request_headers.setdefault("Content-Type", "application/json")
+    connection.request(method, path, body=payload, headers=request_headers)
+    response = connection.getresponse()
+    raw = response.read()
+    connection.close()
+    parsed = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = raw
+    return response, parsed, dict(response.getheaders())
+
+
+def test_health_and_security_headers(web_env):
+    response, payload, headers = http_request(web_env["port"], "GET", "/api/health")
+    assert response.status == 200
+    assert payload["ok"] is True
+    assert payload["version"] == "0.2.0-test"
+    assert "default-src 'self'" in headers["Content-Security-Policy"]
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["Referrer-Policy"] == "no-referrer"
+    assert "Python" not in headers.get("Server", "")
+
+
+def test_static_dashboard_is_served(web_env):
+    response, body, headers = http_request(web_env["port"], "GET", "/")
+    assert response.status == 200
+    assert "text/html" in headers["Content-Type"]
+    assert b"DayVault" in body
+
+    css_response, css_body, css_headers = http_request(web_env["port"], "GET", "/style.css")
+    assert css_response.status == 200
+    assert "text/css" in css_headers["Content-Type"]
+    assert b"--accent" in css_body
+
+    js_response, js_body, js_headers = http_request(web_env["port"], "GET", "/app.js")
+    assert js_response.status == 200
+    assert "javascript" in js_headers["Content-Type"]
+    assert b"EventSource" in js_body
+
+
+def test_status_endpoint_shape(web_env):
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/status")
+    assert response.status == 200
+    assert payload["ok"] is True
+    for key in ("sync", "scheduler", "metrics", "system", "settings", "options", "inventory"):
+        assert key in payload
+    assert payload["sync"]["engine"]["telegram_connected"] is True
+    assert payload["metrics"]["total"] == 0
+
+
+def test_uploads_pagination_and_filters(web_env):
+    tracker = web_env["tracker"]
+    for index in range(3):
+        tracker.record_upload(
+            uuid=f"u-{index}",
+            original_filename=f"IMG_{index}.HEIC",
+            media_type="photo" if index != 1 else "video",
+            format="HEIC" if index != 1 else "MOV",
+            capture_date=None,
+            original_filesize=1000 + index,
+            source_sha256=str(index) * 64,
+            status="verified",
+        )
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads?limit=2&page=1")
+    assert response.status == 200
+    assert payload["total"] == 3
+    assert payload["pages"] == 2
+    assert len(payload["items"]) == 2
+
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads?filter=videos")
+    assert response.status == 200
+    assert payload["total"] == 1
+    assert payload["items"][0]["media_type"] == "video"
+
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads?search=IMG_2")
+    assert response.status == 200
+    assert payload["total"] == 1
+
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads?filter=bogus")
+    assert response.status == 400
+
+
+def test_upload_detail_and_missing(web_env):
+    tracker = web_env["tracker"]
+    row_id = tracker.record_upload(
+        uuid="detail-1",
+        original_filename="IMG_detail.HEIC",
+        media_type="photo",
+        format="HEIC",
+        capture_date=None,
+        original_filesize=500,
+        source_sha256="a" * 64,
+        status="uploaded",
+    )
+    response, payload, _ = http_request(web_env["port"], "GET", f"/api/uploads/{row_id}")
+    assert response.status == 200
+    assert payload["item"]["uuid"] == "detail-1"
+
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads/999999")
+    assert response.status == 404
+
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads/not-a-number")
+    assert response.status == 404
+
+
+def test_settings_get_and_update(web_env):
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/settings")
+    assert response.status == 200
+    assert payload["settings"]["auto_sync_enabled"] is False
+    assert any(option["value"] == "hourly" for option in payload["options"]["schedules"])
+
+    response, payload, _ = http_request(
+        web_env["port"],
+        "PATCH",
+        "/api/settings",
+        body={"auto_sync_enabled": True, "schedule": "every_6h"},
+    )
+    assert response.status == 200
+    assert payload["settings"]["auto_sync_enabled"] is True
+    assert payload["settings"]["schedule"] == "every_6h"
+    assert web_env["settings"].get()["schedule"] == "every_6h"
+    assert web_env["scheduler"].wakes == 1
+
+    response, payload, _ = http_request(
+        web_env["port"], "PATCH", "/api/settings", body={"schedule": "bogus"}
+    )
+    assert response.status == 400
+    assert "schedule" in payload["error"]
+
+
+def test_settings_requires_json_and_limits_body(web_env):
+    connection = http.client.HTTPConnection("127.0.0.1", web_env["port"], timeout=5)
+    connection.request(
+        "PATCH",
+        "/api/settings",
+        body='{"dry_run": true}',
+        headers={"Content-Type": "text/plain"},
+    )
+    response = connection.getresponse()
+    response.read()
+    connection.close()
+    assert response.status == 415
+
+    oversized = b'{"dry_run": true, "padding": "' + b"x" * (1024 * 1024 + 10) + b'"}'
+    connection = http.client.HTTPConnection("127.0.0.1", web_env["port"], timeout=5)
+    connection.request(
+        "PATCH",
+        "/api/settings",
+        body=oversized,
+        headers={"Content-Type": "application/json"},
+    )
+    response = connection.getresponse()
+    response.read()
+    connection.close()
+    assert response.status == 413
+
+
+def test_sync_controls(web_env):
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/start")
+    assert response.status == 202
+    assert web_env["coordinator"].started == [("manual", False)]
+
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/retry-failed")
+    assert response.status == 202
+    assert web_env["coordinator"].started[-1] == ("retry", True)
+
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/cancel")
+    assert response.status == 200
+    assert web_env["coordinator"].cancelled == 1
+
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/pause")
+    assert response.status == 200
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/resume")
+    assert response.status == 200
+    assert web_env["coordinator"].paused == 1
+    assert web_env["coordinator"].resumed == 1
+
+
+def test_sync_busy_returns_conflict(web_env):
+    web_env["coordinator"].busy = True
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/sync/start")
+    assert response.status == 409
+    assert "already running" in payload["error"].lower()
+
+
+def test_host_header_validation_blocks_rebinding(web_env):
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/health", host="evil.example.com"
+    )
+    assert response.status == 403
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/health", host=f"127.0.0.1:{web_env['port'] + 1}"
+    )
+    assert response.status == 403
+
+
+def test_origin_and_sec_fetch_validation(web_env):
+    response, payload, _ = http_request(
+        web_env["port"],
+        "POST",
+        "/api/sync/start",
+        headers={"Origin": "http://evil.example.com"},
+    )
+    assert response.status == 403
+    assert web_env["coordinator"].started == []
+
+    response, payload, _ = http_request(
+        web_env["port"],
+        "POST",
+        "/api/sync/start",
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert response.status == 403
+
+    response, payload, _ = http_request(
+        web_env["port"],
+        "POST",
+        "/api/sync/start",
+        headers={"Origin": f"http://127.0.0.1:{web_env['port']}"},
+    )
+    assert response.status == 202
+
+
+def test_static_path_traversal_blocked(web_env):
+    for path in ("/../pyproject.toml", "/static/../pyproject.toml", "/%2e%2e/pyproject.toml"):
+        response, payload, _ = http_request(web_env["port"], "GET", path)
+        assert response.status == 404
+
+
+def test_diagnostics_does_not_leak_home_path(web_env):
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/diagnostics")
+    assert response.status == 200
+    diagnostics = payload["diagnostics"]
+    assert "database" in diagnostics
+    serialized = json.dumps(payload)
+    assert str(Path.home()) not in serialized
+    assert "api_hash" not in serialized
+    assert "password" not in serialized.lower()
+
+
+def test_notification_test_endpoint(web_env):
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/notifications/test")
+    assert response.status == 200
+    assert payload["ok"] is True
+    assert web_env["notifier"].tests == 1
+
+
+def test_staging_cleanup_endpoint(web_env):
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/staging/cleanup")
+    assert response.status == 200
+    assert payload["removed"] == 2
+    assert payload["verified"] is True
+
+
+def test_inventory_refresh_is_scheduled(web_env):
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/inventory/refresh")
+    assert response.status == 202
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if web_env["coordinator"].engine.discover_calls:
+            break
+        time.sleep(0.02)
+    assert web_env["coordinator"].engine.discover_calls == ["all"]
+
+
+def test_sse_streams_published_events(web_env):
+    connection = http.client.HTTPConnection("127.0.0.1", web_env["port"], timeout=5)
+    connection.connect()
+    sock = connection.sock
+    connection.request("GET", "/api/sync/events", headers={"Accept": "text/event-stream"})
+    response = connection.getresponse()
+    assert response.status == 200
+    assert "text/event-stream" in response.getheader("Content-Type")
+    sock.settimeout(3)
+
+    web_env["events"].publish("sync_test", {"message": "hello"})
+    data_line = None
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        line = response.fp.readline()
+        if not line:
+            break
+        decoded = line.decode("utf-8", errors="replace").strip()
+        if decoded.startswith("data:"):
+            data_line = decoded
+            break
+    connection.close()
+    assert data_line is not None
+    event = json.loads(data_line[len("data:"):].strip())
+    assert event["type"] == "sync_test"
+    assert event["data"]["message"] == "hello"
+
+
+def test_instance_lock_prevents_second_process(tmp_path):
+    lock_path = tmp_path / "dayvault.lock"
+    first = InstanceLock(lock_path)
+    first.acquire()
+    second = InstanceLock(lock_path)
+    with pytest.raises(InstanceLockError):
+        second.acquire()
+    first.release()
+    second.acquire()
+    second.release()
+
+
+def test_method_not_allowed(web_env):
+    response, payload, _ = http_request(web_env["port"], "POST", "/api/health")
+    assert response.status == 404

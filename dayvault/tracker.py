@@ -1,22 +1,35 @@
 """
 dayvault.tracker
 ~~~~~~~~~~~~~~~~
-SQLite database for recording DayVault upload/export operations.
+SQLite-backed upload ledger and synchronization history.
 
-Tables:
-- uploads: Records every media upload to Telegram with checksums and verification status.
+The existing ``uploads`` table is preserved. New columns and the
+``sync_sessions`` table are added with safe, backward-compatible migrations.
+The connection is serialized with a re-entrant lock so the local web server can
+query the ledger from request threads while the sync coordinator writes to it.
 
-Schema is auto-created on first use. Database stored in ~/.dayvault/dayvault.db
-with restrictive permissions (0600).
+Database location: ``~/.dayvault/dayvault.db`` (mode 0600, WAL enabled).
 """
 
+from __future__ import annotations
+
+import datetime
+import logging
 import os
 import sqlite3
-import datetime
+import threading
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from dayvault.security import sanitize_error
+
+logger = logging.getLogger("dayvault.tracker")
 
 DEFAULT_DB_PATH = Path.home() / ".dayvault" / "dayvault.db"
+
+SUCCESS_STATUSES = ("uploaded", "verified", "verified_preview")
+FAILED_STATUSES = ("failed", "interrupted")
+TERMINAL_SESSION_STATUSES = ("completed", "completed_with_errors", "failed", "cancelled")
 
 CREATE_UPLOADS_TABLE = """
 CREATE TABLE IF NOT EXISTS uploads (
@@ -36,53 +49,145 @@ CREATE TABLE IF NOT EXISTS uploads (
     downloaded_sha256     TEXT,           -- SHA-256 of file downloaded back from Telegram
     integrity_match       BOOLEAN,        -- True if source_sha256 == downloaded_sha256
     recompression_detected BOOLEAN,       -- True if Telegram altered the file
-    upload_timestamp      TEXT NOT NULL,   -- ISO 8601 upload time
+    upload_timestamp      TEXT NOT NULL,  -- ISO 8601 ledger row creation time
+    uploaded_at           TEXT,           -- ISO 8601 Telegram acknowledgement time
     verification_timestamp TEXT,
-    status                TEXT NOT NULL DEFAULT 'pending',  -- pending, uploaded, verified, verified_preview, failed
+    status                TEXT NOT NULL DEFAULT 'pending',  -- pending, uploaded, verified, verified_preview, failed, interrupted
+    attempt_count         INTEGER NOT NULL DEFAULT 1,
+    last_error            TEXT,
+    sync_session_id       TEXT,
+    cleanup_verified      INTEGER,
+    cleanup_timestamp     TEXT,
     notes                 TEXT,
     UNIQUE(uuid, telegram_message_id)
 );
 """
 
-CREATE_INDEX = """
+CREATE_SYNC_SESSIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS sync_sessions (
+    id                  TEXT PRIMARY KEY,
+    trigger             TEXT NOT NULL,
+    mode                TEXT NOT NULL,
+    media_type          TEXT NOT NULL,
+    started_at          TEXT NOT NULL,
+    ended_at            TEXT,
+    duration_seconds    REAL,
+    items_discovered    INTEGER NOT NULL DEFAULT 0,
+    items_uploaded      INTEGER NOT NULL DEFAULT 0,
+    items_skipped       INTEGER NOT NULL DEFAULT 0,
+    items_failed        INTEGER NOT NULL DEFAULT 0,
+    bytes_transferred   INTEGER NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL,
+    error               TEXT,
+    report_text         TEXT
+);
+"""
+
+CREATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_uploads_uuid ON uploads(uuid);
 CREATE INDEX IF NOT EXISTS idx_uploads_status ON uploads(status);
+CREATE INDEX IF NOT EXISTS idx_uploads_media_type ON uploads(media_type);
+CREATE INDEX IF NOT EXISTS idx_uploads_uploaded_at ON uploads(uploaded_at);
+CREATE INDEX IF NOT EXISTS idx_uploads_sync_session ON uploads(sync_session_id);
+CREATE INDEX IF NOT EXISTS idx_sync_sessions_started ON sync_sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_sync_sessions_status ON sync_sessions(status);
 """
+
+_MIGRATION_COLUMNS = {
+    "upload_mode": "TEXT NOT NULL DEFAULT 'document'",
+    "uploaded_at": "TEXT",
+    "attempt_count": "INTEGER NOT NULL DEFAULT 1",
+    "last_error": "TEXT",
+    "sync_session_id": "TEXT",
+    "cleanup_verified": "INTEGER",
+    "cleanup_timestamp": "TEXT",
+}
+
+_UPLOAD_FILTERS = {
+    "all": None,
+    "photos": "media_type = 'photo'",
+    "videos": "media_type = 'video'",
+    "uploaded": "status IN ('uploaded', 'verified', 'verified_preview')",
+    "failed": "status IN ('failed', 'interrupted')",
+    "verified": "status = 'verified'",
+}
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class UploadTracker:
-    """
-    SQLite-backed tracker for recording and querying DayVault upload operations.
-    """
+    """Thread-safe SQLite tracker for uploads and synchronization sessions."""
 
     def __init__(self, db_path: Optional[str | Path] = None):
         self.db_path = Path(db_path or DEFAULT_DB_PATH).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-
-        # Create tables
-        self.conn.executescript(CREATE_UPLOADS_TABLE + CREATE_INDEX)
-        self._migrate_schema()
-        self.conn.commit()
-
-        # Enforce restrictive permissions on database file
         try:
-            os.chmod(self.db_path, 0o600)
+            os.chmod(self.db_path.parent, 0o700)
         except OSError:
             pass
 
-    def _migrate_schema(self) -> None:
-        """Ensure backward compatibility for existing databases."""
-        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(uploads)").fetchall()}
-        if "upload_mode" not in cols:
-            self.conn.execute(
-                "ALTER TABLE uploads ADD COLUMN upload_mode TEXT NOT NULL DEFAULT 'document'"
-            )
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=30.0,
+        )
+        self.conn.row_factory = sqlite3.Row
+        with self._lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.executescript(CREATE_UPLOADS_TABLE + CREATE_SYNC_SESSIONS_TABLE)
+            self._migrate_schema()
+            self.conn.executescript(CREATE_INDEXES)
+            self.conn.commit()
+        self._harden_permissions()
 
+    # ------------------------------------------------------------------
+    # Schema / permissions
+    # ------------------------------------------------------------------
+    def _migrate_schema(self) -> None:
+        """Add columns introduced after the original schema, preserving data."""
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(uploads)").fetchall()}
+        for name, definition in _MIGRATION_COLUMNS.items():
+            if name not in cols:
+                try:
+                    self.conn.execute(f"ALTER TABLE uploads ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError:
+                    # Concurrent migration by another process; re-check.
+                    current = {
+                        row[1]
+                        for row in self.conn.execute("PRAGMA table_info(uploads)").fetchall()
+                    }
+                    if name not in current:
+                        raise
+
+    def _harden_permissions(self) -> None:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(str(self.db_path) + suffix)
+            if path.exists():
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+
+    def connection_ok(self) -> bool:
+        try:
+            with self._lock:
+                self.conn.execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
+    # ------------------------------------------------------------------
+    # Upload lifecycle
+    # ------------------------------------------------------------------
     def record_upload(
         self,
         uuid: str,
@@ -99,25 +204,41 @@ class UploadTracker:
         upload_mode: str = "preview",
         status: str = "pending",
         notes: Optional[str] = None,
+        sync_session_id: Optional[str] = None,
+        attempt_count: int = 1,
     ) -> int:
         """Insert a new upload record and return its row ID."""
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        cursor = self.conn.execute(
-            """INSERT INTO uploads (
-                uuid, original_filename, media_type, format, upload_mode, capture_date,
-                original_filesize, source_sha256, exported_path,
-                telegram_message_id, telegram_file_id, telegram_file_size,
-                upload_timestamp, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                uuid, original_filename, media_type, format, upload_mode, capture_date,
-                original_filesize, source_sha256, exported_path,
-                telegram_message_id, telegram_file_id, telegram_file_size,
-                now, status, notes,
-            ),
-        )
-        self.conn.commit()
-        return cursor.lastrowid
+        now = _utc_now()
+        with self._lock:
+            cursor = self.conn.execute(
+                """INSERT INTO uploads (
+                    uuid, original_filename, media_type, format, upload_mode, capture_date,
+                    original_filesize, source_sha256, exported_path,
+                    telegram_message_id, telegram_file_id, telegram_file_size,
+                    upload_timestamp, status, notes, sync_session_id, attempt_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    uuid,
+                    original_filename,
+                    media_type,
+                    format,
+                    upload_mode,
+                    capture_date,
+                    original_filesize,
+                    source_sha256,
+                    exported_path,
+                    telegram_message_id,
+                    telegram_file_id,
+                    telegram_file_size,
+                    now,
+                    status,
+                    notes,
+                    sync_session_id,
+                    max(1, int(attempt_count)),
+                ),
+            )
+            self.conn.commit()
+            return int(cursor.lastrowid)
 
     def update_telegram_delivery(
         self,
@@ -127,16 +248,20 @@ class UploadTracker:
         telegram_file_size: Optional[int] = None,
     ) -> None:
         """Update a record after successful Telegram delivery."""
-        self.conn.execute(
-            """UPDATE uploads SET
-                telegram_message_id = ?,
-                telegram_file_id = ?,
-                telegram_file_size = ?,
-                status = 'uploaded'
-            WHERE id = ?""",
-            (telegram_message_id, telegram_file_id, telegram_file_size, row_id),
-        )
-        self.conn.commit()
+        now = _utc_now()
+        with self._lock:
+            self.conn.execute(
+                """UPDATE uploads SET
+                    telegram_message_id = ?,
+                    telegram_file_id = ?,
+                    telegram_file_size = ?,
+                    uploaded_at = ?,
+                    status = 'uploaded',
+                    last_error = NULL
+                WHERE id = ?""",
+                (telegram_message_id, telegram_file_id, telegram_file_size, now, row_id),
+            )
+            self.conn.commit()
 
     def update_verification(
         self,
@@ -148,56 +273,423 @@ class UploadTracker:
         status: Optional[str] = None,
     ) -> None:
         """Update a record with post-upload integrity verification results."""
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now = _utc_now()
         resolved_status = status or ("verified" if integrity_match else "failed")
-        self.conn.execute(
-            """UPDATE uploads SET
-                downloaded_sha256 = ?,
-                integrity_match = ?,
-                recompression_detected = ?,
-                verification_timestamp = ?,
-                status = ?,
-                notes = COALESCE(?, notes)
-            WHERE id = ?""",
-            (downloaded_sha256, integrity_match, recompression_detected, now, resolved_status, notes, row_id),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                """UPDATE uploads SET
+                    downloaded_sha256 = ?,
+                    integrity_match = ?,
+                    recompression_detected = ?,
+                    verification_timestamp = ?,
+                    status = ?,
+                    notes = COALESCE(?, notes)
+                WHERE id = ?""",
+                (
+                    downloaded_sha256,
+                    integrity_match,
+                    recompression_detected,
+                    now,
+                    resolved_status,
+                    notes,
+                    row_id,
+                ),
+            )
+            self.conn.commit()
 
-    def is_uploaded(self, uuid: Optional[str] = None, source_sha256: Optional[str] = None) -> bool:
-        """Check if an asset has already been successfully uploaded to Telegram."""
-        if uuid:
+    def mark_failed(
+        self,
+        row_id: int,
+        error: Any,
+        status: str = "failed",
+    ) -> None:
+        """Record a failed/interrupted attempt without ever marking success."""
+        if status not in ("failed", "interrupted"):
+            status = "failed"
+        safe_error = sanitize_error(error) if isinstance(error, BaseException) else sanitize_error_text(error)
+        with self._lock:
+            self.conn.execute(
+                """UPDATE uploads SET status = ?, last_error = ? WHERE id = ?""",
+                (status, safe_error, row_id),
+            )
+            self.conn.commit()
+
+    def mark_interrupted(self, row_id: int, reason: Any = "Interrupted before completion") -> None:
+        self.mark_failed(row_id, reason, status="interrupted")
+
+    def record_cleanup(self, row_id: int, verified: bool, detail: Any = None) -> None:
+        """Persist the result of transient-file cleanup verification."""
+        note = sanitize_error_text(detail) if detail else None
+        with self._lock:
+            self.conn.execute(
+                """UPDATE uploads SET
+                    cleanup_verified = ?,
+                    cleanup_timestamp = ?,
+                    notes = CASE
+                        WHEN ? IS NULL THEN notes
+                        ELSE COALESCE(notes || ' | ', '') || ?
+                    END
+                WHERE id = ?""",
+                (1 if verified else 0, _utc_now(), note, note, row_id),
+            )
+            self.conn.commit()
+
+    def reconcile_pending(self, reason: str = "Interrupted by application restart") -> int:
+        """
+        Convert stale pending rows to ``interrupted`` on startup.
+
+        A pending row has no Telegram acknowledgement, so it must never be
+        treated as successful.
+        """
+        safe_reason = sanitize_error_text(reason)
+        with self._lock:
+            cursor = self.conn.execute(
+                """UPDATE uploads SET
+                    status = 'interrupted',
+                    last_error = COALESCE(last_error, ?)
+                WHERE status = 'pending' AND telegram_message_id IS NULL""",
+                (safe_reason,),
+            )
+            self.conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def prepare_retry(self, row_id: int) -> bool:
+        """Move an eligible failed row back to pending and increment attempts."""
+        with self._lock:
             row = self.conn.execute(
-                "SELECT id FROM uploads WHERE uuid = ? AND status IN ('uploaded', 'verified', 'verified_preview')",
-                (uuid,),
+                "SELECT status, telegram_message_id FROM uploads WHERE id = ?", (row_id,)
             ).fetchone()
-            if row:
-                return True
-        if source_sha256:
-            row = self.conn.execute(
-                "SELECT id FROM uploads WHERE source_sha256 = ? AND status IN ('uploaded', 'verified', 'verified_preview')",
-                (source_sha256,),
-            ).fetchone()
-            if row:
-                return True
-        return False
+            if not row or row["status"] not in FAILED_STATUSES or row["telegram_message_id"] is not None:
+                return False
+            self.conn.execute(
+                """UPDATE uploads SET
+                    status = 'pending',
+                    attempt_count = attempt_count + 1,
+                    last_error = NULL
+                WHERE id = ?""",
+                (row_id,),
+            )
+            self.conn.commit()
+            return True
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+    def is_uploaded(
+        self,
+        uuid: Optional[str] = None,
+        source_sha256: Optional[str] = None,
+    ) -> bool:
+        """Check if an asset has already been successfully delivered."""
+        placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        with self._lock:
+            if uuid:
+                row = self.conn.execute(
+                    f"SELECT id FROM uploads WHERE uuid = ? AND status IN ({placeholders})",
+                    (uuid, *SUCCESS_STATUSES),
+                ).fetchone()
+                if row:
+                    return True
+            if source_sha256:
+                row = self.conn.execute(
+                    f"SELECT id FROM uploads WHERE source_sha256 = ? AND status IN ({placeholders})",
+                    (source_sha256, *SUCCESS_STATUSES),
+                ).fetchone()
+                if row:
+                    return True
+            return False
+
+    def get_successful_uuids(self) -> set[str]:
+        placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT DISTINCT uuid FROM uploads WHERE status IN ({placeholders})",
+                SUCCESS_STATUSES,
+            ).fetchall()
+        return {row["uuid"] for row in rows if row["uuid"]}
+
+    def get_retry_excluded_uuids(self, max_attempts: int) -> set[str]:
+        """UUIDs whose latest attempts exhausted the retry budget."""
+        placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        failed_holders = ", ".join("?" for _ in FAILED_STATUSES)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""SELECT uuid FROM uploads
+                    WHERE status IN ({failed_holders})
+                      AND uuid NOT IN (
+                          SELECT uuid FROM uploads WHERE status IN ({placeholders})
+                      )
+                    GROUP BY uuid
+                    HAVING MAX(attempt_count) >= ?""",
+                (*FAILED_STATUSES, *SUCCESS_STATUSES, int(max_attempts)),
+            ).fetchall()
+        return {row["uuid"] for row in rows if row["uuid"]}
+
+    def get_eligible_failed(self, max_attempts: int) -> List[Dict[str, Any]]:
+        """Return the latest failed/interrupted row per UUID still eligible."""
+        success_holders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        failed_holders = ", ".join("?" for _ in FAILED_STATUSES)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""SELECT u.* FROM uploads u
+                    WHERE u.status IN ({failed_holders})
+                      AND u.attempt_count < ?
+                      AND u.uuid NOT IN (
+                          SELECT uuid FROM uploads WHERE status IN ({success_holders})
+                      )
+                      AND u.id = (
+                          SELECT MAX(x.id) FROM uploads x
+                          WHERE x.uuid = u.uuid AND x.status IN ({failed_holders})
+                      )
+                    ORDER BY u.id ASC""",
+                (
+                    *FAILED_STATUSES,
+                    int(max_attempts),
+                    *SUCCESS_STATUSES,
+                    *FAILED_STATUSES,
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_upload(self, row_id: int) -> Optional[Dict[str, Any]]:
-        """Retrieve a single upload record by row ID."""
-        row = self.conn.execute("SELECT * FROM uploads WHERE id = ?", (row_id,)).fetchone()
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM uploads WHERE id = ?", (row_id,)).fetchone()
         return dict(row) if row else None
 
     def get_uploads_by_uuid(self, uuid: str) -> List[Dict[str, Any]]:
-        """Retrieve all upload records for a given Apple Photos UUID."""
-        rows = self.conn.execute("SELECT * FROM uploads WHERE uuid = ? ORDER BY id", (uuid,)).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM uploads WHERE uuid = ? ORDER BY id", (uuid,)
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_all_uploads(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Retrieve all upload records, optionally filtered by status."""
-        if status:
-            rows = self.conn.execute("SELECT * FROM uploads WHERE status = ? ORDER BY id", (status,)).fetchall()
-        else:
-            rows = self.conn.execute("SELECT * FROM uploads ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            if status:
+                rows = self.conn.execute(
+                    "SELECT * FROM uploads WHERE status = ? ORDER BY id", (status,)
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM uploads ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
 
-    def close(self):
-        self.conn.close()
+    def list_uploads(
+        self,
+        page: int = 1,
+        limit: int = 50,
+        filter_name: str = "all",
+        search: str = "",
+        sort: str = "newest",
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Return a page of uploads and the total row count."""
+        page = max(1, int(page))
+        limit = max(1, min(int(limit), 200))
+        offset = (page - 1) * limit
+
+        where: List[str] = []
+        params: List[Any] = []
+
+        clause = _UPLOAD_FILTERS.get(filter_name)
+        if clause:
+            where.append(clause)
+
+        search = (search or "").strip()[:200]
+        if search:
+            pattern = f"%{_escape_like(search)}%"
+            where.append(
+                """(original_filename LIKE ? ESCAPE '\\'
+                    OR capture_date LIKE ? ESCAPE '\\'
+                    OR upload_timestamp LIKE ? ESCAPE '\\'
+                    OR uploaded_at LIKE ? ESCAPE '\\'
+                    OR uuid LIKE ? ESCAPE '\\'
+                    OR CAST(telegram_message_id AS TEXT) LIKE ? ESCAPE '\\')"""
+            )
+            params.extend([pattern] * 6)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        order_sql = "ASC" if sort == "oldest" else "DESC"
+
+        with self._lock:
+            total = int(
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM uploads {where_sql}", params
+                ).fetchone()[0]
+            )
+            rows = self.conn.execute(
+                f"""SELECT * FROM uploads {where_sql}
+                    ORDER BY COALESCE(uploaded_at, upload_timestamp) {order_sql}, id {order_sql}
+                    LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], total
+
+    def get_metrics(self) -> Dict[str, Any]:
+        success_holders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        failed_holders = ", ".join("?" for _ in FAILED_STATUSES)
+        with self._lock:
+            success_row = self.conn.execute(
+                f"""SELECT
+                        COALESCE(SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END), 0) AS photos,
+                        COALESCE(SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END), 0) AS videos,
+                        COUNT(*) AS total,
+                        COALESCE(SUM(original_filesize), 0) AS bytes
+                    FROM uploads WHERE status IN ({success_holders})""",
+                SUCCESS_STATUSES,
+            ).fetchone()
+            failed = int(
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM uploads WHERE status IN ({failed_holders})",
+                    FAILED_STATUSES,
+                ).fetchone()[0]
+            )
+            pending = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM uploads WHERE status = 'pending'"
+                ).fetchone()[0]
+            )
+            last_success = self.conn.execute(
+                f"""SELECT MAX(COALESCE(uploaded_at, upload_timestamp))
+                    FROM uploads WHERE status IN ({success_holders})""",
+                SUCCESS_STATUSES,
+            ).fetchone()[0]
+        return {
+            "photos": int(success_row["photos"] or 0),
+            "videos": int(success_row["videos"] or 0),
+            "total": int(success_row["total"] or 0),
+            "bytes": int(success_row["bytes"] or 0),
+            "failed": failed,
+            "pending": pending,
+            "last_success_timestamp": last_success,
+        }
+
+    def get_status_counts(self) -> Dict[str, int]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS count FROM uploads GROUP BY status"
+            ).fetchall()
+        return {row["status"]: int(row["count"]) for row in rows}
+
+    # ------------------------------------------------------------------
+    # Sync session history
+    # ------------------------------------------------------------------
+    def create_sync_session(
+        self,
+        session_id: str,
+        trigger: str,
+        mode: str,
+        media_type: str,
+        started_at: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO sync_sessions
+                    (id, trigger, mode, media_type, started_at, status)
+                    VALUES (?, ?, ?, ?, ?, 'running')""",
+                (session_id, trigger, mode, media_type, started_at or _utc_now()),
+            )
+            self.conn.commit()
+
+    def finish_sync_session(
+        self,
+        session_id: str,
+        status: str,
+        ended_at: Optional[str] = None,
+        items_discovered: int = 0,
+        items_uploaded: int = 0,
+        items_skipped: int = 0,
+        items_failed: int = 0,
+        bytes_transferred: int = 0,
+        error: Optional[str] = None,
+        report_text: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        ended = ended_at or _utc_now()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT started_at FROM sync_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            duration = None
+            if row and row["started_at"]:
+                try:
+                    started_dt = datetime.datetime.fromisoformat(row["started_at"])
+                    ended_dt = datetime.datetime.fromisoformat(ended)
+                    duration = max(0.0, (ended_dt - started_dt).total_seconds())
+                except ValueError:
+                    duration = None
+            self.conn.execute(
+                """UPDATE sync_sessions SET
+                    ended_at = ?, duration_seconds = ?, items_discovered = ?,
+                    items_uploaded = ?, items_skipped = ?, items_failed = ?,
+                    bytes_transferred = ?, status = ?, error = ?, report_text = ?
+                WHERE id = ?""",
+                (
+                    ended,
+                    duration,
+                    int(items_discovered),
+                    int(items_uploaded),
+                    int(items_skipped),
+                    int(items_failed),
+                    int(bytes_transferred),
+                    status,
+                    sanitize_error_text(error) if error else None,
+                    report_text,
+                    session_id,
+                ),
+            )
+            self.conn.commit()
+        return self.get_sync_session(session_id)
+
+    def get_sync_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM sync_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_sync_sessions(self, limit: int = 20) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit), 100))
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM sync_sessions ORDER BY started_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_last_sync_session(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM sync_sessions ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_last_successful_sync(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT * FROM sync_sessions
+                    WHERE status IN ('completed', 'completed_with_errors')
+                    ORDER BY ended_at DESC LIMIT 1"""
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def checkpoint(self) -> None:
+        try:
+            with self._lock:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self.conn.commit()
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def sanitize_error_text(value: Any) -> str:
+    """Sanitise an arbitrary error value for storage in ``last_error``."""
+    from dayvault.security import sanitize_text
+
+    return sanitize_text(value, max_length=500)

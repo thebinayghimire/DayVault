@@ -75,11 +75,14 @@ class DayVaultTelegramClient:
         api_id: Optional[int] = None,
         api_hash: Optional[str] = None,
         allow_media_upload: bool = False,
+        prompt_if_missing: bool = True,
     ):
         setup_secure_session_directory()
         
         if api_id is None or api_hash is None:
-            self.api_id, self.api_hash = get_telegram_credentials(prompt_if_missing=True)
+            self.api_id, self.api_hash = get_telegram_credentials(
+                prompt_if_missing=prompt_if_missing
+            )
         else:
             self.api_id = api_id
             self.api_hash = api_hash

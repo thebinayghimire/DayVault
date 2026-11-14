@@ -11,6 +11,7 @@ deletes the local transient file upon delivery.
 Net MacBook storage used: 0 MB.
 """
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -21,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from pyicloud import PyiCloudService
 from pyicloud.exceptions import (
@@ -29,7 +30,7 @@ from pyicloud.exceptions import (
     PyiCloudAPIResponseException,
     PyiCloudException,
 )
-from telethon.tl.types import DocumentAttributeFilename
+from telethon.tl.types import DocumentAttributeFilename, MessageMediaPhoto
 
 from dayvault.client import DayVaultTelegramClient
 from dayvault.keychain import (
@@ -38,6 +39,8 @@ from dayvault.keychain import (
     get_stored_apple_password,
     store_apple_credentials,
 )
+from dayvault.photos import compute_sha256
+from dayvault.security import sanitize_error, sanitize_filename
 from dayvault.tracker import UploadTracker
 from dayvault.uploader import (
     _convert_heic_to_jpeg,
@@ -59,6 +62,11 @@ class ICloudError(Exception):
 
 class ICloudAuthError(ICloudError):
     """Raised when authentication or 2FA with Apple ID fails."""
+    pass
+
+
+class ICloudCancelled(ICloudError):
+    """Raised when a cooperative cancellation stops a transfer."""
     pass
 
 
@@ -169,8 +177,40 @@ class ICloudPhotosManager:
             if not self.api.validate_verification_code(device, code):
                 raise ICloudAuthError("Failed to verify 2SA code.")
 
+        self._harden_session_files()
         logger.info("iCloud authentication successful.")
         return self.api
+
+    def _harden_session_files(self) -> None:
+        """Keep pyicloud cookie/session files at mode 0600."""
+        try:
+            for item in self.session_dir.iterdir():
+                if item.is_file():
+                    try:
+                        os.chmod(item, 0o600)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self.api is not None
+
+    def close(self) -> None:
+        """Best-effort close of the underlying requests session."""
+        api = self.api
+        self.api = None
+        if api is None:
+            return
+        for attr in ("session", "_session"):
+            session = getattr(api, attr, None)
+            if session is not None and hasattr(session, "close"):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                break
 
     def discover_media(
         self,
@@ -250,41 +290,152 @@ class ICloudPhotosManager:
         return items
 
 
+ProgressCallback = Callable[[Dict[str, Any]], None]
+CancelCheck = Callable[[], bool]
+
+
+def _emit_progress(
+    callback: Optional[ProgressCallback],
+    stage: str,
+    **data: Any,
+) -> None:
+    """Invoke a progress callback without ever letting it break a transfer."""
+    if callback is None:
+        return
+    payload: Dict[str, Any] = {"stage": stage}
+    payload.update(data)
+    try:
+        callback(payload)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("Progress callback failed", exc_info=True)
+
+
+def _check_cancel(should_cancel: Optional[CancelCheck]) -> None:
+    if should_cancel is not None and should_cancel():
+        raise ICloudCancelled("Cancelled by user.")
+
+
 def stream_icloud_asset_to_file(
     item: ICloudMediaItem,
     dest_path: Path,
     chunk_size: int = 1024 * 1024,
+    progress_callback: Optional[ProgressCallback] = None,
+    should_cancel: Optional[CancelCheck] = None,
 ) -> str:
     """
     Stream an iCloud asset directly into dest_path and compute its SHA-256 hash.
-    Enforces mode 0600 on the written file.
+
+    - Never buffers the whole asset in memory when a streaming URL is available.
+    - Calls ``progress_callback`` with ``{"stage": "downloading", ...}`` payloads.
+    - Aborts between chunks when ``should_cancel()`` returns True.
+    - Enforces mode 0600 on the written file.
     """
     hasher = hashlib.sha256()
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    total = int(item.size or 0) or None
+    written = 0
+
+    _check_cancel(should_cancel)
+    _emit_progress(
+        progress_callback,
+        "downloading",
+        filename=item.filename,
+        bytes_transferred=0,
+        total_bytes=total,
+        percent=0.0 if total else None,
+    )
+
+    # Always invalidate cached pre-signed resources to get a brand-new signed URL right before streaming
+    item.asset._resources = None
     url = item.asset.download_url("original")
     if url and hasattr(item.asset, "_service") and hasattr(item.asset._service, "session"):
         session = item.asset._service.session
-        resp = session.get(url, stream=True)
-        resp.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=chunk_size):
-                if chunk:
-                    f.write(chunk)
+        response = None
+        for attempt in range(2):
+            response = session.get(url, stream=True)
+            if response.status_code in (401, 403, 410) and attempt == 0:
+                logger.info("URL expired (%d) for %s; refreshing signed URL from Apple...", response.status_code, item.filename)
+                item.asset._resources = None
+                if hasattr(item.asset, "_refresh_from_library"):
+                    try:
+                        item.asset._refresh_from_library()
+                    except Exception:
+                        pass
+                fresh_url = item.asset.download_url("original")
+                if fresh_url:
+                    url = fresh_url
+                    continue
+            break
+
+        try:
+            if hasattr(response, "raise_for_status"):
+                response.raise_for_status()
+            header_total = None
+            headers = getattr(response, "headers", None) or {}
+            try:
+                header_total = int(headers.get("Content-Length") or 0) or None
+            except (TypeError, ValueError):
+                header_total = None
+            if header_total:
+                total = header_total
+
+            with open(dest_path, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    _check_cancel(should_cancel)
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
                     hasher.update(chunk)
+                    written += len(chunk)
+                    _emit_progress(
+                        progress_callback,
+                        "downloading",
+                        filename=item.filename,
+                        bytes_transferred=written,
+                        total_bytes=total,
+                        percent=(round(written / total * 100, 1) if total else None),
+                    )
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
     else:
         raw_bytes = item.asset.download("original")
+        _check_cancel(should_cancel)
         if raw_bytes is None:
             raise RuntimeError(f"Could not download asset {item.id} from iCloud.")
-        with open(dest_path, "wb") as f:
-            f.write(raw_bytes)
+        with open(dest_path, "wb") as handle:
+            handle.write(raw_bytes)
             hasher.update(raw_bytes)
+        written = len(raw_bytes)
+        if total is None:
+            total = written
+        _emit_progress(
+            progress_callback,
+            "downloading",
+            filename=item.filename,
+            bytes_transferred=written,
+            total_bytes=total,
+            percent=100.0 if total else None,
+        )
 
     try:
         os.chmod(dest_path, 0o600)
     except OSError:
         pass
 
+    _emit_progress(
+        progress_callback,
+        "download_complete",
+        filename=item.filename,
+        bytes_transferred=written,
+        total_bytes=total,
+        percent=100.0 if total else None,
+    )
     return hasher.hexdigest()
 
 
@@ -344,20 +495,137 @@ class ICloudZeroStorageUploader:
             "mac_storage_policy": "Zero persistent storage: transient file deleted immediately after Telegram delivery",
         }
 
+    # ------------------------------------------------------------------
+    # Cleanup helpers
+    # ------------------------------------------------------------------
+    def _owned_transient_remaining(self) -> List[str]:
+        """Names of app-owned transient files still present in staging."""
+        remaining: List[str] = []
+        try:
+            for entry in os.scandir(self.staging_dir):
+                if entry.is_file(follow_symlinks=False) and entry.name.startswith("transient_"):
+                    remaining.append(entry.name)
+                elif entry.is_dir(follow_symlinks=False) and entry.name == "verification":
+                    try:
+                        for sub in os.scandir(entry.path):
+                            if sub.is_file(follow_symlinks=False) and sub.name.startswith("verify_"):
+                                remaining.append(f"verification/{sub.name}")
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return remaining
+
+    def _cleanup_paths(self, paths: List[Optional[Path]]) -> Dict[str, Any]:
+        """
+        Delete this transfer's transient files and verify deletion.
+
+        Only paths created by this transfer are removed. Legacy staging
+        artifacts (``IMG_*_preview.jpg``, ``export_test/``) are never touched.
+        """
+        removed: List[str] = []
+        failed: List[str] = []
+
+        for path in paths:
+            if path is None:
+                continue
+            try:
+                if path.exists():
+                    path.unlink()
+                if path.exists():
+                    failed.append(f"{path.name}: still present after deletion")
+                else:
+                    removed.append(path.name)
+            except OSError as exc:
+                failed.append(f"{path.name}: {sanitize_error(exc, 160)}")
+
+        remaining = self._owned_transient_remaining()
+        verified = not failed
+        return {
+            "verified": verified,
+            "removed": removed,
+            "failed": failed,
+            "owned_transient_remaining": len(remaining),
+            "permanent_mac_storage_used": "0 MB" if verified else "cleanup failed",
+        }
+
+    # ------------------------------------------------------------------
+    # Optional post-upload verification
+    # ------------------------------------------------------------------
+    async def _verify_delivery(
+        self,
+        client: DayVaultTelegramClient,
+        msg: Any,
+        expected_sha256: str,
+        expected_size: int,
+        item: ICloudMediaItem,
+    ) -> Dict[str, Any]:
+        """
+        Download the delivered Telegram media back to a temporary verification
+        file, hash it, and delete it again. Never leaves a persistent copy.
+        """
+        verification_dir = self.staging_dir / "verification"
+        verification_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(verification_dir, 0o700)
+        except OSError:
+            pass
+
+        target = verification_dir / (
+            f"verify_{uuid.uuid4().hex[:12]}_{sanitize_filename(item.filename)}"
+        )
+        try:
+            _emit_progress(None, "verifying")
+            downloaded = await client.client.download_media(msg, file=str(target))
+            path = Path(downloaded) if downloaded else target
+            if not path.exists():
+                return {
+                    "verified": False,
+                    "error": "Telegram media could not be downloaded for verification.",
+                }
+            downloaded_sha = compute_sha256(path)
+            downloaded_size = path.stat().st_size
+            match = downloaded_sha == expected_sha256
+            return {
+                "verified": bool(match),
+                "downloaded_sha256": downloaded_sha,
+                "downloaded_size": downloaded_size,
+                "integrity_match": bool(match),
+                "recompression_detected": not match,
+                "error": None if match else "Delivered bytes differ from the uploaded bytes.",
+            }
+        except Exception as exc:
+            return {"verified": False, "error": sanitize_error(exc, 240)}
+        finally:
+            try:
+                if target.exists():
+                    target.unlink()
+            except OSError:
+                logger.warning("Could not delete verification file %s", target.name)
+
+    # ------------------------------------------------------------------
+    # Main lifecycle
+    # ------------------------------------------------------------------
     async def stream_and_upload(
         self,
         item: ICloudMediaItem,
         client: DayVaultTelegramClient,
         caption: Optional[str] = None,
         include_caption: bool = False,
+        progress_callback: Optional[ProgressCallback] = None,
+        should_cancel: Optional[CancelCheck] = None,
+        sync_session_id: Optional[str] = None,
+        attempt_number: int = 1,
+        verify: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute the zero-storage upload lifecycle:
-        1. Stream asset from iCloud to transient file.
-        2. Compute SHA-256.
-        3. Upload to Telegram Saved Messages (clean media by default, no caption text unless requested).
-        4. Record in SQLite tracker.
-        5. GUARANTEED: Delete transient file in finally block.
+        1. Stream asset from iCloud to a transient file (in a worker thread).
+        2. Compute SHA-256 while streaming.
+        3. Upload to Telegram Saved Messages (clean media by default).
+        4. Record delivery in SQLite.
+        5. GUARANTEED: delete the transient file and converted preview.
+        6. Verify the files are actually gone.
         """
         if self.tracker.is_uploaded(uuid=item.id):
             logger.info("Skipping asset %s (%s) — already uploaded.", item.id, item.filename)
@@ -368,23 +636,53 @@ class ICloudZeroStorageUploader:
                 "reason": "already_uploaded",
             }
 
-        transient_name = f"transient_{uuid.uuid4().hex[:8]}_{item.filename}"
+        safe_name = sanitize_filename(item.filename)
+        transient_name = f"transient_{uuid.uuid4().hex[:12]}_{safe_name}"
         transient_path = self.staging_dir / transient_name
         preview_converted_path: Optional[Path] = None
 
+        row_id: Optional[int] = None
+        msg: Any = None
+        source_sha256 = ""
+        actual_size = 0
+        upload_target = transient_path
+        cancel = should_cancel or (lambda: False)
+
+        _emit_progress(
+            progress_callback,
+            "starting",
+            filename=item.filename,
+            media_type="video" if item.is_video else "photo",
+            size_bytes=item.size,
+        )
+
         try:
             logger.info("Streaming %s (%s) from iCloud...", item.filename, _format_size(item.size))
-            source_sha256 = stream_icloud_asset_to_file(item, transient_path)
+            source_sha256 = await asyncio.to_thread(
+                stream_icloud_asset_to_file,
+                item,
+                transient_path,
+                1024 * 1024,
+                progress_callback,
+                cancel,
+            )
             actual_size = os.path.getsize(transient_path)
+            _check_cancel(cancel)
 
-            upload_target = transient_path
             converted = False
-
             if self.upload_mode == "preview":
                 if not item.is_video and item.extension in ("HEIC", "HEIF"):
-                    preview_converted_path = _convert_heic_to_jpeg(transient_path, self.staging_dir)
+                    _emit_progress(
+                        progress_callback,
+                        "converting",
+                        filename=item.filename,
+                    )
+                    preview_converted_path = await asyncio.to_thread(
+                        _convert_heic_to_jpeg, transient_path, self.staging_dir
+                    )
                     upload_target = preview_converted_path
                     converted = True
+            _check_cancel(cancel)
 
             final_caption: Optional[str] = None
             if caption is not None:
@@ -399,7 +697,6 @@ class ICloudZeroStorageUploader:
                     f"Orig SHA-256: {source_sha256[:16]}..."
                 )
 
-            # Record pending in tracker
             row_id = self.tracker.record_upload(
                 uuid=item.id,
                 original_filename=item.filename,
@@ -411,10 +708,40 @@ class ICloudZeroStorageUploader:
                 exported_path="icloud_stream_transient",
                 upload_mode=self.upload_mode,
                 status="pending",
-                notes="Streamed directly from iCloud (Zero Mac Storage)",
+                notes=(
+                    "Streamed directly from iCloud (Zero Mac Storage)"
+                    + ("; HEIC converted to JPEG preview" if converted else "")
+                ),
+                sync_session_id=sync_session_id,
+                attempt_count=max(1, int(attempt_number)),
             )
 
-            # Upload to Telegram
+            _emit_progress(
+                progress_callback,
+                "uploading",
+                filename=item.filename,
+                bytes_transferred=0,
+                total_bytes=os.path.getsize(upload_target),
+                percent=0.0,
+            )
+
+            upload_total = os.path.getsize(upload_target)
+
+            def telegram_progress(current: int, total: int) -> None:
+                _check_cancel(cancel)
+                _emit_progress(
+                    progress_callback,
+                    "uploading",
+                    filename=item.filename,
+                    bytes_transferred=int(current or 0),
+                    total_bytes=int(total or upload_total),
+                    percent=(
+                        round(float(current) / float(total) * 100, 1)
+                        if total
+                        else None
+                    ),
+                )
+
             logger.info("Uploading %s to Telegram Saved Messages...", item.filename)
             if self.upload_mode == "document":
                 msg = await client.client.send_file(
@@ -423,6 +750,7 @@ class ICloudZeroStorageUploader:
                     caption=final_caption,
                     force_document=True,
                     attributes=[DocumentAttributeFilename(item.filename)],
+                    progress_callback=telegram_progress,
                 )
             else:
                 msg = await client.client.send_file(
@@ -431,9 +759,10 @@ class ICloudZeroStorageUploader:
                     caption=final_caption,
                     force_document=False,
                     supports_streaming=item.is_video,
+                    progress_callback=telegram_progress,
                 )
 
-            # Record Telegram delivery
+            _check_cancel(cancel)
             tg_file_id, tg_file_size, delivered_type = _extract_telegram_media_metadata(msg)
             self.tracker.update_telegram_delivery(
                 row_id=row_id,
@@ -441,35 +770,111 @@ class ICloudZeroStorageUploader:
                 telegram_file_id=tg_file_id,
                 telegram_file_size=tg_file_size,
             )
-
             logger.info("Uploaded successfully to Telegram (Message ID: %s).", msg.id)
 
-            return {
+            _emit_progress(
+                progress_callback,
+                "uploaded",
+                filename=item.filename,
+                telegram_message_id=msg.id,
+                bytes_transferred=upload_total,
+                total_bytes=upload_total,
+                percent=100.0,
+            )
+
+            status = "uploaded"
+            verification: Optional[Dict[str, Any]] = None
+            if verify:
+                expected_sha256 = await asyncio.to_thread(compute_sha256, upload_target)
+                _emit_progress(
+                    progress_callback,
+                    "verifying",
+                    filename=item.filename,
+                    telegram_message_id=msg.id,
+                )
+                verification = await self._verify_delivery(
+                    client, msg, expected_sha256, upload_total, item
+                )
+                if verification.get("verified"):
+                    self.tracker.update_verification(
+                        row_id,
+                        downloaded_sha256=verification["downloaded_sha256"],
+                        integrity_match=True,
+                        recompression_detected=False,
+                        notes="Bit-exact delivery verified against the uploaded file.",
+                        status="verified",
+                    )
+                    status = "verified"
+                else:
+                    self.tracker.update_verification(
+                        row_id,
+                        downloaded_sha256=verification.get("downloaded_sha256") or "",
+                        integrity_match=False,
+                        recompression_detected=True,
+                        notes=(
+                            verification.get("error")
+                            or "Delivery verification did not match."
+                        ),
+                        status="uploaded",
+                    )
+
+            result: Dict[str, Any] = {
                 "id": item.id,
                 "filename": item.filename,
-                "status": "uploaded",
+                "status": status,
                 "telegram_message_id": msg.id,
                 "telegram_file_id": tg_file_id,
                 "telegram_file_size": tg_file_size,
                 "source_sha256": source_sha256,
                 "size_bytes": actual_size,
                 "delivered_type": delivered_type,
+                "converted_preview": converted,
                 "transient_file_deleted": True,
                 "permanent_mac_storage_used": "0 MB",
             }
+            if verification is not None:
+                result["verification"] = verification
+            return result
+
+        except ICloudCancelled:
+            if row_id is not None:
+                try:
+                    self.tracker.mark_failed(row_id, "Cancelled by user", status="interrupted")
+                except Exception:  # pragma: no cover - defensive
+                    logger.warning("Could not mark cancelled row %s", row_id)
+            logger.info("Cancelled iCloud transfer for %s", item.filename)
+            raise
+        except Exception as exc:
+            if row_id is not None:
+                try:
+                    self.tracker.mark_failed(row_id, exc)
+                except Exception:  # pragma: no cover - defensive
+                    logger.warning("Could not mark failed row %s", row_id)
+            raise
 
         finally:
-            # ZERO MAC STORAGE GUARANTEE: Wipe transient file and any converted preview
-            if transient_path.exists():
+            # ZERO MAC STORAGE GUARANTEE: wipe transient file and converted preview,
+            # then verify the deletion actually succeeded.
+            cleanup = self._cleanup_paths([transient_path, preview_converted_path])
+            if row_id is not None:
                 try:
-                    transient_path.unlink()
-                    logger.debug("Deleted transient staging file: %s", transient_path)
-                except Exception as e:
-                    logger.warning("Failed to delete transient file %s: %e", transient_path, e)
+                    self.tracker.record_cleanup(
+                        row_id,
+                        cleanup["verified"],
+                        None
+                        if cleanup["verified"]
+                        else "; ".join(cleanup["failed"]) or "cleanup verification failed",
+                    )
+                except Exception:  # pragma: no cover - defensive
+                    logger.warning("Could not record cleanup result for row %s", row_id)
+            if not cleanup["verified"]:
+                logger.warning(
+                    "Transient cleanup verification failed: %s",
+                    "; ".join(cleanup["failed"])[:300],
+                )
+            else:
+                logger.debug(
+                    "Transient cleanup verified (%d file(s) removed).", len(cleanup["removed"])
+                )
+            _emit_progress(progress_callback, "cleanup", **cleanup)
 
-            if preview_converted_path and preview_converted_path.exists():
-                try:
-                    preview_converted_path.unlink()
-                    logger.debug("Deleted preview conversion file: %s", preview_converted_path)
-                except Exception as e:
-                    logger.warning("Failed to delete preview file %s: %e", preview_converted_path, e)

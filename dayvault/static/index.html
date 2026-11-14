@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>DayVault — iCloud Backup</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" role="img" focusable="false">
+          <path d="M16 3.5 27 9.2v13.6L16 28.5 5 22.8V9.2L16 3.5Z" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M10.5 16.2l3.6 3.6 7.4-7.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="brand-text">
+        <strong>DayVault</strong>
+        <small>iCloud → Telegram</small>
+      </span>
+    </div>
+
+    <div class="topbar-right">
+      <span id="authBanner" class="banner-inline" hidden></span>
+      <span id="connState" class="conn conn--off" title="Live connection">
+        <span class="dot"></span><span id="connLabel">Connecting</span>
+      </span>
+      <span id="statePill" class="pill pill--idle">Idle</span>
+      <span class="version" id="versionLabel">v—</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="card hero" aria-labelledby="heroTitle">
+      <div class="hero-head">
+        <div>
+          <p class="eyebrow">Backup status</p>
+          <h1 id="heroTitle">Standing by</h1>
+          <p class="subtle" id="heroSub">Loading DayVault state…</p>
+        </div>
+        <div class="hero-actions">
+          <button id="startBtn" class="btn btn--primary" type="button">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Back up now</span>
+          </button>
+          <button id="pauseBtn" class="btn" type="button" hidden>Pause</button>
+          <button id="resumeBtn" class="btn" type="button" hidden>Resume</button>
+          <button id="cancelBtn" class="btn btn--danger" type="button" hidden>Cancel</button>
+          <button id="retryBtn" class="btn" type="button">Retry failed</button>
+        </div>
+      </div>
+
+      <div class="progress-block" id="progressBlock" hidden>
+        <div class="progress-meta">
+          <span id="currentFile" class="mono"></span>
+          <span id="currentStage" class="subtle"></span>
+          <span id="itemPercent" class="mono"></span>
+        </div>
+        <div class="bar bar--item"><span id="itemBar"></span></div>
+        <div class="progress-meta progress-meta--small">
+          <span id="overallLabel">Session progress</span>
+          <span id="overallPercent" class="mono"></span>
+        </div>
+        <div class="bar"><span id="overallBar"></span></div>
+      </div>
+
+      <div class="hero-stats" id="heroStats">
+        <div class="stat"><span class="stat-label">Uploaded this session</span><strong id="sessionUploaded">—</strong></div>
+        <div class="stat"><span class="stat-label">Skipped</span><strong id="sessionSkipped">—</strong></div>
+        <div class="stat"><span class="stat-label">Failed</span><strong id="sessionFailed">—</strong></div>
+        <div class="stat"><span class="stat-label">Session data</span><strong id="sessionBytes">—</strong></div>
+        <div class="stat"><span class="stat-label">Next automatic run</span><strong id="nextRun">—</strong></div>
+      </div>
+
+      <p class="report" id="lastReport" hidden></p>
+    </section>
+
+    <section class="metrics" aria-label="Library totals">
+      <div class="card metric">
+        <span class="metric-icon" aria-hidden="true">▦</span>
+        <span class="metric-label">Backed up</span>
+        <strong class="metric-value" id="metricTotal">—</strong>
+        <span class="metric-sub" id="metricBreakdown">—</span>
+      </div>
+      <div class="card metric">
+        <span class="metric-icon" aria-hidden="true">⇪</span>
+        <span class="metric-label">Total data</span>
+        <strong class="metric-value" id="metricBytes">—</strong>
+        <span class="metric-sub" id="metricBytesSub">Verified deliveries</span>
+      </div>
+      <div class="card metric">
+        <span class="metric-icon" aria-hidden="true">✓</span>
+        <span class="metric-label">Last successful</span>
+        <strong class="metric-value metric-value--small" id="metricLast">—</strong>
+        <span class="metric-sub" id="metricLastSub">No completed run yet</span>
+      </div>
+      <div class="card metric">
+        <span class="metric-icon metric-icon--warn" aria-hidden="true">!</span>
+        <span class="metric-label">Needs attention</span>
+        <strong class="metric-value" id="metricFailed">—</strong>
+        <span class="metric-sub" id="metricFailedSub">Failed attempts</span>
+      </div>
+    </section>
+
+    <div class="columns">
+      <section class="card automation" aria-labelledby="autoTitle">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">Automation</p>
+            <h2 id="autoTitle">Schedule</h2>
+          </div>
+          <label class="switch" title="Enable automatic backups">
+            <input type="checkbox" id="autoSyncToggle">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="field-grid">
+          <label class="field">
+            <span>Frequency</span>
+            <select id="scheduleSelect"></select>
+          </label>
+          <label class="field">
+            <span>Upload format</span>
+            <select id="uploadModeSelect"></select>
+          </label>
+          <label class="field">
+            <span>Media</span>
+            <select id="mediaTypeSelect"></select>
+          </label>
+          <label class="field">
+            <span>Max items per run</span>
+            <input id="maxItemsInput" type="number" min="0" step="1" inputmode="numeric" placeholder="0 = unlimited">
+          </label>
+          <label class="field">
+            <span>Battery pause threshold</span>
+            <input id="batteryThresholdInput" type="number" min="0" max="100" step="1" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>Retry attempts</span>
+            <input id="maxRetriesInput" type="number" min="0" max="10" step="1" inputmode="numeric">
+          </label>
+        </div>
+
+        <div class="toggles">
+          <label class="check"><input type="checkbox" id="batteryPauseToggle"><span>Pause on low battery</span></label>
+          <label class="check"><input type="checkbox" id="lowPowerToggle"><span>Pause in Low Power Mode</span></label>
+          <label class="check"><input type="checkbox" id="resumeAcToggle"><span>Resume when on power adapter</span></label>
+          <label class="check"><input type="checkbox" id="notificationsToggle"><span>Native notifications</span></label>
+          <label class="check"><input type="checkbox" id="verifyToggle"><span>Verify delivery (slower, temporary download)</span></label>
+          <label class="check check--danger"><input type="checkbox" id="dryRunToggle"><span>Dry run — discover only, never upload</span></label>
+        </div>
+
+        <div class="automation-foot">
+          <button id="saveSettingsBtn" class="btn btn--primary" type="button">Save settings</button>
+          <span class="subtle" id="saveHint">Changes apply immediately.</span>
+        </div>
+      </section>
+
+      <section class="card system" aria-labelledby="sysTitle">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">Mac</p>
+            <h2 id="sysTitle">System</h2>
+          </div>
+          <button id="refreshSystemBtn" class="icon-btn" type="button" title="Refresh system status">⟳</button>
+        </div>
+
+        <dl class="system-list">
+          <div><dt>Power</dt><dd id="sysPower">—</dd></div>
+          <div><dt>Battery</dt><dd id="sysBattery">—</dd></div>
+          <div><dt>Low Power Mode</dt><dd id="sysLpm">—</dd></div>
+          <div><dt>Network</dt><dd id="sysNetwork">—</dd></div>
+          <div><dt>Disk free</dt><dd id="sysDisk">—</dd></div>
+          <div><dt>Transient staging</dt><dd id="sysStaging">—</dd></div>
+          <div><dt>Telegram</dt><dd id="sysTelegram">—</dd></div>
+          <div><dt>iCloud</dt><dd id="sysIcloud">—</dd></div>
+        </dl>
+
+        <div class="system-actions">
+          <button id="inventoryBtn" class="btn btn--small" type="button">Refresh iCloud inventory</button>
+          <button id="cleanupBtn" class="btn btn--small" type="button">Clean transient files</button>
+          <button id="notifyTestBtn" class="btn btn--small" type="button">Test notification</button>
+        </div>
+        <p class="subtle small" id="stagingNote">Only DayVault-owned <code>transient_*</code> files are ever removed.</p>
+      </section>
+    </div>
+
+    <section class="card uploads" aria-labelledby="uploadsTitle">
+      <div class="card-head card-head--wrap">
+        <div>
+          <p class="eyebrow">Ledger</p>
+          <h2 id="uploadsTitle">Backup history</h2>
+        </div>
+        <div class="filters" role="group" aria-label="Filter backups">
+          <button class="chip is-active" data-filter="all" type="button">All</button>
+          <button class="chip" data-filter="photos" type="button">Photos</button>
+          <button class="chip" data-filter="videos" type="button">Videos</button>
+          <button class="chip" data-filter="verified" type="button">Verified</button>
+          <button class="chip" data-filter="failed" type="button">Failed</button>
+        </div>
+        <label class="search">
+          <span class="visually-hidden">Search backups</span>
+          <input id="searchInput" type="search" placeholder="Search filename, date, message ID…" autocomplete="off">
+        </label>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th scope="col">File</th>
+              <th scope="col">Type</th>
+              <th scope="col">Mode</th>
+              <th scope="col">Size</th>
+              <th scope="col">Status</th>
+              <th scope="col">Delivered</th>
+              <th scope="col"><span class="visually-hidden">Details</span></th>
+            </tr>
+          </thead>
+          <tbody id="uploadsBody">
+            <tr><td colspan="7" class="empty">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="pager">
+        <span class="subtle" id="uploadsMeta">—</span>
+        <div class="pager-buttons">
+          <button id="prevPageBtn" class="btn btn--small" type="button">Previous</button>
+          <button id="nextPageBtn" class="btn btn--small" type="button">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="columns columns--activity">
+      <section class="card activity" aria-labelledby="activityTitle">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">Live</p>
+            <h2 id="activityTitle">Activity</h2>
+          </div>
+          <button id="clearActivityBtn" class="icon-btn" type="button" title="Clear activity">✕</button>
+        </div>
+        <ol class="activity-list" id="activityList" aria-live="polite">
+          <li class="activity-empty" id="activityEmpty">Waiting for events…</li>
+        </ol>
+      </section>
+
+      <section class="card history" aria-labelledby="historyTitle">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">Sessions</p>
+            <h2 id="historyTitle">Recent syncs</h2>
+          </div>
+          <button id="refreshHistoryBtn" class="icon-btn" type="button" title="Refresh history">⟳</button>
+        </div>
+        <ul class="history-list" id="historyList">
+          <li class="empty">Loading…</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="detailDialog" class="dialog">
+    <form method="dialog" class="dialog-head">
+      <h2 id="detailTitle">Backup details</h2>
+      <button class="icon-btn" value="close" aria-label="Close">✕</button>
+    </form>
+    <dl class="detail-list" id="detailList"></dl>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

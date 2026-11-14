@@ -1,0 +1,923 @@
+"""
+dayvault.web_server
+~~~~~~~~~~~~~~~~~~~
+Loopback-only HTTP server for the DayVault dashboard.
+
+Security posture:
+- Binds only to 127.0.0.1.
+- Validates the Host header to block DNS rebinding.
+- Validates Origin / Sec-Fetch-Site for state-changing requests.
+- Requires ``application/json`` for JSON mutation bodies and caps them at 1 MB.
+- Sends a strict Content-Security-Policy and never embeds secrets in responses.
+- Serves a dependency-free static dashboard (no CDN, no build step).
+
+The server runs in a background thread. All asyncio work (starting a sync,
+refreshing inventory) is scheduled onto the main event loop with
+``asyncio.run_coroutine_threadsafe``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import fcntl
+import json
+import logging
+import os
+import platform
+import queue
+import stat
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from dayvault import __version__
+from dayvault.events import EventBus, format_heartbeat, format_retry
+from dayvault.security import is_loopback_host, sanitize_error, sanitize_text
+from dayvault.settings import SettingsError, SettingsStore, SettingsValidationError
+from dayvault.tracker import UploadTracker
+
+logger = logging.getLogger("dayvault.web")
+
+MAX_BODY_BYTES = 1024 * 1024
+MAX_SSE_CLIENTS = 16
+SSE_HEARTBEAT_SECONDS = 15
+SYSTEM_CACHE_SECONDS = 4.0
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+STATIC_FILES: Dict[str, Tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+
+UPLOAD_FILTERS = {"all", "photos", "videos", "uploaded", "failed", "verified"}
+UPLOAD_SORTS = {"newest", "oldest"}
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+}
+
+
+class InstanceLockError(Exception):
+    """Raised when another DayVault web process already holds the lock."""
+
+
+class InstanceLock:
+    """Process-wide advisory lock implemented with ``flock``."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser()
+        self._fd: Optional[int] = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise InstanceLockError(
+                "Another DayVault web process is already running."
+            ) from exc
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        self._fd = fd
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class RequestError(Exception):
+    """Internal HTTP error with a safe client-facing message."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = message
+
+
+class WebApp:
+    """Shared application context for request handlers."""
+
+    def __init__(
+        self,
+        *,
+        tracker: UploadTracker,
+        settings: SettingsStore,
+        events: EventBus,
+        coordinator,
+        scheduler=None,
+        monitor,
+        notifier=None,
+        staging_dir: str | Path,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        static_dir: Optional[str | Path] = None,
+        version: str = __version__,
+    ):
+        self.tracker = tracker
+        self.settings = settings
+        self.events = events
+        self.coordinator = coordinator
+        self.scheduler = scheduler
+        self.monitor = monitor
+        self.notifier = notifier
+        self.staging_dir = Path(staging_dir)
+        self.loop = loop
+        self.static_dir = Path(static_dir or STATIC_DIR)
+        self.version = version
+        self.started_at = time.time()
+
+        self._system_lock = threading.Lock()
+        self._system_cache: Optional[Dict[str, Any]] = None
+        self._system_cache_at = 0.0
+        self._sse_lock = threading.Lock()
+        self._sse_clients = 0
+        self._inventory_lock = threading.Lock()
+        self._inventory: Dict[str, Any] = {
+            "last_refresh_at": None,
+            "count": None,
+            "pending": None,
+            "error": None,
+        }
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def run_coro(self, coro, timeout: float = 8.0):
+        loop = self.loop
+        if loop is None or not loop.is_running():
+            raise RequestError(503, "The application event loop is not running.")
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError as exc:
+            future.cancel()
+            raise RequestError(504, "The operation timed out.") from exc
+
+    def system_snapshot(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._system_lock:
+            if (
+                self._system_cache is not None
+                and now - self._system_cache_at < SYSTEM_CACHE_SECONDS
+            ):
+                return dict(self._system_cache)
+
+        try:
+            power = self.monitor.get_power_snapshot()
+        except Exception:
+            power = {"available": False, "source": "Unknown"}
+        try:
+            network = self.monitor.get_network_status()
+        except Exception:
+            network = "unknown"
+        try:
+            disk = self.monitor.get_disk_status(self.staging_dir)
+        except Exception:
+            disk = {"available": False}
+        try:
+            staging = self.monitor.staging_status(self.staging_dir)
+        except Exception:
+            staging = {"state": "unknown"}
+
+        snapshot = {
+            "power": power,
+            "network": network,
+            "disk": disk,
+            "staging": staging,
+        }
+        with self._system_lock:
+            self._system_cache = snapshot
+            self._system_cache_at = now
+        return dict(snapshot)
+
+    def acquire_sse_slot(self) -> bool:
+        with self._sse_lock:
+            if self._sse_clients >= MAX_SSE_CLIENTS:
+                return False
+            self._sse_clients += 1
+            return True
+
+    def release_sse_slot(self) -> None:
+        with self._sse_lock:
+            self._sse_clients = max(0, self._sse_clients - 1)
+
+    def inventory(self) -> Dict[str, Any]:
+        with self._inventory_lock:
+            return dict(self._inventory)
+
+    async def refresh_inventory(self) -> None:
+        try:
+            media_type = self.settings.get().get("media_type", "all")
+            items = await self.coordinator.engine.discover_media(media_type)
+            successful = self.tracker.get_successful_uuids()
+            excluded = self.tracker.get_retry_excluded_uuids(
+                int(self.settings.get().get("max_retries", 3) or 0)
+            )
+            pending = sum(
+                1
+                for item in items
+                if item.id not in successful and item.id not in excluded
+            )
+            result = {
+                "last_refresh_at": _dt.datetime.now(_dt.timezone.utc).isoformat(
+                    timespec="seconds"
+                ),
+                "count": len(items),
+                "pending": pending,
+                "error": None,
+            }
+            with self._inventory_lock:
+                self._inventory = result
+            self.events.publish("inventory_refreshed", result, level="success")
+        except Exception as exc:
+            message = sanitize_error(exc, 240)
+            with self._inventory_lock:
+                self._inventory = {
+                    **self._inventory,
+                    "last_refresh_at": _dt.datetime.now(_dt.timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
+                    "error": message,
+                }
+            self.events.publish(
+                "inventory_failed", {"error": message}, level="error"
+            )
+
+
+def _status_payload(app: WebApp) -> Dict[str, Any]:
+    sync = app.coordinator.snapshot()
+    scheduler = app.scheduler.snapshot() if app.scheduler is not None else None
+    last_session = app.tracker.get_last_sync_session()
+    if last_session:
+        last_session = dict(last_session)
+        last_session.pop("report_text", None)
+    return {
+        "ok": True,
+        "version": app.version,
+        "server_time": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "uptime_seconds": int(max(0, time.time() - app.started_at)),
+        "sync": sync,
+        "scheduler": scheduler,
+        "metrics": app.tracker.get_metrics(),
+        "system": app.system_snapshot(),
+        "settings": app.settings.get(),
+        "options": app.settings.public()["options"],
+        "last_session": last_session,
+        "inventory": app.inventory(),
+    }
+
+
+def _safe_upload_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    item = dict(row)
+    exported = item.get("exported_path")
+    if exported:
+        item["exported_path"] = (
+            "iCloud stream (transient)"
+            if exported == "icloud_stream_transient"
+            else Path(str(exported)).name
+        )
+    for key in ("source_sha256", "downloaded_sha256"):
+        value = item.get(key)
+        if value and len(value) > 128:
+            item[key] = value[:128]
+    item["original_filename"] = sanitize_text(item.get("original_filename"), 255)
+    item["notes"] = sanitize_text(item.get("notes"), 500) if item.get("notes") else None
+    item["last_error"] = (
+        sanitize_text(item.get("last_error"), 500) if item.get("last_error") else None
+    )
+    return item
+
+
+def _diagnostics_payload(app: WebApp) -> Dict[str, Any]:
+    db_path = Path(app.tracker.db_path)
+    settings_path = Path(app.settings.path)
+
+    def file_info(path: Path) -> Dict[str, Any]:
+        info: Dict[str, Any] = {"path": sanitize_text(str(path), 300), "exists": path.exists()}
+        try:
+            st = path.stat()
+            info["size_bytes"] = st.st_size
+            info["mode"] = oct(stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+        return info
+
+    try:
+        journal = app.tracker.conn.execute("PRAGMA journal_mode").fetchone()[0]
+    except Exception:
+        journal = "unknown"
+
+    return {
+        "version": app.version,
+        "python": sys.version.split()[0],
+        "platform": f"{platform.system()} {platform.release()}",
+        "database": {
+            **file_info(db_path),
+            "journal_mode": journal,
+            "connection_ok": app.tracker.connection_ok(),
+            "status_counts": app.tracker.get_status_counts(),
+        },
+        "settings": file_info(settings_path),
+        "staging": app.system_snapshot().get("staging"),
+        "sync": {
+            "active": app.coordinator.is_running(),
+            "session_id": app.coordinator.snapshot().get("session_id"),
+        },
+        "scheduler": app.scheduler.snapshot() if app.scheduler is not None else None,
+        "inventory": app.inventory(),
+    }
+
+
+class DayVaultRequestHandler(BaseHTTPRequestHandler):
+    """Request handler bound to a :class:`WebApp` via ``server.app``."""
+
+    server_version = "DayVault"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # -- logging -------------------------------------------------------
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        logger.debug("HTTP %s", sanitize_text(fmt % args, 240))
+
+    def log_error(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        logger.warning("HTTP %s", sanitize_text(fmt % args, 240))
+
+    @property
+    def app(self) -> WebApp:
+        return self.server.app  # type: ignore[attr-defined]
+
+    # -- response helpers ---------------------------------------------
+    def _apply_security_headers(self) -> None:
+        for key, value in SECURITY_HEADERS.items():
+            self.send_header(key, value)
+
+    def send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._apply_security_headers()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_static(self, filename: str, content_type: str) -> None:
+        path = self.app.static_dir / filename
+        try:
+            body = path.read_bytes()
+        except OSError:
+            raise RequestError(404, "Not found.")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self._apply_security_headers()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # -- validation ----------------------------------------------------
+    def _validate_host(self) -> None:
+        host = self.headers.get("Host")
+        if not host:
+            raise RequestError(400, "Missing Host header.")
+        parsed = urlsplit("//" + host)
+        if not is_loopback_host(parsed.hostname):
+            raise RequestError(403, "Only loopback hosts are allowed.")
+        expected_port = self.server.server_address[1]
+        if parsed.port is not None and int(parsed.port) != int(expected_port):
+            raise RequestError(403, "Host port does not match the server.")
+
+    def _validate_origin(self) -> None:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if sec_fetch == "cross-site":
+            raise RequestError(403, "Cross-site requests are not allowed.")
+
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if parsed.scheme not in ("http", "https"):
+                raise RequestError(403, "Invalid request origin.")
+            if not is_loopback_host(parsed.hostname):
+                raise RequestError(403, "Only loopback origins are allowed.")
+            expected_port = self.server.server_address[1]
+            if parsed.port is not None and int(parsed.port) != int(expected_port):
+                raise RequestError(403, "Origin port does not match the server.")
+
+    def _read_json(self) -> Dict[str, Any]:
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise RequestError(415, "Content-Type must be application/json.")
+
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise RequestError(411, "Content-Length is required.")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise RequestError(400, "Invalid Content-Length.") from None
+        if length < 0:
+            raise RequestError(400, "Invalid Content-Length.")
+        if length > MAX_BODY_BYTES:
+            # Drain a bounded amount so the client can read the 413 cleanly,
+            # then close the connection; the payload is never parsed.
+            try:
+                self.rfile.read(min(length, MAX_BODY_BYTES * 2))
+            except OSError:
+                pass
+            self.close_connection = True
+            raise RequestError(413, "Request body is too large.")
+
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise RequestError(400, "Body must be valid JSON.") from None
+        if not isinstance(parsed, dict):
+            raise RequestError(400, "JSON body must be an object.")
+        return parsed
+
+    def _query(self) -> Dict[str, list[str]]:
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+    def _int_param(
+        self,
+        values: Dict[str, list[str]],
+        name: str,
+        default: int,
+        minimum: int,
+        maximum: int,
+    ) -> int:
+        raw = values.get(name, [None])[0]
+        if raw is None or raw == "":
+            return default
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError):
+            raise RequestError(400, f"{name} must be an integer.") from None
+        return max(minimum, min(maximum, parsed))
+
+    # -- dispatch ------------------------------------------------------
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._dispatch("HEAD")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            self._validate_host()
+            if method in ("POST", "PATCH", "PUT", "DELETE"):
+                self._validate_origin()
+            self._route(method)
+        except RequestError as exc:
+            self.close_connection = True
+            if method != "HEAD":
+                self.send_json(exc.status, {"ok": False, "error": exc.message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("Unhandled web request error")
+            if method != "HEAD":
+                self.send_json(
+                    500,
+                    {"ok": False, "error": "An internal error occurred.", "detail": sanitize_error(exc, 160)},
+                )
+
+    def _route(self, method: str) -> None:
+        path = unquote(urlsplit(self.path).path)
+        app = self.app
+
+        if method in ("GET", "HEAD"):
+            if path in STATIC_FILES:
+                filename, content_type = STATIC_FILES[path]
+                self.send_static(filename, content_type)
+                return
+            if path == "/api/health":
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        "version": app.version,
+                        "uptime_seconds": int(max(0, time.time() - app.started_at)),
+                    },
+                )
+                return
+            if path == "/api/status":
+                self.send_json(200, _status_payload(app))
+                return
+            if path == "/api/metrics":
+                self.send_json(200, {"ok": True, "metrics": app.tracker.get_metrics()})
+                return
+            if path == "/api/uploads":
+                self._get_uploads()
+                return
+            if path.startswith("/api/uploads/"):
+                self._get_upload_detail(path)
+                return
+            if path == "/api/settings":
+                payload = app.settings.public()
+                self.send_json(200, {"ok": True, **payload})
+                return
+            if path == "/api/sync/history":
+                limit = self._int_param(self._query(), "limit", 20, 1, 100)
+                sessions = app.tracker.list_sync_sessions(limit=limit)
+                self.send_json(200, {"ok": True, "sessions": sessions})
+                return
+            if path == "/api/sync/report/last":
+                session = app.tracker.get_last_sync_session()
+                if not session:
+                    raise RequestError(404, "No sync session has run yet.")
+                self.send_json(200, {"ok": True, "session": session})
+                return
+            if path == "/api/sync/events":
+                self._serve_events()
+                return
+            if path == "/api/events/recent":
+                limit = self._int_param(self._query(), "limit", 50, 1, 200)
+                self.send_json(200, {"ok": True, "events": app.events.recent(limit)})
+                return
+            if path == "/api/system/power":
+                snapshot = app.system_snapshot()
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "power": snapshot.get("power"),
+                        "network": snapshot.get("network"),
+                        "disk": snapshot.get("disk"),
+                    },
+                )
+                return
+            if path == "/api/diagnostics":
+                self.send_json(200, {"ok": True, "diagnostics": _diagnostics_payload(app)})
+                return
+            if path == "/api/inventory":
+                self.send_json(200, {"ok": True, "inventory": app.inventory()})
+                return
+            raise RequestError(404, "Not found.")
+
+        if method == "POST":
+            if path == "/api/sync/start":
+                self._start_sync(retry_only=False, trigger="manual")
+                return
+            if path == "/api/sync/retry-failed":
+                self._start_sync(retry_only=True, trigger="retry")
+                return
+            if path == "/api/sync/cancel":
+                self._simple_action(app.coordinator.request_cancel, "No sync session is running.")
+                return
+            if path == "/api/sync/pause":
+                self._simple_action(
+                    app.coordinator.request_pause, "No running sync session can be paused."
+                )
+                return
+            if path == "/api/sync/resume":
+                self._simple_action(app.coordinator.resume, "The session is not paused.")
+                return
+            if path == "/api/inventory/refresh":
+                self._refresh_inventory()
+                return
+            if path == "/api/notifications/test":
+                self._test_notification()
+                return
+            if path == "/api/staging/cleanup":
+                self._cleanup_staging()
+                return
+            if path == "/api/settings":
+                self._update_settings()
+                return
+            raise RequestError(404, "Not found.")
+
+        if method == "PATCH" and path == "/api/settings":
+            self._update_settings()
+            return
+
+        raise RequestError(405, "Method not allowed.")
+
+    # -- endpoint implementations -------------------------------------
+    def _get_uploads(self) -> None:
+        query = self._query()
+        page = self._int_param(query, "page", 1, 1, 100_000)
+        limit = self._int_param(query, "limit", 50, 1, 200)
+        filter_name = (query.get("filter", ["all"])[0] or "all").lower()
+        sort = (query.get("sort", ["newest"])[0] or "newest").lower()
+        search = (query.get("search", [""])[0] or "")[:200]
+        if filter_name not in UPLOAD_FILTERS:
+            raise RequestError(400, "Unknown upload filter.")
+        if sort not in UPLOAD_SORTS:
+            raise RequestError(400, "Unknown sort order.")
+
+        items, total = self.app.tracker.list_uploads(
+            page=page, limit=limit, filter_name=filter_name, search=search, sort=sort
+        )
+        pages = max(1, (total + limit - 1) // limit)
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "items": [_safe_upload_row(row) for row in items],
+                "total": total,
+                "page": page,
+                "limit": limit,
+                "pages": pages,
+            },
+        )
+
+    def _get_upload_detail(self, path: str) -> None:
+        raw_id = path.rsplit("/", 1)[-1]
+        try:
+            row_id = int(raw_id)
+        except ValueError:
+            raise RequestError(404, "Upload not found.") from None
+        row = self.app.tracker.get_upload(row_id)
+        if not row:
+            raise RequestError(404, "Upload not found.")
+        self.send_json(200, {"ok": True, "item": _safe_upload_row(row)})
+
+    def _start_sync(self, retry_only: bool, trigger: str) -> None:
+        app = self.app
+        try:
+            snapshot = app.run_coro(
+                app.coordinator.request_start(trigger=trigger, retry_only=retry_only)
+            )
+        except Exception as exc:
+            if exc.__class__.__name__ == "SyncBusyError":
+                raise RequestError(409, "A synchronization session is already running.") from exc
+            raise
+        self.send_json(202, {"ok": True, "sync": snapshot})
+
+    def _simple_action(self, action: Callable[[], bool], message: str) -> None:
+        changed = bool(action())
+        if not changed:
+            raise RequestError(409, message)
+        self.send_json(200, {"ok": True, "sync": self.app.coordinator.snapshot()})
+
+    def _update_settings(self) -> None:
+        app = self.app
+        patch = self._read_json()
+        try:
+            updated = app.settings.update(patch)
+        except SettingsValidationError as exc:
+            raise RequestError(400, f"{exc}" + (f" ({exc.field})" if exc.field else "")) from exc
+        except SettingsError as exc:
+            raise RequestError(400, sanitize_error(exc, 200)) from exc
+        if app.scheduler is not None:
+            try:
+                app.scheduler.prompt_wake()
+            except Exception:
+                pass
+        app.events.publish(
+            "settings_updated", {"keys": sorted(str(key) for key in patch.keys())}
+        )
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "settings": updated,
+                "options": app.settings.public()["options"],
+            },
+        )
+
+    def _refresh_inventory(self) -> None:
+        app = self.app
+        if app.loop is None or not app.loop.is_running():
+            raise RequestError(503, "The application event loop is not running.")
+        asyncio.run_coroutine_threadsafe(app.refresh_inventory(), app.loop)
+        self.send_json(
+            202,
+            {"ok": True, "message": "Inventory refresh started.", "inventory": app.inventory()},
+        )
+
+    def _test_notification(self) -> None:
+        app = self.app
+        if app.notifier is None:
+            raise RequestError(503, "Notifications are unavailable.")
+        try:
+            result = app.run_coro(
+                asyncio.to_thread(app.notifier.test), timeout=15.0
+            )
+        except RequestError:
+            raise
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        status = 200 if result.get("ok") else 502
+        self.send_json(status, {"ok": bool(result.get("ok")), "result": result})
+
+    def _cleanup_staging(self) -> None:
+        app = self.app
+        try:
+            result = app.monitor.emergency_cleanup(app.staging_dir)
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        app.events.publish(
+            "staging_cleanup",
+            {
+                "removed": result.get("removed", 0),
+                "failed": result.get("failed", 0),
+                "freed_bytes": result.get("freed_bytes", 0),
+                "verified": bool(result.get("verified")),
+            },
+            level="success" if result.get("verified") else "warning",
+        )
+        self.send_json(
+            200,
+            {
+                "ok": bool(result.get("verified")),
+                "removed": result.get("removed", 0),
+                "failed": result.get("failed", 0),
+                "freed_bytes": result.get("freed_bytes", 0),
+                "verified": bool(result.get("verified")),
+            },
+        )
+
+    def _serve_events(self) -> None:
+        app = self.app
+        if not app.acquire_sse_slot():
+            raise RequestError(429, "Too many live connections.")
+        last_event_id: Optional[int] = None
+        header_value = self.headers.get("Last-Event-ID")
+        if header_value:
+            try:
+                last_event_id = int(header_value)
+            except ValueError:
+                last_event_id = None
+        if last_event_id is None:
+            query_value = self._query().get("lastEventId", [None])[0]
+            if query_value:
+                try:
+                    last_event_id = int(query_value)
+                except ValueError:
+                    last_event_id = None
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self._apply_security_headers()
+        self.end_headers()
+
+        subscription = app.events.subscribe(last_event_id)
+        try:
+            self.wfile.write(format_retry(3000).encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscription.get(timeout=SSE_HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    self.wfile.write(format_heartbeat().encode("utf-8"))
+                    self.wfile.flush()
+                    continue
+                if event is None:
+                    break
+                self.wfile.write(event.to_sse().encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            subscription.close()
+            app.release_sse_slot()
+            self.close_connection = True
+
+
+class DayVaultHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_class, app: WebApp):
+        self.app = app
+        super().__init__(server_address, handler_class)
+
+
+class WebServer:
+    """Owns the HTTP server thread and optional instance lock."""
+
+    def __init__(
+        self,
+        app: WebApp,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        lock_path: Optional[str | Path] = None,
+    ):
+        if not is_loopback_host(host):
+            raise ValueError("DayVault web server may only bind to a loopback address.")
+        self.app = app
+        self.host = host
+        self.port = int(port)
+        self.lock = InstanceLock(lock_path) if lock_path else None
+        self._server: Optional[DayVaultHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def address(self) -> Tuple[str, int]:
+        if self._server is None:
+            return self.host, self.port
+        host, port = self._server.server_address[:2]
+        return str(host), int(port)
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> Tuple[str, int]:
+        if self.running:
+            return self.address
+        if self.lock is not None:
+            self.lock.acquire()
+        try:
+            server = DayVaultHTTPServer(
+                (self.host, self.port), DayVaultRequestHandler, self.app
+            )
+        except Exception:
+            if self.lock is not None:
+                self.lock.release()
+            raise
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.25},
+            name="dayvault-web",
+            daemon=True,
+        )
+        self._thread.start()
+        logger.info("DayVault web server listening on http://%s:%s", *self.address)
+        return self.address
+
+    def stop(self) -> None:
+        server = self._server
+        thread = self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None:
+            thread.join(timeout=5.0)
+        if self.lock is not None:
+            self.lock.release()
+        logger.info("DayVault web server stopped.")
