@@ -189,6 +189,17 @@ class ICloudPhotosManager:
         photos_service = self.api.photos
         items: List[ICloudMediaItem] = []
 
+        # Strict Hidden Album Safeguard: Fetch all hidden asset IDs to guarantee they are never touched
+        hidden_ids: set[str] = set()
+        if hasattr(photos_service, "albums"):
+            try:
+                hidden_album = photos_service.albums.get("Hidden")
+                if hidden_album:
+                    hidden_ids = {getattr(a, "id", "") for a in hidden_album if getattr(a, "id", None)}
+                    logger.info("Exclusion filter active: %d items in Hidden album will NOT be touched.", len(hidden_ids))
+            except Exception as e:
+                logger.warning("Could not query Hidden album: %s", e)
+
         if media_type == "videos" and hasattr(photos_service, "albums"):
             try:
                 album = photos_service.albums.get("Videos")
@@ -201,6 +212,11 @@ class ICloudPhotosManager:
 
         count = 0
         for asset in album:
+            asset_id = getattr(asset, "id", str(uuid.uuid4()))
+            if asset_id in hidden_ids:
+                logger.info("Strictly ignoring hidden asset %s (%s)", getattr(asset, "filename", "unknown"), asset_id)
+                continue
+
             filename = getattr(asset, "filename", "unknown")
             if filename_filter and filename_filter.lower() not in filename.lower():
                 continue

@@ -269,9 +269,10 @@ def cmd_icloud_stream(args):
     async def _run():
         mgr = ICloudPhotosManager()
         mgr.authenticate(interactive=True)
+        limit = None if getattr(args, "all", False) else args.limit
         items = mgr.discover_media(
             media_type=args.type,
-            limit=args.limit,
+            limit=limit,
             filename_filter=getattr(args, "filename", None),
         )
         if not items:
@@ -305,17 +306,19 @@ def cmd_icloud_stream(args):
         client = DayVaultTelegramClient(allow_media_upload=True)
         await client.connect()
         try:
-            for item in items:
+            total_items = len(items)
+            for idx, item in enumerate(items, 1):
                 res = await uploader.stream_and_upload(
                     item,
                     client,
                     include_caption=getattr(args, "include_caption", False),
                 )
                 if res.get("status") == "skipped":
-                    print(f"[SKIPPED] {item.filename} (already uploaded)")
+                    print(f"[{idx}/{total_items}] [SKIPPED] {item.filename} (already uploaded)")
                 else:
-                    print(f"[UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Telegram Msg ID: {res['telegram_message_id']}")
-                    print(f"           SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
+                    print(f"[{idx}/{total_items}] [UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Msg ID: {res['telegram_message_id']}")
+                    print(f"             SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
+                    await asyncio.sleep(1.5)
         finally:
             await client.disconnect()
 
@@ -389,6 +392,7 @@ def main():
     parser_is.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to stream")
     parser_is.add_argument("--filename", help="Target specific filename (e.g. IMG_2255.MOV)")
     parser_is.add_argument("--limit", type=int, default=1, help="Number of items to stream (default: 1)")
+    parser_is.add_argument("--all", action="store_true", help="Stream all available media matching criteria")
     parser_is.add_argument("--mode", choices=["preview", "document"], default="preview", help="Upload mode (default: preview)")
     parser_is.add_argument("--include-caption", action="store_true", help="Include text caption with metadata in Telegram message")
     parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")
