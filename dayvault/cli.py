@@ -269,7 +269,11 @@ def cmd_icloud_stream(args):
     async def _run():
         mgr = ICloudPhotosManager()
         mgr.authenticate(interactive=True)
-        items = mgr.discover_media(media_type=args.type, limit=args.limit)
+        items = mgr.discover_media(
+            media_type=args.type,
+            limit=args.limit,
+            filename_filter=getattr(args, "filename", None),
+        )
         if not items:
             print("No media items found in iCloud matching criteria.")
             return
@@ -379,6 +383,7 @@ def main():
     # icloud-stream
     parser_is = subparsers.add_parser("icloud-stream", help="Stream media from iCloud to Telegram with 0 MB persistent Mac storage")
     parser_is.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to stream")
+    parser_is.add_argument("--filename", help="Target specific filename (e.g. IMG_2255.MOV)")
     parser_is.add_argument("--limit", type=int, default=1, help="Number of items to stream (default: 1)")
     parser_is.add_argument("--mode", choices=["preview", "document"], default="preview", help="Upload mode (default: preview)")
     parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")

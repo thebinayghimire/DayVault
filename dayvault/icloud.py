@@ -176,6 +176,7 @@ class ICloudPhotosManager:
         self,
         media_type: str = "all",
         limit: Optional[int] = 50,
+        filename_filter: Optional[str] = None,
     ) -> List[ICloudMediaItem]:
         """
         Discover media assets from iCloud Photos without downloading them.
@@ -201,6 +202,8 @@ class ICloudPhotosManager:
         count = 0
         for asset in album:
             filename = getattr(asset, "filename", "unknown")
+            if filename_filter and filename_filter.lower() not in filename.lower():
+                continue
             size = getattr(asset, "size", 0)
             created = getattr(asset, "created", None)
             item_type = getattr(asset, "item_type", "image")

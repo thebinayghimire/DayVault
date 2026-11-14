@@ -16,6 +16,7 @@
 | **Phase 2: Single Photo Upload (`document` mode)** | **Complete** | `IMG_1633.HEIC` uploaded & verified bit-for-bit (`Msg ID: 10915`). |
 | **Phase 2: Single Photo Upload (`preview` mode)** | **Complete** | `IMG_1633.HEIC` converted via `sips` & uploaded as inline photo preview (`Msg ID: 10916`). |
 | **Phase 2: Multi-Photo Album Upload (`preview`)** | **Complete** | 5 photos uploaded together in one grouped album (`Msg IDs: 10917–10921`, `grouped_id: 14355294675181509`). |
+| **Phase 2: Real iPhone Video Test** | **Complete** | `IMG_2255.MOV` (23.44 MB, 4K 3840x2160, 6s) streamed from iCloud to Telegram (`Msg ID: 10923`), with `supports_streaming=True`, exact size match (24,573,848 B), and **0 MB permanent Mac storage** (transient buffer purged). |
 | **Direct iCloud-to-Telegram Pipeline (Zero Mac Storage)** | **Complete** | Implemented `dayvault.icloud` with `pyicloud`: streams 1 asset at a time from iCloud, uploads to Telegram, and immediately deletes transient file. **0 MB permanent Mac storage.** |
 | **Production CLI (`sync` / `cleanup`) & Scheduling** | **Not Started** | Intentionally deferred; auto-scheduling and remote auto-deletion remain **DISABLED**. |
 
