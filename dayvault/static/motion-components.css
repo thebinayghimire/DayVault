@@ -1,0 +1,1243 @@
+/* ==========================================================================
+   DAYVAULT MOTION COMPONENTS
+   Apple restraint · Nothing OS dot-matrix identity · native press physics
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. GLOBAL PRIMITIVES
+   -------------------------------------------------------------------------- */
+
+::selection {
+  background: rgba(255, 98, 91, 0.28);
+  color: #fff;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--bg-interactive) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--bg-interactive);
+  border: 3px solid var(--bg-primary);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--bg-higher);
+}
+
+:focus-visible {
+  outline-width: var(--motion-focus-ring-width);
+  outline-offset: var(--motion-focus-ring-offset);
+  transition: outline-offset var(--motion-duration-fast) var(--motion-ease-spring);
+}
+
+/* Scroll lock body compensation while a native sheet/drawer is open. */
+html.motion-scroll-locked,
+html.motion-scroll-locked body {
+  overflow: hidden;
+}
+
+html.motion-scroll-locked body {
+  padding-right: var(--motion-scrollbar-comp, 0px);
+}
+
+/* --------------------------------------------------------------------------
+   2. SCROLL PROGRESS HAIRLINE
+   -------------------------------------------------------------------------- */
+
+.scroll-progress {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 2px;
+  z-index: calc(var(--z-header) + 2);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-duration-medium) var(--motion-ease-standard);
+}
+
+.scroll-progress.is-active {
+  opacity: 1;
+}
+
+.scroll-progress__bar {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform: scaleX(var(--scroll-progress, 0));
+  transform-origin: 0 50%;
+  background: linear-gradient(90deg, #ff625b 0%, #ff8a75 52%, var(--accent-ice) 100%);
+  box-shadow: 0 0 14px rgba(255, 98, 91, 0.45);
+  transition: transform 90ms linear;
+}
+
+/* --------------------------------------------------------------------------
+   3. AMBIENT DOT-MATRIX + POINTER PARALLAX
+   -------------------------------------------------------------------------- */
+
+.ambient-canvas::after {
+  content: "";
+  position: absolute;
+  inset: -18%;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.22) 1px, transparent 1.15px);
+  background-size: 19px 19px;
+  opacity: 0.055;
+  -webkit-mask-image: radial-gradient(120% 72% at 50% 0%, #000 0%, transparent 72%);
+  mask-image: radial-gradient(120% 72% at 50% 0%, #000 0%, transparent 72%);
+  animation: motionDotDrift 46s linear infinite;
+  pointer-events: none;
+}
+
+.ambient-orb {
+  translate: calc(var(--ambient-x, 0px) * 0.7)
+    calc((var(--ambient-y, 0px) * 0.7) + var(--ambient-scroll, 0px));
+  transition:
+    translate 700ms var(--motion-ease-standard),
+    background-color var(--duration-enter) var(--ease-standard),
+    opacity var(--duration-enter) var(--ease-standard),
+    transform var(--duration-enter) var(--ease-standard);
+  will-change: translate;
+}
+
+@keyframes motionDotDrift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(38px, 19px, 0);
+  }
+}
+
+body[data-system-state="syncing"] .ambient-canvas::after {
+  opacity: 0.08;
+  transition: opacity var(--duration-enter) var(--ease-standard);
+}
+
+/* --------------------------------------------------------------------------
+   4. PRESS, RIPPLE + FOCUS FEEDBACK
+   -------------------------------------------------------------------------- */
+
+.btn,
+.icon-btn,
+.header-settings-btn,
+.segmented-pill__option,
+.settings-nav__item,
+.copy-inline-btn,
+.copy-chip,
+.btn--chip,
+.btn--pagination {
+  position: relative;
+}
+
+.btn,
+.icon-btn,
+.header-settings-btn,
+.segmented-pill__option,
+.settings-nav__item,
+.copy-inline-btn,
+.copy-chip {
+  overflow: hidden;
+}
+
+.motion-ripple {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.12);
+  animation: motionRippleRing 640ms var(--motion-ease-exit) forwards;
+}
+
+@keyframes motionRippleRing {
+  0% {
+    opacity: 0.3;
+    transform: scale(0.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.btn.is-pressed:not(:disabled),
+.icon-btn.is-pressed:not(:disabled),
+.header-settings-btn.is-pressed:not(:disabled),
+.copy-inline-btn.is-pressed,
+.copy-chip.is-pressed,
+.btn--chip.is-pressed,
+.btn--pagination.is-pressed:not(:disabled),
+.segmented-pill__option.is-pressed,
+.settings-nav__item.is-pressed {
+  transform: scale(var(--motion-press-scale-soft));
+  transition-duration: var(--motion-duration-instant);
+}
+
+/* --------------------------------------------------------------------------
+   5. HEADER + BRAND LOCKUP
+   -------------------------------------------------------------------------- */
+
+.app-header.is-scrolled {
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.38),
+    0 1px 0 rgba(255, 255, 255, 0.04) inset;
+}
+
+.brand-mark {
+  transition:
+    transform var(--motion-duration-medium) var(--motion-ease-spring-soft),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.brand-lockup:hover .brand-mark {
+  transform: rotate(-3deg) scale(1.035);
+  border-color: var(--border-active);
+  box-shadow: var(--shadow-md);
+}
+
+.brand-mark__svg {
+  transition: transform var(--motion-duration-medium) var(--motion-ease-spring-soft);
+}
+
+.brand-lockup:hover .brand-mark__svg {
+  transform: scale(1.045);
+}
+
+.header-settings-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.header-settings-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.97);
+}
+
+/* The shared .icon-btn sizing collapses this labeled pill; restore its intended width. */
+.header-settings-btn {
+  display: inline-flex;
+  width: auto;
+  flex: 0 0 auto;
+  padding: 0 13px;
+  white-space: nowrap;
+}
+
+@keyframes motionStatusBreath {
+  0% {
+    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(46, 204, 143, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0);
+  }
+}
+
+@keyframes motionAccentPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0.42);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(255, 98, 91, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0);
+  }
+}
+
+.status-pill[data-status="connected"] .status-pill__dot {
+  animation: motionStatusBreath 3.2s var(--motion-ease-standard) infinite;
+}
+
+.status-pill--engine[data-state="syncing"] .status-pill__dot {
+  animation: motionAccentPulse 1.8s var(--motion-ease-standard) infinite;
+}
+
+.status-pill--engine[data-state="paused"] .status-pill__dot {
+  animation: motionStatusBreath 3.6s var(--motion-ease-standard) infinite;
+}
+
+/* --------------------------------------------------------------------------
+   6. HERO WORD CHOREOGRAPHY
+   -------------------------------------------------------------------------- */
+
+.hero-title .motion-word {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: top;
+  padding-bottom: 0.09em;
+  margin-bottom: -0.09em;
+}
+
+.hero-title .motion-word__inner {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: motionWordRise 920ms var(--motion-ease-enter) both;
+  animation-delay: calc(140ms + var(--word-index, 0) * 46ms);
+}
+
+@keyframes motionWordRise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 112%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hero-eyebrow,
+.hero-subtitle {
+  animation: motionHeroRise 760ms var(--motion-ease-enter) both;
+}
+
+.hero-eyebrow {
+  animation-delay: 60ms;
+}
+
+.hero-subtitle {
+  animation-delay: 340ms;
+}
+
+.hero-controls {
+  animation: motionHeroRise 820ms var(--motion-ease-enter) both;
+  animation-delay: 420ms;
+}
+
+@keyframes motionHeroRise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hero-panel__glow {
+  transition:
+    opacity var(--duration-enter) var(--ease-standard),
+    transform var(--duration-enter) var(--ease-standard);
+}
+
+/* --------------------------------------------------------------------------
+   7. SCROLL REVEAL SYSTEM
+   -------------------------------------------------------------------------- */
+
+/* CSP-safe stage indexing (inline style attributes are blocked by the server). */
+.reveal-stage[data-stage-index="0"] { --stage-index: 0; }
+.reveal-stage[data-stage-index="1"] { --stage-index: 1; }
+.reveal-stage[data-stage-index="2"] { --stage-index: 2; }
+.reveal-stage[data-stage-index="3"] { --stage-index: 3; }
+.reveal-stage[data-stage-index="4"] { --stage-index: 4; }
+.reveal-stage[data-stage-index="5"] { --stage-index: 5; }
+.reveal-stage[data-stage-index="6"] { --stage-index: 6; }
+
+[data-reveal].is-pending {
+  opacity: 0;
+  transform: translate3d(0, var(--motion-reveal-distance), 0) scale(var(--motion-reveal-scale));
+}
+
+[data-reveal].is-revealed {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--motion-duration-enter) var(--motion-ease-enter),
+    transform var(--motion-duration-enter) var(--motion-ease-enter);
+  transition-delay: calc(var(--reveal-order, 0) * var(--motion-stagger));
+}
+
+/* --------------------------------------------------------------------------
+   8. CARDS · SPOTLIGHT · TILT
+   -------------------------------------------------------------------------- */
+
+.motion-spotlight {
+  position: relative;
+  isolation: isolate;
+}
+
+.motion-spotlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: radial-gradient(
+    var(--motion-spotlight-size) circle at var(--spotlight-x, 50%) var(--spotlight-y, 0%),
+    rgba(255, 255, 255, var(--motion-spotlight-alpha)),
+    transparent 68%
+  );
+  opacity: 0;
+  transition: opacity var(--motion-duration-base) var(--motion-ease-standard);
+  pointer-events: none;
+}
+
+.motion-spotlight.is-pointer-active::before {
+  opacity: 1;
+}
+
+.metric-card.motion-tilt {
+  transform: perspective(1000px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg))
+    translate3d(0, var(--hover-lift, 0px), 0);
+  transition:
+    transform var(--motion-duration-base) var(--motion-ease-spring-soft),
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.metric-card.motion-tilt:hover {
+  --hover-lift: var(--motion-hover-lift);
+  border-color: var(--border-active);
+}
+
+.metric-card.motion-tilt:active {
+  --hover-lift: 0px;
+  transform: perspective(1000px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg))
+    translate3d(0, 0, 0) scale(0.998);
+}
+
+.metric-card:hover .metric-card__icon {
+  transform: scale(1.08) translateY(-1px);
+}
+
+.panel-card {
+  transition:
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.panel-card:hover {
+  border-color: var(--border-normal);
+}
+
+.active-file-card {
+  transition:
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+/* --------------------------------------------------------------------------
+   9. BUTTONS + NATIVE CONTROLS
+   -------------------------------------------------------------------------- */
+
+.btn {
+  transition:
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(var(--motion-press-scale));
+}
+
+.btn--primary {
+  background: linear-gradient(180deg, var(--accent-primary-hover) 0%, var(--accent-primary) 100%);
+  box-shadow: 0 6px 18px -7px rgba(255, 98, 91, 0.5);
+}
+
+.btn--primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 11px 26px -8px rgba(255, 98, 91, 0.62);
+}
+
+.btn--primary:active:not(:disabled) {
+  transform: translateY(0) scale(var(--motion-press-scale));
+  box-shadow: 0 3px 10px -4px rgba(255, 98, 91, 0.45);
+}
+
+.btn--ghost:hover:not(:disabled),
+.btn--danger-subtle:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.icon-btn {
+  transition:
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.icon-btn:hover:not(:disabled) {
+  transform: scale(1.06);
+}
+
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.93);
+}
+
+.copy-inline-btn,
+.copy-chip {
+  transition:
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.copy-inline-btn:hover,
+.copy-chip:hover {
+  transform: translateY(-1px);
+}
+
+.copy-inline-btn.is-copied,
+.copy-chip.is-copied {
+  animation: motionCopyPop 460ms var(--motion-ease-spring);
+}
+
+@keyframes motionCopyPop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Signature primary action */
+.btn-sync-signature {
+  translate: var(--magnet-x, 0px) var(--magnet-y, 0px);
+  transition:
+    translate 340ms var(--motion-ease-spring-soft),
+    transform var(--motion-duration-fast) var(--motion-ease-spring),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard),
+    background var(--motion-duration-base) var(--motion-ease-standard),
+    border-color var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.btn-sync-signature__label {
+  transition:
+    opacity var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+/* Segmented control */
+.segmented-pill__indicator {
+  transition:
+    transform var(--motion-duration-base) var(--motion-ease-spring-soft),
+    width var(--motion-duration-base) var(--motion-ease-spring-soft),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+  will-change: transform;
+}
+
+.segmented-pill__indicator.is-squishing {
+  transform: translate3d(calc(var(--active-index, 0) * 100%), 0, 0) scaleX(1.07) scaleY(0.9);
+}
+
+.segmented-pill__option {
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft);
+}
+
+.segmented-pill__option.is-active {
+  animation: motionSegmentPop 360ms var(--motion-ease-spring-soft);
+}
+
+@keyframes motionSegmentPop {
+  0% {
+    transform: scale(0.96);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Tactile switch */
+.os-switch {
+  transition:
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.os-switch:hover {
+  border-color: var(--border-active);
+}
+
+.os-switch:active .os-switch__thumb {
+  transform: scaleX(1.14) scaleY(0.94);
+}
+
+.os-switch[aria-checked="true"]:active .os-switch__thumb {
+  transform: translateX(20px) scaleX(1.14) scaleY(0.94);
+}
+
+.os-switch__thumb {
+  transition:
+    transform var(--motion-duration-base) var(--motion-ease-spring),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.os-switch[aria-checked="true"] .os-switch__thumb {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), 0 0 12px rgba(255, 255, 255, 0.18);
+}
+
+/* Search field */
+.search-field__icon {
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-base) var(--motion-ease-spring-soft);
+}
+
+.search-field:focus-within .search-field__icon {
+  color: var(--accent-primary);
+  transform: scale(1.08);
+}
+
+.search-field {
+  transition:
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+/* Inputs */
+.os-input,
+.os-select {
+  transition:
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.os-input:focus,
+.os-select:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 3px rgba(255, 98, 91, 0.16);
+}
+
+/* --------------------------------------------------------------------------
+   10. SYNCHRONIZATION WORKSTATION
+   -------------------------------------------------------------------------- */
+
+.progress-track {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.14) 0.9px, transparent 1px);
+  background-size: 7px 7px;
+  background-position: 1px 1px;
+}
+
+.progress-fill {
+  transition:
+    transform var(--motion-duration-medium) var(--motion-ease-emphasized),
+    filter var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.progress-track[aria-valuenow="100"] .progress-fill {
+  filter: saturate(1.12) brightness(1.06);
+  box-shadow: 0 0 18px rgba(88, 185, 247, 0.35);
+}
+
+.progress-fill__glow {
+  animation-duration: 2.4s;
+}
+
+.progress-assembly__pct {
+  transition:
+    color var(--motion-duration-base) var(--motion-ease-standard),
+    transform var(--motion-duration-base) var(--motion-ease-spring-soft);
+}
+
+.pipeline-stage {
+  transition:
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft),
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.pipeline-stage:hover {
+  translate: 0 -1px;
+  border-color: var(--border-normal);
+}
+
+.pipeline-stage[data-state="active"] .pipeline-stage__node {
+  animation: motionNodePulse 2.1s var(--motion-ease-standard) infinite;
+}
+
+@keyframes motionNodePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0.38);
+  }
+  68% {
+    box-shadow: 0 0 0 7px rgba(255, 98, 91, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0);
+  }
+}
+
+.pipeline-stage__check path {
+  stroke-dasharray: 22;
+  stroke-dashoffset: 22;
+}
+
+.pipeline-stage[data-state="completed"] .pipeline-stage__check path {
+  animation: motionCheckDraw 460ms var(--motion-ease-enter) 40ms forwards;
+}
+
+@keyframes motionCheckDraw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.pipeline-connector__fill {
+  background: linear-gradient(90deg, var(--color-success) 0%, #7bf0c0 100%);
+  box-shadow: 0 0 8px rgba(46, 204, 143, 0.35);
+}
+
+.pipeline-connector__fill.is-complete {
+  transition: transform var(--motion-duration-medium) var(--motion-ease-emphasized);
+}
+
+.cleanup-signature .checkmark-path {
+  stroke-dasharray: 22;
+  stroke-dashoffset: 22;
+}
+
+.cleanup-signature[data-visible="true"] .checkmark-path {
+  animation: motionCheckDraw 520ms var(--motion-ease-enter) 120ms forwards;
+}
+
+.cleanup-signature[data-visible="true"] {
+  box-shadow: 0 0 18px -6px rgba(46, 204, 143, 0.4);
+}
+
+.active-file-card__icon[data-media-type="video"] {
+  color: var(--accent-primary);
+}
+
+.session-complete-card {
+  animation: motionSessionEnter 620ms var(--motion-ease-spring-soft) both;
+}
+
+@keyframes motionSessionEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.session-complete-card__icon {
+  animation: motionSuccessRing 1.5s var(--motion-ease-standard) 160ms 1;
+}
+
+@keyframes motionSuccessRing {
+  0% {
+    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgba(46, 204, 143, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0);
+  }
+}
+
+.session-complete-card__icon path {
+  stroke-dasharray: 26;
+  stroke-dashoffset: 26;
+  animation: motionCheckDraw 560ms var(--motion-ease-enter) 420ms forwards;
+}
+
+.sync-workstation[data-sync-active="true"] {
+  box-shadow:
+    var(--shadow-md),
+    0 0 0 1px rgba(255, 98, 91, 0.08) inset,
+    0 0 42px -18px rgba(255, 98, 91, 0.35);
+}
+
+/* --------------------------------------------------------------------------
+   11. ACTIVITY FEED + HEALTH
+   -------------------------------------------------------------------------- */
+
+.activity-entry {
+  transition:
+    translate var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    border-color var(--motion-duration-base) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-base) var(--motion-ease-standard);
+  animation: motionEntryIn var(--motion-duration-base) var(--motion-ease-enter) both;
+}
+
+.activity-entry:hover {
+  translate: 2px 0;
+  border-color: var(--border-normal);
+}
+
+@keyframes motionEntryIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.activity-entry.is-fresh .activity-entry__dot {
+  animation: motionEntryDot 1.4s var(--motion-ease-standard) 1;
+}
+
+@keyframes motionEntryDot {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0.4);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(255, 98, 91, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 98, 91, 0);
+  }
+}
+
+.activity-entry__details summary {
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.activity-entry__details summary:hover {
+  color: var(--text-primary);
+}
+
+.health-item {
+  transition:
+    translate var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    border-color var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.health-item:hover {
+  translate: 2px 0;
+  background: var(--bg-higher);
+  border-color: var(--border-normal);
+}
+
+.health-badge {
+  transition:
+    background-color var(--motion-duration-base) var(--motion-ease-standard),
+    color var(--motion-duration-base) var(--motion-ease-standard),
+    transform var(--motion-duration-base) var(--motion-ease-spring);
+}
+
+.health-badge.is-updating {
+  animation: motionBadgePop 520ms var(--motion-ease-spring);
+}
+
+@keyframes motionBadgePop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.health-item[data-status="healthy"] .health-item__icon {
+  color: var(--color-success);
+  background: var(--color-success-soft);
+  transition:
+    color var(--motion-duration-base) var(--motion-ease-standard),
+    background-color var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.health-item[data-status="warning"] .health-item__icon {
+  color: var(--color-warning);
+  background: var(--color-warning-soft);
+}
+
+.health-item[data-status="error"] .health-item__icon {
+  color: var(--color-error);
+  background: var(--color-error-soft);
+}
+
+/* --------------------------------------------------------------------------
+   12. MEDIA LEDGER
+   -------------------------------------------------------------------------- */
+
+.ledger-table tbody tr {
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.ledger-table tbody tr:hover {
+  background-color: var(--bg-higher);
+  box-shadow: inset 2px 0 0 var(--accent-primary);
+}
+
+.ledger-table tbody tr:active {
+  background-color: var(--bg-interactive);
+}
+
+.ledger-table tbody tr:focus-visible {
+  outline-offset: -2px;
+  box-shadow: inset 2px 0 0 var(--accent-primary);
+}
+
+.ledger-table tbody tr.motion-row {
+  animation: motionRowEnter 420ms var(--motion-ease-enter) both;
+  animation-delay: calc(var(--row-index, 0) * 26ms);
+}
+
+@keyframes motionRowEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.metric-card[data-loading="true"] .metric-card__skeleton,
+.ledger-skeleton__row {
+  background: linear-gradient(
+    100deg,
+    var(--bg-higher) 18%,
+    var(--bg-interactive) 42%,
+    var(--bg-higher) 66%
+  );
+  background-size: 220% 100%;
+  animation: motionSkeletonSweep 1.55s linear infinite;
+}
+
+@keyframes motionSkeletonSweep {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -120% 0;
+  }
+}
+
+.empty-state__glyph {
+  animation: motionGlyphFloat 7s var(--motion-ease-standard) infinite;
+}
+
+@keyframes motionGlyphFloat {
+  0%,
+  100% {
+    translate: 0 0;
+    border-color: var(--border-subtle);
+  }
+  50% {
+    translate: 0 -4px;
+    border-color: var(--border-normal);
+  }
+}
+
+.mini-progress-fill {
+  width: 0%;
+  transition: width var(--motion-duration-medium) var(--motion-ease-emphasized);
+}
+
+/* --------------------------------------------------------------------------
+   13. OVERLAYS · DRAWER · SETTINGS SHEET
+   -------------------------------------------------------------------------- */
+
+.drawer-backdrop,
+.modal-backdrop {
+  transition: opacity var(--motion-duration-base) var(--motion-ease-standard);
+}
+
+.drawer-backdrop[data-motion-state="closing"],
+.modal-backdrop[data-motion-state="closing"] {
+  animation: motionBackdropOut var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+@keyframes motionBackdropOut {
+  to {
+    opacity: 0;
+    backdrop-filter: blur(0);
+    -webkit-backdrop-filter: blur(0);
+  }
+}
+
+.record-drawer[data-motion-state="closing"] {
+  animation: motionDrawerOut var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+@keyframes motionDrawerOut {
+  to {
+    opacity: 0;
+    transform: translate3d(30px, 0, 0) scale(0.985);
+  }
+}
+
+.settings-modal[data-motion-state="closing"] .settings-modal__window {
+  animation: motionModalOut var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+@keyframes motionModalOut {
+  to {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.975);
+  }
+}
+
+.record-drawer[data-motion-state="open"] .record-spec-item {
+  animation: motionOverlayItemIn 420ms var(--motion-ease-enter) both;
+}
+
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(1) {
+  animation-delay: 60ms;
+}
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(2) {
+  animation-delay: 96ms;
+}
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(3) {
+  animation-delay: 132ms;
+}
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(4) {
+  animation-delay: 168ms;
+}
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(5) {
+  animation-delay: 204ms;
+}
+.record-drawer[data-motion-state="open"] .record-spec-item:nth-child(6) {
+  animation-delay: 240ms;
+}
+
+@keyframes motionOverlayItemIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.settings-modal[data-motion-state="open"] .setting-row {
+  animation: motionOverlayItemIn 420ms var(--motion-ease-enter) both;
+}
+
+.settings-modal[data-motion-state="open"] .setting-row:nth-child(1) {
+  animation-delay: 70ms;
+}
+.settings-modal[data-motion-state="open"] .setting-row:nth-child(2) {
+  animation-delay: 112ms;
+}
+.settings-modal[data-motion-state="open"] .setting-row:nth-child(3) {
+  animation-delay: 154ms;
+}
+.settings-modal[data-motion-state="open"] .setting-row:nth-child(4) {
+  animation-delay: 196ms;
+}
+
+.settings-pane.is-pane-forward {
+  animation: motionPaneForward 360ms var(--motion-ease-enter) both;
+}
+
+.settings-pane.is-pane-backward {
+  animation: motionPaneBackward 360ms var(--motion-ease-enter) both;
+}
+
+@keyframes motionPaneForward {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes motionPaneBackward {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.settings-nav__item {
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-spring-soft);
+}
+
+.settings-nav__item.is-active {
+  box-shadow: inset 2px 0 0 var(--accent-primary);
+  animation: motionNavItemIn 320ms var(--motion-ease-spring-soft);
+}
+
+@keyframes motionNavItemIn {
+  from {
+    transform: translateX(-2px);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+.settings-pane-title {
+  transition:
+    opacity var(--motion-duration-fast) var(--motion-ease-standard),
+    transform var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.settings-pane-title.is-swapping {
+  animation: motionTitleSwap 340ms var(--motion-ease-enter);
+}
+
+@keyframes motionTitleSwap {
+  from {
+    opacity: 0.2;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   14. TOASTS + ALERT BANNER
+   -------------------------------------------------------------------------- */
+
+.toast-item {
+  transition:
+    translate var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.toast-item:hover {
+  translate: 0 -2px;
+  border-color: var(--border-highlight);
+  box-shadow: var(--shadow-lg), 0 0 22px -12px var(--accent-primary-glow);
+}
+
+.toast-item__dot {
+  animation: motionToastDot 2.2s var(--motion-ease-standard) infinite;
+}
+
+@keyframes motionToastDot {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(0.72);
+    opacity: 0.65;
+  }
+}
+
+.toast-item[data-variant="success"] .toast-item__dot {
+  animation-name: motionStatusBreath;
+  animation-duration: 2.6s;
+}
+
+.system-banner {
+  animation: motionBannerIn 540ms var(--motion-ease-spring-soft) both;
+}
+
+@keyframes motionBannerIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   15. MICRO-FEEDBACK
+   -------------------------------------------------------------------------- */
+
+.is-value-flash {
+  animation: motionValueFlash 560ms var(--motion-ease-standard);
+}
+
+@keyframes motionValueFlash {
+  0% {
+    filter: brightness(1.28);
+    text-shadow: 0 0 18px rgba(255, 98, 91, 0.32);
+  }
+  100% {
+    filter: brightness(1);
+    text-shadow: none;
+  }
+}
+
+.is-label-swap {
+  animation: motionLabelSwap 320ms var(--motion-ease-enter);
+}
+
+@keyframes motionLabelSwap {
+  from {
+    opacity: 0.34;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Interface motion-intensity control reuses the native segmented pill. */
+#motionIntensityGroup {
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   16. MOTION OFF (hard stop, set by the engine)
+   -------------------------------------------------------------------------- */
+
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-delay: 0ms !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+

@@ -300,6 +300,28 @@ def test_static_dashboard_is_served(web_env):
     assert b"EventSource" in js_body
 
 
+@pytest.mark.parametrize(
+    ("filename", "marker"),
+    [
+        ("motion-tokens.css", b"--motion-duration"),
+        ("motion-components.css", b"data-reveal"),
+        ("motion-responsive.css", b"prefers-reduced-motion"),
+        ("motion-engine.js", b"DayVaultMotion"),
+        ("motion-interactions.js", b"pressTimers"),
+        ("motion-scroll.js", b"IntersectionObserver"),
+        ("motion-navigation.js", b"revealPane"),
+        ("motion-feedback.js", b"staggerRows"),
+    ],
+)
+def test_motion_assets_are_served(web_env, filename, marker):
+    expected_type = "javascript" if filename.endswith(".js") else "text/css"
+    for prefix in ("/", "/static/"):
+        response, body, headers = http_request(web_env["port"], "GET", f"{prefix}{filename}")
+        assert response.status == 200
+        assert expected_type in headers["Content-Type"]
+        assert marker in body
+
+
 def test_status_endpoint_shape(web_env):
     response, payload, _ = http_request(web_env["port"], "GET", "/api/status")
     assert response.status == 200

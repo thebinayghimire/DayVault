@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import logging
 import os
@@ -62,6 +65,22 @@ STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/motion-tokens.css": ("motion-tokens.css", "text/css; charset=utf-8"),
+    "/static/motion-tokens.css": ("motion-tokens.css", "text/css; charset=utf-8"),
+    "/motion-components.css": ("motion-components.css", "text/css; charset=utf-8"),
+    "/static/motion-components.css": ("motion-components.css", "text/css; charset=utf-8"),
+    "/motion-responsive.css": ("motion-responsive.css", "text/css; charset=utf-8"),
+    "/static/motion-responsive.css": ("motion-responsive.css", "text/css; charset=utf-8"),
+    "/motion-engine.js": ("motion-engine.js", "text/javascript; charset=utf-8"),
+    "/static/motion-engine.js": ("motion-engine.js", "text/javascript; charset=utf-8"),
+    "/motion-interactions.js": ("motion-interactions.js", "text/javascript; charset=utf-8"),
+    "/static/motion-interactions.js": ("motion-interactions.js", "text/javascript; charset=utf-8"),
+    "/motion-scroll.js": ("motion-scroll.js", "text/javascript; charset=utf-8"),
+    "/static/motion-scroll.js": ("motion-scroll.js", "text/javascript; charset=utf-8"),
+    "/motion-navigation.js": ("motion-navigation.js", "text/javascript; charset=utf-8"),
+    "/static/motion-navigation.js": ("motion-navigation.js", "text/javascript; charset=utf-8"),
+    "/motion-feedback.js": ("motion-feedback.js", "text/javascript; charset=utf-8"),
+    "/static/motion-feedback.js": ("motion-feedback.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
@@ -102,13 +121,14 @@ class InstanceLock:
         except OSError:
             pass
         fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(fd)
-            raise InstanceLockError(
-                "Another DayVault web process is already running."
-            ) from exc
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(fd)
+                raise InstanceLockError(
+                    "Another DayVault web process is already running."
+                ) from exc
         try:
             os.ftruncate(fd, 0)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
@@ -122,10 +142,11 @@ class InstanceLock:
         self._fd = None
         if fd is None:
             return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         try:
             os.close(fd)
         except OSError:

@@ -1,0 +1,283 @@
+/* ==========================================================================
+   DAYVAULT MOTION RESPONSIVE
+   Accessibility, pointer capability and viewport adaptations.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. USER PREFERENCE: REDUCED MOTION
+   Keeps opacity feedback, removes travel, parallax, tilt and magnetism.
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .hero-title .motion-word__inner,
+  .hero-eyebrow,
+  .hero-subtitle,
+  .hero-controls {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .ambient-canvas::after {
+    animation: none !important;
+  }
+
+  .ambient-orb {
+    translate: none !important;
+  }
+
+  [data-reveal].is-pending {
+    transform: none;
+  }
+
+  [data-reveal].is-revealed {
+    transition: opacity 180ms linear;
+    transition-delay: 0ms;
+  }
+
+  .metric-card.motion-tilt,
+  .metric-card.motion-tilt:hover,
+  .metric-card.motion-tilt:active {
+    transform: none;
+  }
+
+  .motion-spotlight::before {
+    display: none;
+  }
+
+  .btn-sync-signature {
+    translate: none !important;
+  }
+
+  .motion-ripple {
+    display: none;
+  }
+
+  .empty-state__glyph,
+  .toast-item__dot,
+  .pipeline-stage[data-state="active"] .pipeline-stage__node,
+  .session-complete-card__icon,
+  .status-pill[data-status="connected"] .status-pill__dot,
+  .status-pill--engine[data-state="syncing"] .status-pill__dot {
+    animation: none !important;
+  }
+}
+
+/* Runtime switch set by the motion engine. */
+html[data-motion="reduced"] {
+  scroll-behavior: auto;
+}
+
+html[data-motion="reduced"] .hero-title .motion-word__inner,
+html[data-motion="reduced"] .hero-eyebrow,
+html[data-motion="reduced"] .hero-subtitle,
+html[data-motion="reduced"] .hero-controls {
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+
+html[data-motion="reduced"] .ambient-canvas::after,
+html[data-motion="off"] .ambient-canvas::after {
+  animation: none !important;
+}
+
+html[data-motion="reduced"] .ambient-orb,
+html[data-motion="off"] .ambient-orb {
+  translate: none !important;
+}
+
+html[data-motion="reduced"] [data-reveal].is-pending {
+  transform: none;
+}
+
+html[data-motion="reduced"] [data-reveal].is-revealed {
+  transition: opacity 180ms linear;
+  transition-delay: 0ms;
+}
+
+html[data-motion="reduced"] .metric-card.motion-tilt,
+html[data-motion="reduced"] .metric-card.motion-tilt:hover,
+html[data-motion="reduced"] .metric-card.motion-tilt:active {
+  transform: none;
+}
+
+html[data-motion="reduced"] .motion-spotlight::before {
+  display: none;
+}
+
+html[data-motion="reduced"] .btn-sync-signature,
+html[data-motion="off"] .btn-sync-signature {
+  translate: none !important;
+}
+
+html[data-motion="reduced"] .motion-ripple {
+  display: none;
+}
+
+html[data-motion="reduced"] .empty-state__glyph,
+html[data-motion="reduced"] .toast-item__dot,
+html[data-motion="reduced"] .pipeline-stage[data-state="active"] .pipeline-stage__node,
+html[data-motion="reduced"] .session-complete-card__icon,
+html[data-motion="reduced"] .status-pill[data-status="connected"] .status-pill__dot,
+html[data-motion="reduced"] .status-pill--engine[data-state="syncing"] .status-pill__dot {
+  animation: none !important;
+}
+
+/* Motion off: no decorative chrome update at all. */
+html[data-motion="off"] .scroll-progress {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   2. COARSE POINTERS (touch)
+   -------------------------------------------------------------------------- */
+
+@media (hover: none), (pointer: coarse) {
+  .metric-card.motion-tilt,
+  .metric-card.motion-tilt:hover,
+  .metric-card.motion-tilt:active {
+    transform: none;
+  }
+
+  .motion-spotlight::before {
+    display: none;
+  }
+
+  .btn-sync-signature {
+    translate: none !important;
+  }
+
+  .pipeline-stage:hover,
+  .health-item:hover,
+  .activity-entry:hover {
+    translate: none;
+  }
+
+  .ledger-table tbody tr:hover {
+    box-shadow: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   3. MOBILE SHEET CHOREOGRAPHY
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 860px) {
+  /* Keep the single-column sheet inside the viewport even when the tab rail is wide. */
+  .settings-rail,
+  .settings-content {
+    min-width: 0;
+  }
+
+  .settings-modal[data-motion-state="closing"] .settings-modal__window {
+    animation-name: motionSheetOut;
+  }
+
+  .settings-modal[data-motion-state="open"] .setting-row {
+    animation-duration: 360ms;
+  }
+
+  .settings-nav__item.is-active {
+    box-shadow: inset 0 -2px 0 var(--accent-primary);
+    animation: none;
+  }
+
+  .scroll-progress {
+    height: 2px;
+  }
+}
+
+@keyframes motionSheetOut {
+  to {
+    opacity: 0;
+    transform: translate3d(0, 36px, 0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   4. SMALL SCREENS
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 640px) {
+  .header-settings-btn {
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  [data-pane="interface"] .setting-row {
+    flex-wrap: wrap;
+  }
+
+  [data-pane="interface"] .setting-row__copy {
+    flex: 1 1 100%;
+  }
+
+  #motionIntensityGroup {
+    width: 100%;
+  }
+
+  .hero-controls {
+    animation-delay: 300ms;
+  }
+
+  .record-drawer {
+    top: auto;
+    left: var(--space-2);
+    right: var(--space-2);
+    bottom: var(--space-2);
+    width: auto;
+    max-height: 88vh;
+  }
+
+  .record-drawer[data-motion-state="closing"] {
+    animation-name: motionDrawerOutMobile;
+  }
+
+  .settings-pane.is-pane-forward,
+  .settings-pane.is-pane-backward {
+    animation-name: motionPaneMobile;
+  }
+}
+
+@keyframes motionDrawerOutMobile {
+  to {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+}
+
+@keyframes motionPaneMobile {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   5. PRINT
+   -------------------------------------------------------------------------- */
+
+@media print {
+  .scroll-progress,
+  .ambient-canvas,
+  .motion-ripple {
+    display: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

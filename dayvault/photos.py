@@ -11,6 +11,8 @@ Features:
 - Strict safety: strictly read-only on the Photos library, zero modification or deletion.
 """
 
+from __future__ import annotations
+
 import hashlib
 import logging
 import os
@@ -18,7 +20,10 @@ import shutil
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
-import osxphotos
+try:
+    import osxphotos
+except Exception:
+    osxphotos = None
 
 logger = logging.getLogger("dayvault.photos")
 
@@ -45,6 +50,8 @@ class ApplePhotosManager:
     """
 
     def __init__(self, library_path: Optional[str | Path] = None):
+        if osxphotos is None:
+            raise PhotosLibraryError("Apple Photos (osxphotos) is only supported on macOS.")
         if library_path:
             self.library_path = Path(library_path).expanduser().resolve()
         else:

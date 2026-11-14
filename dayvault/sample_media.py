@@ -4,15 +4,23 @@ dayvault.sample_media
 Utilities for generating and testing sample photo and video exports with original quality.
 """
 
+from __future__ import annotations
+
 import os
 import time
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-import CoreMedia
-import AVFoundation
-import Quartz
-from Foundation import NSURL
+try:
+    import CoreMedia
+    import AVFoundation
+    import Quartz
+    from Foundation import NSURL
+except ImportError:
+    CoreMedia = None
+    AVFoundation = None
+    Quartz = None
+    NSURL = None
 
 from dayvault.photos import ApplePhotosManager, compute_sha256
 
@@ -29,6 +37,8 @@ def generate_sample_mp4_video(
     Used for video pipeline validation when a Photos library contains 0 videos.
     """
     dest_path = Path(destination_path).expanduser().resolve()
+    if AVFoundation is None or NSURL is None:
+        raise NotImplementedError("AVFoundation video generation is only available on macOS.")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists():
         dest_path.unlink()
