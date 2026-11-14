@@ -288,16 +288,19 @@ def test_static_dashboard_is_served(web_env):
     assert response.status == 200
     assert "text/html" in headers["Content-Type"]
     assert b"DayVault" in body
+    assert b"themeToggleBtn" in body
 
     css_response, css_body, css_headers = http_request(web_env["port"], "GET", "/style.css")
     assert css_response.status == 200
     assert "text/css" in css_headers["Content-Type"]
     assert b"--accent" in css_body
+    assert b'data-theme="light"' in css_body
 
     js_response, js_body, js_headers = http_request(web_env["port"], "GET", "/app.js")
     assert js_response.status == 200
     assert "javascript" in js_headers["Content-Type"]
     assert b"EventSource" in js_body
+    assert b"THEME_STORAGE_KEY" in js_body
 
 
 @pytest.mark.parametrize(

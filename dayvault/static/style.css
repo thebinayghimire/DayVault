@@ -91,6 +91,56 @@
 }
 
 /* ==========================================================================
+   LIGHT MODE DESIGN TOKENS (Nothing OS Clean White × Apple macOS Light)
+   ========================================================================== */
+
+html[data-theme="light"] {
+  /* 1. Surface Palette (Clean Technical White Hierarchy) */
+  --bg-primary: #F4F6F9;
+  --bg-secondary: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-higher: #EDF0F5;
+  --bg-interactive: #E2E6EE;
+  --bg-glass: rgba(255, 255, 255, 0.85);
+  --bg-modal: rgba(255, 255, 255, 0.98);
+
+  /* 2. Precision Borders & Hairlines */
+  --border-subtle: rgba(16, 20, 28, 0.055);
+  --border-normal: rgba(16, 20, 28, 0.095);
+  --border-active: rgba(16, 20, 28, 0.18);
+  --border-highlight: rgba(16, 20, 28, 0.28);
+
+  /* 3. Typography Hierarchy */
+  --text-primary: #101217;
+  --text-secondary: #525968;
+  --text-muted: #858E9F;
+
+  /* 4. Signature Vermilion Accent & Technical Ice-Blue */
+  --accent-primary: #FF4D45;
+  --accent-primary-hover: #E83B33;
+  --accent-primary-soft: rgba(255, 77, 69, 0.12);
+  --accent-primary-glow: rgba(255, 77, 69, 0.24);
+
+  --accent-ice: #0284C7;
+  --accent-ice-soft: rgba(2, 132, 199, 0.12);
+
+  /* 5. Semantic Status Colours */
+  --color-success: #16A34A;
+  --color-success-soft: rgba(22, 163, 74, 0.12);
+  --color-warning: #D97706;
+  --color-warning-soft: rgba(217, 119, 6, 0.12);
+  --color-error: #DC2626;
+  --color-error-soft: rgba(220, 38, 38, 0.12);
+  --color-info: #0284C7;
+
+  /* 9. Shadows & Elevation */
+  --shadow-sm: 0 1px 3px rgba(16, 20, 28, 0.05), 0 2px 6px rgba(16, 20, 28, 0.03);
+  --shadow-md: 0 8px 24px -4px rgba(16, 20, 28, 0.08), 0 1px 2px rgba(16, 20, 28, 0.04);
+  --shadow-lg: 0 20px 48px -10px rgba(16, 20, 28, 0.12), 0 1px 3px rgba(16, 20, 28, 0.06);
+  --shadow-accent: 0 8px 24px -4px rgba(255, 77, 69, 0.32);
+}
+
+/* ==========================================================================
    BASE RESET & TYPOGRAPHY
    ========================================================================== */
 
@@ -416,6 +466,69 @@ body[data-system-state="error"] .ambient-orb--primary {
 
 .header-settings-btn:active {
   transform: scale(0.96);
+}
+
+/* Quick Theme Toggle Button */
+.header-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-normal);
+  color: var(--text-secondary);
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform var(--duration-fast) var(--ease-spring),
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.header-theme-btn:hover {
+  background: var(--bg-higher);
+  border-color: var(--border-active);
+  color: var(--text-primary);
+  transform: translateY(-1px);
+}
+
+.header-theme-btn:active {
+  transform: scale(0.94);
+}
+
+.header-theme-btn svg {
+  width: 17px;
+  height: 17px;
+  position: absolute;
+  transition:
+    transform var(--duration-smooth) var(--ease-spring),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+/* Dark mode: show Sun icon */
+html[data-theme="dark"] .theme-icon-sun {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+html[data-theme="dark"] .theme-icon-moon {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.4);
+  pointer-events: none;
+}
+
+/* Light mode: show Moon icon */
+html[data-theme="light"] .theme-icon-moon {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+html[data-theme="light"] .theme-icon-sun {
+  opacity: 0;
+  transform: rotate(90deg) scale(0.4);
+  pointer-events: none;
 }
 
 /* ==========================================================================
@@ -2712,6 +2825,129 @@ body[data-system-state="error"] .ambient-orb--primary {
   .segmented-pill--four {
     width: 100%;
   }
+}
+
+/* ==========================================================================
+   LIGHT MODE COMPONENT REFINEMENTS
+   ========================================================================== */
+
+html[data-theme="light"] body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+html[data-theme="light"] .app-header {
+  background: rgba(244, 246, 249, 0.78);
+  border-bottom-color: var(--border-subtle);
+}
+
+html[data-theme="light"] .app-header.is-scrolled {
+  background: var(--bg-glass);
+  box-shadow: 0 4px 20px rgba(16, 20, 28, 0.05);
+}
+
+html[data-theme="light"] .ambient-orb--primary {
+  background: radial-gradient(circle, rgba(165, 185, 218, 0.45) 0%, transparent 72%);
+  opacity: 0.35;
+}
+
+html[data-theme="light"] .ambient-orb--secondary {
+  background: radial-gradient(circle, rgba(88, 185, 247, 0.22) 0%, transparent 72%);
+  opacity: 0.28;
+}
+
+html[data-theme="light"] body[data-system-state="syncing"] .ambient-orb--primary {
+  background: radial-gradient(circle, rgba(255, 77, 69, 0.35) 0%, transparent 72%);
+  opacity: 0.35;
+}
+
+html[data-theme="light"] body[data-system-state="paused"] .ambient-orb--primary {
+  background: radial-gradient(circle, rgba(217, 119, 6, 0.3) 0%, transparent 72%);
+  opacity: 0.3;
+}
+
+html[data-theme="light"] .btn-sync-signature[data-sync-state="syncing"] {
+  background: linear-gradient(180deg, #EDF1F7 0%, #DFE5F0 100%);
+  color: var(--text-primary);
+  border: 1px solid rgba(255, 77, 69, 0.35);
+  box-shadow: 0 4px 14px rgba(16, 20, 28, 0.08);
+}
+
+html[data-theme="light"] .hero-panel {
+  background:
+    radial-gradient(85% 120% at 95% 0%, rgba(255, 77, 69, 0.06) 0%, transparent 62%),
+    linear-gradient(180deg, #FFFFFF 0%, #F9FAFC 100%);
+}
+
+html[data-theme="light"] .hero-panel__glow {
+  background: radial-gradient(circle, rgba(255, 77, 69, 0.12) 0%, transparent 70%);
+}
+
+html[data-theme="light"] .hero-eyebrow__badge {
+  background: var(--bg-higher);
+}
+
+html[data-theme="light"] .metric-card__micro-pill {
+  background: var(--bg-higher);
+}
+
+html[data-theme="light"] .ledger-table th {
+  background: rgba(237, 240, 245, 0.85);
+}
+
+html[data-theme="light"] .copy-inline-btn {
+  background: var(--bg-higher);
+}
+
+html[data-theme="light"] .health-badge {
+  background: var(--bg-higher);
+}
+
+html[data-theme="light"] .drawer-backdrop,
+html[data-theme="light"] .modal-backdrop {
+  background: rgba(16, 20, 28, 0.32);
+}
+
+html[data-theme="light"] .settings-rail {
+  background: rgba(244, 246, 249, 0.75);
+}
+
+html[data-theme="light"] .settings-footer {
+  background: rgba(244, 246, 249, 0.85);
+}
+
+html[data-theme="light"] .session-complete-card {
+  background: linear-gradient(90deg, rgba(22, 163, 74, 0.12), rgba(255, 255, 255, 0.95) 60%);
+  border-color: rgba(22, 163, 74, 0.28);
+}
+
+html[data-theme="light"] .system-banner[data-severity="warning"] {
+  background: linear-gradient(90deg, rgba(217, 119, 6, 0.10), rgba(255, 255, 255, 0.95) 45%);
+  border-color: rgba(217, 119, 6, 0.3);
+}
+
+html[data-theme="light"] .system-banner[data-severity="error"] {
+  background: linear-gradient(90deg, rgba(220, 38, 38, 0.10), rgba(255, 255, 255, 0.95) 45%);
+  border-color: rgba(220, 38, 38, 0.3);
+}
+
+html[data-theme="light"] .os-switch {
+  background: #E2E6EE;
+  border-color: rgba(16, 20, 28, 0.12);
+}
+
+html[data-theme="light"] .os-switch .os-switch__thumb {
+  background: #FFFFFF;
+  box-shadow: 0 1px 4px rgba(16, 20, 28, 0.22);
+}
+
+html[data-theme="light"] .os-switch[aria-checked="true"] {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+
+html[data-theme="light"] .os-switch[aria-checked="true"] .os-switch__thumb {
+  background: #FFFFFF;
 }
 
 /* ==========================================================================

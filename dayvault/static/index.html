@@ -57,6 +57,23 @@
           <span class="status-pill__label" id="engineStateLabel">System Idle</span>
         </div>
 
+        <!-- Quick Theme Toggle -->
+        <button
+          type="button"
+          class="icon-btn header-theme-btn"
+          id="themeToggleBtn"
+          aria-label="Switch color theme"
+          title="Switch theme (Light / Dark)"
+        >
+          <svg class="theme-icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.75" />
+            <path stroke-linecap="round" d="M10 2.5v1.8m0 11.4v1.8M2.5 10h1.8m11.4 0h1.8m-2.7-5.3l-1.3 1.3M6.8 13.2l-1.3 1.3m10 0l-1.3-1.3M6.8 6.8L5.5 5.5" />
+          </svg>
+          <svg class="theme-icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z" />
+          </svg>
+        </button>
+
         <!-- Settings Trigger -->
         <button
           type="button"
@@ -1065,8 +1082,27 @@
             </div>
           </section>
 
-          <!-- Tab 5: Interface Motion -->
+          <!-- Tab 5: Interface (Appearance & Motion) -->
           <section class="settings-pane" data-pane="interface" role="tabpanel" hidden>
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <label class="setting-row__label">Appearance</label>
+                <p class="setting-row__desc">Choose between stark Nothing OS Dark, crisp Apple Light, or automatically match your system preference.</p>
+              </div>
+              <div
+                class="segmented-pill"
+                id="themePreferenceGroup"
+                role="radiogroup"
+                aria-label="Interface theme appearance"
+                data-active-index="0"
+              >
+                <div class="segmented-pill__indicator" aria-hidden="true"></div>
+                <button type="button" role="radio" aria-checked="true" class="segmented-pill__option is-active" data-theme-value="dark">Dark</button>
+                <button type="button" role="radio" aria-checked="false" class="segmented-pill__option" data-theme-value="light">Light</button>
+                <button type="button" role="radio" aria-checked="false" class="segmented-pill__option" data-theme-value="system">System</button>
+              </div>
+            </div>
+
             <div class="setting-row">
               <div class="setting-row__copy">
                 <label class="setting-row__label">Motion Intensity</label>

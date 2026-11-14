@@ -184,6 +184,7 @@
 
     // Settings Modal
     openSettingsBtn: document.getElementById('openSettingsBtn'),
+    themeToggleBtn: document.getElementById('themeToggleBtn'),
     closeSettingsBtn: document.getElementById('closeSettingsBtn'),
     settingsBackdrop: document.getElementById('settingsBackdrop'),
     settingsModal: document.getElementById('settingsModal'),
@@ -197,6 +198,122 @@
     // Toast Region
     toastViewport: document.getElementById('toastViewport'),
   };
+
+  /**
+   * 3B. COLOR THEME SYSTEM (Dark / Light / System)
+   */
+  const THEME_STORAGE_KEY = 'dayvault.theme';
+  const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+  function readStoredTheme() {
+    try {
+      const stored = localStorage.getItem(THEME_STORAGE_KEY);
+      if (stored === 'dark' || stored === 'light' || stored === 'system') return stored;
+    } catch {
+      /* ignore */
+    }
+    return 'dark';
+  }
+
+  function resolveTheme(preference) {
+    if (preference === 'dark') return 'dark';
+    if (preference === 'light') return 'light';
+    return colorSchemeQuery.matches ? 'dark' : 'light';
+  }
+
+  function applyTheme(preference, options = {}) {
+    const resolved = resolveTheme(preference);
+    const root = document.documentElement;
+
+    root.dataset.theme = resolved;
+    root.dataset.themePreference = preference;
+
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', resolved === 'light' ? '#F4F6F9' : '#090B10');
+    }
+
+    if (options.persist !== false) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, preference);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const group = document.getElementById('themePreferenceGroup');
+    if (group) {
+      const buttons = Array.from(group.querySelectorAll('[data-theme-value]'));
+      buttons.forEach((btn, idx) => {
+        const active = btn.dataset.themeValue === preference;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-checked', String(active));
+        if (active) group.style.setProperty('--active-index', String(idx));
+      });
+    }
+
+    if (dom.themeToggleBtn) {
+      const nextTitle = resolved === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Mode';
+      dom.themeToggleBtn.setAttribute('title', nextTitle);
+      dom.themeToggleBtn.setAttribute('aria-label', nextTitle);
+    }
+
+    if (options.toast) {
+      const label = resolved === 'light' ? 'Light mode enabled' : 'Dark mode enabled';
+      showToast({ title: label, variant: 'info', duration: 1800 });
+    }
+  }
+
+  function initTheme() {
+    const stored = readStoredTheme();
+    applyTheme(stored, { persist: false });
+
+    if (dom.themeToggleBtn) {
+      dom.themeToggleBtn.addEventListener('click', () => {
+        const currentResolved = document.documentElement.dataset.theme || 'dark';
+        const next = currentResolved === 'light' ? 'dark' : 'light';
+        applyTheme(next, { toast: true });
+      });
+    }
+
+    const group = document.getElementById('themePreferenceGroup');
+    if (group) {
+      const buttons = Array.from(group.querySelectorAll('[data-theme-value]'));
+      buttons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.themeValue;
+          applyTheme(val, { toast: true });
+        });
+      });
+    }
+
+    const onSystemThemeChange = () => {
+      if (readStoredTheme() === 'system') {
+        applyTheme('system', { persist: false });
+      }
+    };
+
+    if (typeof colorSchemeQuery.addEventListener === 'function') {
+      colorSchemeQuery.addEventListener('change', onSystemThemeChange);
+    } else if (typeof colorSchemeQuery.addListener === 'function') {
+      colorSchemeQuery.addListener(onSystemThemeChange);
+    }
+
+    window.DayVaultTheme = {
+      get preference() {
+        return readStoredTheme();
+      },
+      get resolved() {
+        return document.documentElement.dataset.theme || 'dark';
+      },
+      setPreference(next, options) {
+        return applyTheme(next, options);
+      },
+    };
+  }
+
+  // Pre-apply theme synchronously to prevent visual flicker
+  applyTheme(readStoredTheme(), { persist: false });
 
   /**
    * 4. FORMATTING & MOTION UTILITIES
@@ -1541,6 +1658,7 @@
 
   // Boot DayVault UI
   document.addEventListener('DOMContentLoaded', () => {
+    initTheme();
     bindEventListeners();
     hydrateInitialDashboard();
   });

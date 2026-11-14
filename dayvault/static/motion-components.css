@@ -1241,3 +1241,39 @@ html[data-motion="off"] *::after {
   scroll-behavior: auto !important;
 }
 
+/* --------------------------------------------------------------------------
+   17. LIGHT MODE MOTION SPECIFICS
+   -------------------------------------------------------------------------- */
+
+html[data-theme="light"] ::selection {
+  background: rgba(255, 77, 69, 0.22);
+  color: #101217;
+}
+
+html[data-theme="light"] .ambient-canvas::after {
+  background-image: radial-gradient(rgba(16, 20, 28, 0.08) 1px, transparent 1.15px);
+  opacity: 0.055;
+}
+
+html[data-theme="light"] body[data-system-state="syncing"] .ambient-canvas::after {
+  opacity: 0.085;
+}
+
+html[data-theme="light"] .progress-track {
+  background-image: radial-gradient(rgba(16, 20, 28, 0.09) 0.9px, transparent 1px);
+}
+
+html[data-theme="light"] .motion-spotlight::before {
+  background: radial-gradient(
+    var(--motion-spotlight-size) circle at var(--spotlight-x, 50%) var(--spotlight-y, 0%),
+    rgba(16, 20, 28, 0.032),
+    transparent 68%
+  );
+}
+
+html[data-theme="light"] .app-header.is-scrolled {
+  box-shadow:
+    0 10px 30px rgba(16, 20, 28, 0.06),
+    0 1px 0 rgba(16, 20, 28, 0.04);
+}
+
