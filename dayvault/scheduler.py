@@ -28,6 +28,7 @@ from dayvault.system_monitor import SystemMonitor, evaluate_power_policy
 logger = logging.getLogger("dayvault.scheduler")
 
 INTERVAL_OPTIONS = {
+    "realtime": None,  # uses realtime_interval_seconds
     "hourly": _dt.timedelta(hours=1),
     "every_6h": _dt.timedelta(hours=6),
     "every_12h": _dt.timedelta(hours=12),
@@ -95,7 +96,11 @@ def compute_next_run(
             now + _dt.timedelta(days=1), hour, minute
         ).astimezone(_dt.timezone.utc)
 
-    if schedule == "continuous":
+    if schedule == "realtime":
+        interval = _dt.timedelta(
+            seconds=max(15, int(settings.get("realtime_interval_seconds", 60) or 60))
+        )
+    elif schedule == "continuous":
         interval = _dt.timedelta(
             minutes=max(5, int(settings.get("continuous_interval_minutes", 15) or 15))
         )
@@ -103,6 +108,8 @@ def compute_next_run(
         interval = INTERVAL_OPTIONS.get(schedule, _dt.timedelta(hours=1))
 
     if last_started is None:
+        if schedule == "realtime":
+            return now
         return now + interval
 
     candidate = last_started + interval
@@ -239,12 +246,16 @@ class Scheduler:
             return None
         return _parse_iso(session.get("started_at"))
 
-    def _compute(self, settings: Optional[Dict[str, Any]] = None) -> Optional[_dt.datetime]:
+    def _compute(
+        self,
+        settings: Optional[Dict[str, Any]] = None,
+        now: Optional[_dt.datetime] = None,
+    ) -> Optional[_dt.datetime]:
         values = settings or self.settings.get()
-        return compute_next_run(values, self._now(), self._last_started())
+        return compute_next_run(values, now or self._now(), self._last_started())
 
-    def _refresh_next_run(self) -> Optional[_dt.datetime]:
-        next_run = self._compute()
+    def _refresh_next_run(self, now: Optional[_dt.datetime] = None) -> Optional[_dt.datetime]:
+        next_run = self._compute(now=now)
         self._set_status(next_run_at=next_run.isoformat() if next_run else None)
         return next_run
 
@@ -300,14 +311,15 @@ class Scheduler:
             )
             return "environment_blocked"
 
-        next_run = self._compute(settings)
+        next_run = self._compute(settings, now=now)
         self._set_status(next_run_at=next_run.isoformat() if next_run else None)
         if next_run is None or next_run > now:
             self._set_status(last_action="waiting", last_skip_reason=None)
             return "waiting"
 
+        trigger = "realtime" if settings.get("schedule") == "realtime" else "scheduled"
         try:
-            await self.coordinator.request_start(trigger="scheduled")
+            await self.coordinator.request_start(trigger=trigger)
         except SyncBusyError:
             self._set_status(last_action="busy", last_skip_reason="A sync session is already running.")
             return "busy"

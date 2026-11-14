@@ -31,7 +31,7 @@ from dayvault.icloud import (
     ICloudZeroStorageUploader,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 __all__ = [
     "get_telegram_credentials",
     "store_credentials",

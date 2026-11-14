@@ -11,6 +11,7 @@ Guarantees:
 
 import getpass
 import logging
+from pathlib import Path
 import re
 import sys
 from typing import Optional, Callable, Any
@@ -76,6 +77,7 @@ class DayVaultTelegramClient:
         api_hash: Optional[str] = None,
         allow_media_upload: bool = False,
         prompt_if_missing: bool = True,
+        use_memory_session: bool = False,
     ):
         setup_secure_session_directory()
         
@@ -93,9 +95,20 @@ class DayVaultTelegramClient:
         # Configure sanitizing log filter
         self._setup_logging()
 
-        # Instantiate Telethon client with SQLite session path
+        session_target = self.session_base_path
+        session_file = Path(f"{self.session_base_path}.session")
+        if use_memory_session and session_file.exists():
+            try:
+                from telethon.sessions import StringSession, SQLiteSession
+                disk_session = SQLiteSession(self.session_base_path)
+                if disk_session.auth_key:
+                    session_target = StringSession(StringSession.save(disk_session))
+            except Exception:
+                session_target = self.session_base_path
+
+        # Instantiate Telethon client
         self.client = TelegramClient(
-            self.session_base_path,
+            session_target,
             self.api_id,
             self.api_hash,
             # Prevent Telethon from outputting flood or sensitive internals
@@ -112,7 +125,35 @@ class DayVaultTelegramClient:
 
     async def connect(self) -> bool:
         """Connect to Telegram servers and enforce file permissions."""
-        await self.client.connect()
+        session_file = Path(f"{self.session_base_path}.session")
+        if session_file.exists():
+            try:
+                import sqlite3
+                conn = sqlite3.connect(session_file, timeout=30.0)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=60000")
+                conn.close()
+            except Exception:
+                pass
+        try:
+            await self.client.connect()
+        except sqlite3.OperationalError as e:
+            if "database is locked" in str(e).lower():
+                from telethon.sessions import StringSession, SQLiteSession
+                disk_session = SQLiteSession(self.session_base_path)
+                if disk_session.auth_key:
+                    self.client = TelegramClient(
+                        StringSession(StringSession.save(disk_session)),
+                        self.api_id,
+                        self.api_hash,
+                        request_retries=3,
+                        connection_retries=3,
+                    )
+                    await self.client.connect()
+                else:
+                    raise
+            else:
+                raise
         enforce_session_permissions()
         return await self.client.is_user_authorized()
 

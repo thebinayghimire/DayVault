@@ -492,3 +492,23 @@ async def test_retry_only_targets_eligible_failed(tmp_path, tracker, settings, e
     assert [call[0] for call in engine.uploads] == ["uuid-1"]
     status = coordinator.snapshot()
     assert status["items_skipped"] == 1
+
+
+@pytest.mark.asyncio
+async def test_realtime_trigger_uses_discover_new_media(tmp_path, tracker, settings, events):
+    items = [make_item(1)]
+    coordinator, engine, _, _ = build_coordinator(tmp_path, tracker, settings, events, items)
+
+    new_media_called = []
+    async def fake_discover_new(trk, media_type, limit=None):
+        new_media_called.append((media_type, limit))
+        return list(items)
+
+    engine.discover_new_media = fake_discover_new
+
+    await coordinator.request_start(trigger="realtime")
+    await coordinator.wait()
+
+    assert len(new_media_called) == 1
+    assert [call[0] for call in engine.uploads] == ["uuid-1"]
+    assert coordinator.snapshot()["state"] == "completed"

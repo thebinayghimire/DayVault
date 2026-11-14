@@ -1,972 +1,1498 @@
-"use strict";
+/**
+ * DAYVAULT FRONTEND APPLICATION CONTROLLER
+ * Vanilla JS · Zero External Dependencies · Real Backend & SSE Driven
+ */
 
-const $ = (id) => document.getElementById(id);
+(() => {
+  'use strict';
 
-const state = {
-  status: null,
-  settings: null,
-  options: null,
-  eventSource: null,
-  live: false,
-  apiOnline: false,
-  dirty: false,
-  filter: "all",
-  page: 1,
-  limit: 25,
-  search: "",
-  sort: "newest",
-  activity: [],
-  statusTimer: null,
-  toastTimer: null,
-  refreshTimer: null,
-  searchTimer: null,
-  lastEventId: null,
-};
-
-const STATE_LABELS = {
-  idle: "Idle",
-  preparing: "Preparing",
-  running: "Syncing",
-  pausing: "Pausing",
-  paused: "Paused",
-  cancelling: "Cancelling",
-  completed: "Complete",
-  failed: "Error",
-  cancelled: "Cancelled",
-};
-
-const ACTIVE_STATES = new Set(["preparing", "running", "pausing", "paused", "cancelling"]);
-
-/* ------------------------------------------------------------------ */
-/* Formatting                                                          */
-/* ------------------------------------------------------------------ */
-const fmtNumber = (value) => {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
-  return Number(value).toLocaleString();
-};
-
-function fmtBytes(value) {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
-  let size = Math.max(0, Number(value));
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  for (let i = 0; i < units.length; i += 1) {
-    if (size < 1024 || i === units.length - 1) {
-      return i === 0 ? `${Math.round(size)} B` : `${size.toFixed(1)} ${units[i]}`;
-    }
-    size /= 1024;
-  }
-  return "—";
-}
-
-function fmtDuration(seconds) {
-  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return "—";
-  let total = Math.max(0, Math.round(Number(seconds)));
-  const h = Math.floor(total / 3600);
-  total %= 3600;
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  if (h) return `${h}h ${m}m`;
-  if (m) return `${m}m ${s}s`;
-  return `${s}s`;
-}
-
-function fmtTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function fmtRelative(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  const diff = (date.getTime() - Date.now()) / 1000;
-  const abs = Math.abs(diff);
-  let text;
-  if (abs < 45) text = diff >= 0 ? "in a moment" : "just now";
-  else if (abs < 3600) text = `${Math.round(abs / 60)} min`;
-  else if (abs < 86400) text = `${Math.round(abs / 3600)} hr`;
-  else text = `${Math.round(abs / 86400)} day`;
-  if (text === "just now" || text === "in a moment") return text;
-  return diff >= 0 ? `in ${text}` : `${text} ago`;
-}
-
-function fmtClock(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
-
-const stageLabel = (stage) => ({
-  starting: "Preparing",
-  downloading: "Downloading from iCloud",
-  download_complete: "Download complete",
-  converting: "Converting preview",
-  uploading: "Uploading to Telegram",
-  uploaded: "Delivered",
-  verifying: "Verifying delivery",
-  cleanup: "Cleaning transient files",
-}[stage] || (stage ? String(stage).replace(/_/g, " ") : "Working"));
-
-const statusLabel = (status) => ({
-  uploaded: "Uploaded",
-  verified: "Verified",
-  verified_preview: "Preview verified",
-  pending: "Pending",
-  failed: "Failed",
-  interrupted: "Interrupted",
-  skipped: "Skipped",
-  completed: "Completed",
-  completed_with_errors: "Completed with errors",
-  cancelled: "Cancelled",
-  running: "Running",
-}[status] || (status ? String(status) : "—"));
-
-/* ------------------------------------------------------------------ */
-/* API                                                                 */
-/* ------------------------------------------------------------------ */
-async function api(path, options = {}) {
-  const headers = { Accept: "application/json", ...(options.headers || {}) };
-  let body = options.body;
-  if (body !== undefined && typeof body !== "string") {
-    body = JSON.stringify(body);
-    headers["Content-Type"] = "application/json";
-  }
-  let response;
-  try {
-    response = await fetch(path, { cache: "no-store", ...options, headers, body });
-  } catch (error) {
-    setConnection(false);
-    throw new Error("Cannot reach the DayVault server.");
-  }
-  let payload = null;
-  try {
-    payload = await response.json();
-  } catch (error) {
-    payload = null;
-  }
-  if (!response.ok) {
-    const message = (payload && payload.error) || `Request failed (${response.status}).`;
-    if (response.status === 409) setConnection(true);
-    throw new Error(message);
-  }
-  setConnection(true);
-  return payload;
-}
-
-function setConnection(online) {
-  state.apiOnline = online;
-  const node = $("connState");
-  const label = $("connLabel");
-  if (!node || !label) return;
-  if (online) {
-    if (state.live) {
-      node.className = "conn conn--on";
-      label.textContent = "Live";
-    } else {
-      node.className = "conn";
-      label.textContent = "Polling";
-    }
-  } else {
-    node.className = "conn conn--off";
-    label.textContent = "Offline";
-  }
-}
-
-function toast(message, kind = "info") {
-  const node = $("toast");
-  if (!node) return;
-  node.textContent = message;
-  node.className = `toast${kind === "error" ? " toast--error" : kind === "success" ? " toast--success" : ""}`;
-  node.hidden = false;
-  window.clearTimeout(state.toastTimer);
-  state.toastTimer = window.setTimeout(() => {
-    node.hidden = true;
-  }, 4200);
-}
-
-/* ------------------------------------------------------------------ */
-/* Status rendering                                                    */
-/* ------------------------------------------------------------------ */
-function scheduleRefresh() {
-  window.clearTimeout(state.refreshTimer);
-  state.refreshTimer = window.setTimeout(() => {
-    refreshStatus().catch(() => {});
-    loadUploads().catch(() => {});
-    loadHistory().catch(() => {});
-  }, 300);
-}
-
-async function refreshStatus() {
-  const data = await api("/api/status");
-  state.status = data;
-  renderStatus(data);
-}
-
-function renderStatus(data) {
-  const sync = data.sync || {};
-  const scheduler = data.scheduler || {};
-  const system = data.system || {};
-  const metrics = data.metrics || {};
-  const settings = data.settings || {};
-  const engine = sync.engine || {};
-
-  $("versionLabel").textContent = data.version ? `v${data.version}` : "v—";
-
-  const currentState = sync.state || "idle";
-  const pill = $("statePill");
-  pill.textContent = STATE_LABELS[currentState] || currentState;
-  pill.className = `pill pill--${currentState}`;
-
-  const active = Boolean(sync.active);
-  const paused = Boolean(sync.paused) || currentState === "paused";
-  const current = sync.current_item || null;
-
-  const auth = $("authBanner");
-  if (sync.auth_required) {
-    const provider = sync.auth_required === "telegram" ? "Telegram" : "iCloud";
-    auth.textContent = `${provider} reauthentication required — see activity`;
-    auth.title = sync.last_error || "";
-    auth.hidden = false;
-  } else {
-    auth.hidden = true;
-  }
-
-  let title = "Standing by";
-  let sub = "Automatic backups are off.";
-  if (currentState === "preparing") {
-    title = "Preparing backup";
-    sub = "Connecting to iCloud and Telegram…";
-  } else if (currentState === "running") {
-    title = "Backing up your library";
-    sub = current ? `${current.filename}` : "Scanning iCloud Photos…";
-  } else if (currentState === "pausing" || paused) {
-    title = "Paused";
-    sub = sync.pause_reason === "battery" || sync.pause_reason === "power"
-      ? "Waiting for power conditions to recover."
-      : sync.pause_reason === "network"
-        ? "Waiting for a network connection."
-        : "Resume when you are ready.";
-  } else if (currentState === "cancelling") {
-    title = "Cancelling";
-    sub = "Finishing the current step safely…";
-  } else if (currentState === "completed") {
-    title = sync.items_failed ? "Backup finished with warnings" : "Backup complete";
-    sub = `${fmtNumber(sync.items_uploaded)} uploaded · ${fmtNumber(sync.items_skipped)} skipped · ${fmtNumber(sync.items_failed)} failed`;
-  } else if (currentState === "failed") {
-    title = "Backup needs attention";
-    sub = sync.last_error || "The last session failed.";
-  } else if (currentState === "cancelled") {
-    title = "Backup cancelled";
-    sub = "The last session was stopped before completion.";
-  } else if (settings.auto_sync_enabled) {
-    title = "Standing by";
-    sub = scheduler.next_run_at
-      ? `Next automatic backup ${fmtRelative(scheduler.next_run_at)}.`
-      : "Automatic backups are enabled.";
-  }
-  $("heroTitle").textContent = title;
-  $("heroSub").textContent = sub;
-
-  const startBtn = $("startBtn");
-  startBtn.disabled = active;
-  startBtn.hidden = active;
-  startBtn.classList.toggle("is-busy", currentState === "preparing");
-  const pauseBtn = $("pauseBtn");
-  pauseBtn.hidden = !active || paused || currentState === "cancelling";
-  pauseBtn.disabled = currentState === "pausing";
-  const resumeBtn = $("resumeBtn");
-  resumeBtn.hidden = !(paused || currentState === "pausing");
-  const cancelBtn = $("cancelBtn");
-  cancelBtn.hidden = !active;
-  cancelBtn.disabled = currentState === "cancelling";
-  $("retryBtn").disabled = active;
-
-  const progressBlock = $("progressBlock");
-  const showProgress = active || Boolean(current);
-  progressBlock.hidden = !showProgress;
-  if (showProgress) {
-    $("currentFile").textContent = current ? current.filename : "Scanning iCloud Photos…";
-    $("currentStage").textContent = current ? stageLabel(current.stage) : "Discovery";
-    const itemPercent = current && typeof current.percent === "number" ? current.percent : 0;
-    $("itemPercent").textContent = current && typeof current.percent === "number"
-      ? `${itemPercent.toFixed(0)}%`
-      : "—";
-    $("itemBar").style.width = `${Math.max(0, Math.min(100, itemPercent))}%`;
-    const overall = typeof sync.overall_percent === "number" ? sync.overall_percent : 0;
-    $("overallPercent").textContent = `${overall.toFixed(0)}%`;
-    $("overallBar").style.width = `${Math.max(0, Math.min(100, overall))}%`;
-    $("overallLabel").textContent = sync.items_pending
-      ? `${fmtNumber(sync.items_processed)} of ${fmtNumber(sync.items_pending)} pending items`
-      : "Session progress";
-  }
-
-  $("sessionUploaded").textContent = fmtNumber(sync.items_uploaded || 0);
-  $("sessionSkipped").textContent = fmtNumber(sync.items_skipped || 0);
-  $("sessionFailed").textContent = fmtNumber(sync.items_failed || 0);
-  $("sessionBytes").textContent = fmtBytes(sync.bytes_transferred || 0);
-
-  const nextRun = $("nextRun");
-  if (settings.auto_sync_enabled && scheduler.next_run_at) {
-    const seconds = scheduler.next_run_in_seconds;
-    nextRun.textContent = seconds === null || seconds === undefined
-      ? fmtTime(scheduler.next_run_at)
-      : fmtRelative(scheduler.next_run_at);
-    nextRun.title = fmtTime(scheduler.next_run_at);
-  } else if (settings.auto_sync_enabled) {
-    nextRun.textContent = "Not scheduled";
-    nextRun.title = scheduler.last_skip_reason || "";
-  } else {
-    nextRun.textContent = "Off";
-    nextRun.title = "Enable automatic backups in the Schedule card.";
-  }
-
-  const report = $("lastReport");
-  if (sync.report && !active) {
-    report.textContent = sync.report;
-    report.hidden = false;
-  } else {
-    report.hidden = true;
-  }
-
-  /* metrics */
-  const lastSuccess = metrics.last_success_timestamp || null;
-  $("metricTotal").textContent = fmtNumber(metrics.total || 0);
-  $("metricBreakdown").textContent = `${fmtNumber(metrics.photos || 0)} photos · ${fmtNumber(metrics.videos || 0)} videos`;
-  $("metricBytes").textContent = fmtBytes(metrics.bytes || 0);
-  $("metricLast").textContent = lastSuccess ? fmtRelative(lastSuccess) : "—";
-  $("metricLast").title = lastSuccess ? fmtTime(lastSuccess) : "";
-  $("metricLastSub").textContent = lastSuccess ? fmtTime(lastSuccess) : "No completed run yet";
-  const failedCount = Number(metrics.failed || 0) + Number(metrics.pending || 0);
-  $("metricFailed").textContent = fmtNumber(failedCount);
-  $("metricFailedSub").textContent = `${fmtNumber(metrics.failed || 0)} failed · ${fmtNumber(metrics.pending || 0)} pending`;
-
-  /* system */
-  const power = system.power || {};
-  const source = power.source || "Unknown";
-  $("sysPower").textContent = source === "AC" ? "Power adapter" : source === "Battery" ? "Battery" : "Unknown";
-  const battery = power.battery_percent;
-  $("sysBattery").textContent = battery === null || battery === undefined
-    ? "—"
-    : `${battery}%${power.charging ? " · charging" : source === "Battery" ? " · discharging" : ""}`;
-  $("sysLpm").textContent = power.low_power_mode === true ? "On" : power.low_power_mode === false ? "Off" : "Unknown";
-  $("sysNetwork").textContent = system.network === "online" ? "Online" : system.network === "offline" ? "Offline" : "Unknown";
-  const disk = system.disk || {};
-  $("sysDisk").textContent = disk.available ? `${fmtBytes(disk.free_bytes)} free` : "Unavailable";
-  const staging = system.staging || {};
-  const stagingState = staging.state || "unknown";
-  if (staging.file_count) {
-    $("sysStaging").textContent = `${fmtBytes(staging.size_bytes)} · ${stagingState}`;
-    $("sysStaging").title = `${staging.file_count} file(s), ${staging.transient_files || 0} app-owned transient file(s)`;
-  } else {
-    $("sysStaging").textContent = stagingState === "clean" ? "Clean" : "—";
-    $("sysStaging").title = "";
-  }
-  $("sysTelegram").textContent = engine.telegram_connected
-    ? `Connected${engine.telegram_account ? ` · ${engine.telegram_account}` : ""}`
-    : "Not connected";
-  $("sysIcloud").textContent = engine.icloud_authenticated ? "Authenticated" : "Reauthentication required";
-
-  /* uploads count marker in history not needed */
-  $("saveHint").textContent = state.dirty ? "Unsaved changes." : "Changes apply immediately.";
-}
-
-/* ------------------------------------------------------------------ */
-/* Settings                                                            */
-/* ------------------------------------------------------------------ */
-function fillSelect(select, options, value) {
-  select.replaceChildren();
-  (options || []).forEach((option) => {
-    const node = document.createElement("option");
-    node.value = option.value;
-    node.textContent = option.label;
-    if (option.value === value) node.selected = true;
-    select.appendChild(node);
-  });
-}
-
-function renderSettings(payload) {
-  const settings = payload.settings || {};
-  const options = payload.options || {};
-  state.settings = settings;
-  state.options = options;
-
-  fillSelect($("scheduleSelect"), options.schedules, settings.schedule);
-  fillSelect($("uploadModeSelect"), options.upload_modes, settings.upload_mode);
-  fillSelect($("mediaTypeSelect"), options.media_types, settings.media_type);
-
-  $("autoSyncToggle").checked = Boolean(settings.auto_sync_enabled);
-  $("maxItemsInput").value = settings.max_items_per_session ?? 0;
-  $("batteryThresholdInput").value = settings.battery_threshold ?? 20;
-  $("maxRetriesInput").value = settings.max_retries ?? 3;
-  $("batteryPauseToggle").checked = Boolean(settings.battery_pause_enabled);
-  $("lowPowerToggle").checked = Boolean(settings.low_power_mode_pause_enabled);
-  $("resumeAcToggle").checked = Boolean(settings.resume_on_ac);
-  $("notificationsToggle").checked = Boolean(settings.notifications_enabled);
-  $("verifyToggle").checked = Boolean(settings.verify_after_upload);
-  $("dryRunToggle").checked = Boolean(settings.dry_run);
-  state.dirty = false;
-  $("saveHint").textContent = "Changes apply immediately.";
-}
-
-async function loadSettings() {
-  const payload = await api("/api/settings");
-  renderSettings(payload);
-}
-
-function collectSettings() {
-  return {
-    auto_sync_enabled: $("autoSyncToggle").checked,
-    schedule: $("scheduleSelect").value,
-    upload_mode: $("uploadModeSelect").value,
-    media_type: $("mediaTypeSelect").value,
-    max_items_per_session: Number.parseInt($("maxItemsInput").value || "0", 10),
-    battery_threshold: Number.parseInt($("batteryThresholdInput").value || "20", 10),
-    max_retries: Number.parseInt($("maxRetriesInput").value || "0", 10),
-    battery_pause_enabled: $("batteryPauseToggle").checked,
-    low_power_mode_pause_enabled: $("lowPowerToggle").checked,
-    resume_on_ac: $("resumeAcToggle").checked,
-    notifications_enabled: $("notificationsToggle").checked,
-    verify_after_upload: $("verifyToggle").checked,
-    dry_run: $("dryRunToggle").checked,
-  };
-}
-
-async function saveSettings() {
-  const button = $("saveSettingsBtn");
-  button.disabled = true;
-  try {
-    const payload = await api("/api/settings", { method: "PATCH", body: collectSettings() });
-    renderSettings(payload);
-    toast("Settings saved.", "success");
-    scheduleRefresh();
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.disabled = false;
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Uploads                                                             */
-/* ------------------------------------------------------------------ */
-function makeBadge(text, kind) {
-  const span = document.createElement("span");
-  span.className = `badge badge--${kind}`;
-  span.textContent = text;
-  return span;
-}
-
-function renderUploads(payload) {
-  const body = $("uploadsBody");
-  body.replaceChildren();
-  const items = payload.items || [];
-  if (!items.length) {
-    const row = document.createElement("tr");
-    const cell = document.createElement("td");
-    cell.colSpan = 7;
-    cell.className = "empty";
-    cell.textContent = state.search ? "No backups match your search." : "No backups recorded yet.";
-    row.appendChild(cell);
-    body.appendChild(row);
-  } else {
-    items.forEach((item) => {
-      const row = document.createElement("tr");
-
-      const fileCell = document.createElement("td");
-      const fileWrap = document.createElement("div");
-      fileWrap.className = "cell-file";
-      const name = document.createElement("strong");
-      name.textContent = item.original_filename || "unknown";
-      name.title = item.original_filename || "";
-      const meta = document.createElement("small");
-      meta.textContent = fmtTime(item.capture_date || item.upload_timestamp);
-      fileWrap.append(name, meta);
-      fileCell.appendChild(fileWrap);
-      row.appendChild(fileCell);
-
-      const typeCell = document.createElement("td");
-      typeCell.appendChild(
-        makeBadge(item.media_type === "video" ? "Video" : "Photo", item.media_type === "video" ? "video" : "photo")
-      );
-      row.appendChild(typeCell);
-
-      const modeCell = document.createElement("td");
-      modeCell.textContent = item.upload_mode === "document" ? "Document" : "Preview";
-      row.appendChild(modeCell);
-
-      const sizeCell = document.createElement("td");
-      sizeCell.textContent = fmtBytes(item.original_filesize);
-      row.appendChild(sizeCell);
-
-      const statusCell = document.createElement("td");
-      statusCell.appendChild(makeBadge(statusLabel(item.status), item.status || "pending"));
-      row.appendChild(statusCell);
-
-      const deliveredCell = document.createElement("td");
-      const delivered = item.uploaded_at || item.upload_timestamp;
-      deliveredCell.textContent = fmtTime(delivered);
-      deliveredCell.title = item.telegram_message_id ? `Telegram message ${item.telegram_message_id}` : "";
-      row.appendChild(deliveredCell);
-
-      const actionCell = document.createElement("td");
-      const details = document.createElement("button");
-      details.type = "button";
-      details.className = "btn btn--small";
-      details.textContent = "Details";
-      details.addEventListener("click", () => openUploadDetails(item.id));
-      actionCell.appendChild(details);
-      row.appendChild(actionCell);
-
-      body.appendChild(row);
-    });
-  }
-
-  const total = payload.total || 0;
-  const page = payload.page || 1;
-  const pages = payload.pages || 1;
-  const start = total === 0 ? 0 : (page - 1) * (payload.limit || state.limit) + 1;
-  const end = Math.min(total, page * (payload.limit || state.limit));
-  $("uploadsMeta").textContent = total === 0
-    ? "No entries"
-    : `${fmtNumber(start)}–${fmtNumber(end)} of ${fmtNumber(total)} · page ${page} of ${pages}`;
-  $("prevPageBtn").disabled = page <= 1;
-  $("nextPageBtn").disabled = page >= pages;
-  state.page = page;
-}
-
-async function loadUploads() {
-  const params = new URLSearchParams({
-    page: String(state.page),
-    limit: String(state.limit),
-    filter: state.filter,
-    search: state.search,
-    sort: state.sort,
-  });
-  const payload = await api(`/api/uploads?${params.toString()}`);
-  renderUploads(payload);
-}
-
-async function openUploadDetails(id) {
-  try {
-    const payload = await api(`/api/uploads/${id}`);
-    const item = payload.item || {};
-    const dialog = $("detailDialog");
-    $("detailTitle").textContent = item.original_filename || "Backup details";
-    const list = $("detailList");
-    list.replaceChildren();
-    const rows = [
-      ["Status", statusLabel(item.status)],
-      ["Type", item.media_type === "video" ? "Video" : "Photo"],
-      ["Format", item.format || "—"],
-      ["Mode", item.upload_mode === "document" ? "Document (lossless)" : "Preview"],
-      ["Original size", fmtBytes(item.original_filesize)],
-      ["Capture date", fmtTime(item.capture_date)],
-      ["Started", fmtTime(item.upload_timestamp)],
-      ["Delivered", fmtTime(item.uploaded_at)],
-      ["Telegram message", item.telegram_message_id ? String(item.telegram_message_id) : "—"],
-      ["Delivered size", fmtBytes(item.telegram_file_size)],
-      ["Integrity match", item.integrity_match === null || item.integrity_match === undefined ? "Not checked" : item.integrity_match ? "Yes" : "No"],
-      ["Attempts", String(item.attempt_count ?? 1)],
-      ["Transient cleanup", item.cleanup_verified === 1 ? "Verified" : item.cleanup_verified === 0 ? "Failed" : "Not recorded"],
-      ["Notes", item.notes || "—"],
-      ["Last error", item.last_error || "—"],
-    ];
-    rows.forEach(([label, value]) => {
-      const wrap = document.createElement("div");
-      const dt = document.createElement("dt");
-      dt.textContent = label;
-      const dd = document.createElement("dd");
-      dd.textContent = value;
-      wrap.append(dt, dd);
-      list.appendChild(wrap);
-    });
-    dialog.showModal();
-  } catch (error) {
-    toast(error.message, "error");
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* History / activity                                                  */
-/* ------------------------------------------------------------------ */
-async function loadHistory() {
-  const payload = await api("/api/sync/history?limit=12");
-  const list = $("historyList");
-  list.replaceChildren();
-  const sessions = payload.sessions || [];
-  if (!sessions.length) {
-    const item = document.createElement("li");
-    item.className = "empty";
-    item.textContent = "No sync sessions yet.";
-    list.appendChild(item);
-    return;
-  }
-  sessions.forEach((session) => {
-    const item = document.createElement("li");
-    const main = document.createElement("div");
-    main.className = "history-main";
-    const title = document.createElement("strong");
-    title.textContent = session.trigger === "scheduled" ? "Scheduled backup" : session.trigger === "retry" ? "Retry failed items" : "Manual backup";
-    const sub = document.createElement("small");
-    sub.textContent = `${fmtTime(session.started_at)} · ${themed_mode(session)} · ${fmtDuration(session.duration_seconds)}`;
-    main.append(title, sub);
-
-    const meta = document.createElement("div");
-    meta.className = "history-meta";
-    meta.appendChild(makeBadge(statusLabel(session.status), session.status || "pending"));
-    const counts = document.createElement("div");
-    counts.textContent = `${fmtNumber(session.items_uploaded)} up · ${fmtNumber(session.items_skipped)} skip · ${fmtNumber(session.items_failed)} fail`;
-    meta.appendChild(counts);
-
-    item.append(main, meta);
-    if (session.report_text) {
-      item.addEventListener("click", () => openReport(session));
-      item.title = "Click to view the session report";
-    }
-    list.appendChild(item);
-  });
-}
-
-function themed_mode(session) {
-  const mode = session.mode === "document" ? "Document" : "Preview";
-  const media = session.media_type === "videos" ? "videos" : session.media_type === "photos" ? "photos" : "all media";
-  return `${mode} · ${media}`;
-}
-
-function openReport(session) {
-  const dialog = $("detailDialog");
-  $("detailTitle").textContent = `Sync report · ${fmtTime(session.started_at)}`;
-  const list = $("detailList");
-  list.replaceChildren();
-  const wrap = document.createElement("div");
-  const dt = document.createElement("dt");
-  dt.textContent = "Report";
-  const dd = document.createElement("dd");
-  dd.className = "detail-report";
-  dd.textContent = session.report_text || "No report text.";
-  wrap.append(dt, dd);
-  list.appendChild(wrap);
-  dialog.showModal();
-}
-
-function eventMessage(event) {
-  const data = event.data || {};
-  switch (event.type) {
-    case "sync_started":
-      return `Sync started (${data.trigger || "manual"}${data.dry_run ? ", dry run" : ""}).`;
-    case "sync_preflight":
-      return data.message || "Preparing…";
-    case "sync_inventory":
-      return `iCloud inventory: ${fmtNumber(data.discovered)} items, ${fmtNumber(data.pending)} pending.`;
-    case "sync_item_started":
-      return `Uploading ${data.filename} (${data.media_type}).`;
-    case "sync_item_completed":
-      return `Delivered ${data.filename}${data.verified ? " — verified" : ""}.`;
-    case "sync_progress":
-      if (["converting", "uploaded", "cleanup"].includes(data.stage)) {
-        return `${stageLabel(data.stage)}${data.filename ? ` · ${data.filename}` : ""}.`;
-      }
-      return null;
-    case "sync_item_retry":
-      return `Retrying ${data.filename} after an error (attempt ${data.attempt + 1}).`;
-    case "sync_item_failed":
-      return `Failed ${data.filename}: ${data.error || "unknown error"}.`;
-    case "sync_pausing":
-      return data.message || "Pausing after the current item.";
-    case "sync_paused":
-      return `Paused: ${data.message || data.reason || "waiting"}.`;
-    case "sync_resumed":
-      return data.message || "Resumed.";
-    case "sync_cancel_requested":
-      return data.message || "Cancellation requested.";
-    case "sync_cancelled":
-      return data.message || "Sync cancelled.";
-    case "sync_completed":
-      return `Sync ${statusLabel(data.status).toLowerCase()} — ${fmtNumber(data.items_uploaded)} uploaded, ${fmtNumber(data.items_failed)} failed.`;
-    case "sync_failed":
-      return `Sync failed: ${data.error || "unknown error"}.`;
-    case "sync_finished":
-      return `Sync finished (${statusLabel(data.status)}).`;
-    case "auth_required":
-      return `${data.provider === "telegram" ? "Telegram" : "iCloud"}: ${data.message}`;
-    case "retry_wait":
-      return `Telegram rate limit: waiting ${data.seconds}s before retrying ${data.filename || "the upload"}.`;
-    case "scheduler_blocked":
-      return `Scheduled backup postponed: ${data.reason}.`;
-    case "scheduler_started_sync":
-      return "Scheduled backup started.";
-    case "inventory_refreshed":
-      return `Inventory refreshed: ${fmtNumber(data.count)} items, ${fmtNumber(data.pending)} pending.`;
-    case "inventory_failed":
-      return `Inventory refresh failed: ${data.error}.`;
-    case "staging_cleanup":
-      return `Transient cleanup removed ${fmtNumber(data.removed)} file(s), ${fmtBytes(data.freed_bytes)} freed.`;
-    case "settings_updated":
-      return "Settings updated.";
-    default:
-      return null;
-  }
-}
-
-function addActivity(event) {
-  const message = eventMessage(event);
-  if (!message) return;
-  state.activity.unshift({ message, level: event.level || "info", timestamp: event.timestamp });
-  if (state.activity.length > 100) state.activity.length = 100;
-  renderActivity();
-}
-
-function renderActivity() {
-  const list = $("activityList");
-  list.replaceChildren();
-  if (!state.activity.length) {
-    const empty = document.createElement("li");
-    empty.className = "activity-empty";
-    empty.textContent = "Waiting for events…";
-    list.appendChild(empty);
-    return;
-  }
-  state.activity.forEach((entry) => {
-    const item = document.createElement("li");
-    item.className = `activity--${entry.level}`;
-    const time = document.createElement("span");
-    time.className = "activity-time";
-    time.textContent = fmtClock(entry.timestamp);
-    const text = document.createElement("span");
-    text.className = "activity-text";
-    text.textContent = entry.message;
-    item.append(time, text);
-    list.appendChild(item);
-  });
-}
-
-async function loadRecentEvents() {
-  try {
-    const payload = await api("/api/events/recent?limit=40");
-    const events = (payload.events || []).slice().reverse();
-    state.activity = [];
-    events.forEach((event) => {
-      const message = eventMessage(event);
-      if (message) state.activity.push({ message, level: event.level || "info", timestamp: event.timestamp });
-    });
-    renderActivity();
-  } catch (error) {
-    /* Activity history is non-critical. */
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Server-sent events                                                  */
-/* ------------------------------------------------------------------ */
-function connectEvents() {
-  if (typeof EventSource === "undefined") return;
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
-  const source = new EventSource("/api/sync/events");
-  state.eventSource = source;
-
-  source.onopen = () => {
-    state.live = true;
-    setConnection(true);
+  /**
+   * 1. CENTRALIZED BACKEND CONTRACT ADAPTER
+   * Maps DayVault REST endpoints & SSE event keys without breaking existing Python routes.
+   */
+  const DAYVAULT_CONFIG = {
+    endpoints: {
+      status: '/api/status',
+      metrics: '/api/metrics',
+      syncStart: '/api/sync/start',
+      syncPause: '/api/sync/pause',
+      syncResume: '/api/sync/resume',
+      syncCancel: '/api/sync/cancel',
+      autoSync: '/api/sync/auto',
+      ledger: '/api/ledger',
+      health: '/api/health',
+      settings: '/api/settings',
+      eventsRecent: '/api/events/recent',
+      eventsStream: '/api/events',
+    },
+    ledgerPageSize: 15,
+    maxActivityItems: 120,
   };
 
-  source.onmessage = (message) => {
-    if (!message.data) return;
-    let event;
-    try {
-      event = JSON.parse(message.data);
-    } catch (error) {
+  /**
+   * 2. APPLICATION STATE STORE
+   */
+  const state = {
+    systemState: 'idle', // 'idle' | 'initiating' | 'syncing' | 'paused' | 'cancelling' | 'error'
+    autoSyncMode: 'enabled', // 'enabled' | 'paused' | 'disabled'
+    sseConnected: false,
+    autoScrollActivity: true,
+    activityCount: 0,
+    lastFilename: '',
+    metricsCache: {
+      storageAvoidedBytes: null,
+      totalBackedUpCount: null,
+      icloudInventoryCount: null,
+      successRatePct: null,
+    },
+    ledger: {
+      page: 1,
+      totalPages: 1,
+      totalRecords: 0,
+      filter: 'all',
+      query: '',
+      records: [],
+    },
+    settings: {
+      original: {},
+      draft: {},
+      isDirty: false,
+    },
+    lastFocusedElement: null,
+  };
+
+  /**
+   * 3. DOM ELEMENT REGISTRY
+   */
+  const dom = {
+    body: document.body,
+    header: document.getElementById('appHeader'),
+    connectionPill: document.getElementById('connectionPill'),
+    connectionLabel: document.getElementById('connectionLabel'),
+    engineStatePill: document.getElementById('engineStatePill'),
+    engineStateLabel: document.getElementById('engineStateLabel'),
+    lastSyncSummary: document.getElementById('lastSyncSummary'),
+
+    // Banner
+    bannerSlot: document.getElementById('systemBannerSlot'),
+    banner: document.getElementById('systemBanner'),
+    bannerTitle: document.getElementById('systemBannerTitle'),
+    bannerDesc: document.getElementById('systemBannerDesc'),
+    bannerActionBtn: document.getElementById('systemBannerActionBtn'),
+    bannerDismissBtn: document.getElementById('systemBannerDismissBtn'),
+
+    // Hero Controls
+    syncNowBtn: document.getElementById('syncNowBtn'),
+    syncNowLabel: document.getElementById('syncNowLabel'),
+    cancelSyncBtn: document.getElementById('cancelSyncBtn'),
+    cancelSyncLabel: document.getElementById('cancelSyncLabel'),
+    autoSyncSegmented: document.getElementById('autoSyncSegmented'),
+
+    // Metric Cards
+    metricCards: {
+      storageCard: document.getElementById('metricStorageAvoidedCard'),
+      storageVal: document.getElementById('metricStorageAvoidedValue'),
+      storageSub: document.getElementById('metricStorageAvoidedSub'),
+      stagingFootprint: document.getElementById('metricStagingFootprint'),
+
+      backedUpCard: document.getElementById('metricTotalBackedUpCard'),
+      backedUpVal: document.getElementById('metricTotalBackedUpValue'),
+      mediaSplit: document.getElementById('metricMediaSplit'),
+
+      inventoryCard: document.getElementById('metricInventoryCard'),
+      inventoryVal: document.getElementById('metricInventoryValue'),
+      pendingCount: document.getElementById('metricPendingCount'),
+
+      rateCard: document.getElementById('metricSuccessRateCard'),
+      rateVal: document.getElementById('metricSuccessRateValue'),
+      rateBar: document.getElementById('metricSuccessRateBar'),
+    },
+
+    // Sync Panel
+    syncWorkstation: document.getElementById('syncWorkstation'),
+    currentPhaseBadge: document.getElementById('currentPhaseBadge'),
+    cleanupSignatureBadge: document.getElementById('cleanupSignatureBadge'),
+    cleanupSignatureMeta: document.getElementById('cleanupSignatureMeta'),
+    activeFileMediaIcon: document.getElementById('activeFileMediaIcon'),
+    activeFilename: document.getElementById('activeFilename'),
+    activeFileType: document.getElementById('activeFileType'),
+    activeFileSize: document.getElementById('activeFileSize'),
+    activeFileHash: document.getElementById('activeFileHash'),
+    syncSpeedValue: document.getElementById('syncSpeedValue'),
+    syncCompletedValue: document.getElementById('syncCompletedValue'),
+    syncRemainingValue: document.getElementById('syncRemainingValue'),
+    syncEtaValue: document.getElementById('syncEtaValue'),
+    progressStatusText: document.getElementById('progressStatusText'),
+    progressPercentText: document.getElementById('progressPercentText'),
+    syncProgressTrack: document.getElementById('syncProgressTrack'),
+    syncProgressFill: document.getElementById('syncProgressFill'),
+    pipelineStepper: document.getElementById('pipelineStepper'),
+    sessionCompleteCard: document.getElementById('sessionCompleteCard'),
+    sessionCompleteTitle: document.getElementById('sessionCompleteTitle'),
+    sessionCompleteSummary: document.getElementById('sessionCompleteSummary'),
+
+    // Activity Feed
+    activityPanel: document.getElementById('activityPanel'),
+    activityTimeline: document.getElementById('activityTimeline'),
+    activityEmptyState: document.getElementById('activityEmptyState'),
+    activityEventCount: document.getElementById('activityEventCount'),
+    toggleAutoScrollBtn: document.getElementById('toggleAutoScrollBtn'),
+    autoScrollDot: document.getElementById('autoScrollDot'),
+    clearActivityBtn: document.getElementById('clearActivityBtn'),
+    collapseActivityBtn: document.getElementById('collapseActivityBtn'),
+    activityFeedBody: document.getElementById('activityFeedBody'),
+
+    // Health Panel
+    healthLastChecked: document.getElementById('healthLastChecked'),
+    refreshHealthBtn: document.getElementById('refreshHealthBtn'),
+    healthList: document.getElementById('healthList'),
+
+    // Ledger
+    ledgerTotalCount: document.getElementById('ledgerTotalCount'),
+    ledgerSearchInput: document.getElementById('ledgerSearchInput'),
+    ledgerSearchClearBtn: document.getElementById('ledgerSearchClearBtn'),
+    ledgerSearchSpinner: document.getElementById('ledgerSearchSpinner'),
+    ledgerFilterGroup: document.getElementById('ledgerFilterGroup'),
+    ledgerTableBody: document.getElementById('ledgerTableBody'),
+    ledgerSkeleton: document.getElementById('ledgerSkeleton'),
+    ledgerEmptyState: document.getElementById('ledgerEmptyState'),
+    ledgerEmptyTitle: document.getElementById('ledgerEmptyTitle'),
+    ledgerEmptySub: document.getElementById('ledgerEmptySub'),
+    ledgerResetFiltersBtn: document.getElementById('ledgerResetFiltersBtn'),
+    ledgerRangeText: document.getElementById('ledgerRangeText'),
+    ledgerPrevBtn: document.getElementById('ledgerPrevBtn'),
+    ledgerNextBtn: document.getElementById('ledgerNextBtn'),
+    ledgerPageNumbers: document.getElementById('ledgerPageNumbers'),
+
+    // Detail Drawer
+    recordDrawerBackdrop: document.getElementById('recordDrawerBackdrop'),
+    recordDrawer: document.getElementById('recordDrawer'),
+    closeRecordDrawerBtn: document.getElementById('closeRecordDrawerBtn'),
+    recordDrawerTitle: document.getElementById('recordDrawerTitle'),
+    recordDrawerStatusBadge: document.getElementById('recordDrawerStatusBadge'),
+    recordDrawerVerificationSub: document.getElementById('recordDrawerVerificationSub'),
+    detailFilename: document.getElementById('detailFilename'),
+    detailMediaType: document.getElementById('detailMediaType'),
+    detailFileSize: document.getElementById('detailFileSize'),
+    detailTimestamp: document.getElementById('detailTimestamp'),
+    detailSha256: document.getElementById('detailSha256'),
+    detailTelegramId: document.getElementById('detailTelegramId'),
+    detailCopyHashBtn: document.getElementById('detailCopyHashBtn'),
+    detailCopyMsgIdBtn: document.getElementById('detailCopyMsgIdBtn'),
+    detailErrorBox: document.getElementById('detailErrorBox'),
+    detailErrorText: document.getElementById('detailErrorText'),
+
+    // Settings Modal
+    openSettingsBtn: document.getElementById('openSettingsBtn'),
+    closeSettingsBtn: document.getElementById('closeSettingsBtn'),
+    settingsBackdrop: document.getElementById('settingsBackdrop'),
+    settingsModal: document.getElementById('settingsModal'),
+    settingsForm: document.getElementById('settingsForm'),
+    settingsActiveTabTitle: document.getElementById('settingsActiveTabTitle'),
+    settingsDirtyStatus: document.getElementById('settingsDirtyStatus'),
+    discardSettingsBtn: document.getElementById('discardSettingsBtn'),
+    saveSettingsBtn: document.getElementById('saveSettingsBtn'),
+    saveSettingsBtnLabel: document.getElementById('saveSettingsBtnLabel'),
+
+    // Toast Region
+    toastViewport: document.getElementById('toastViewport'),
+  };
+
+  /**
+   * 4. FORMATTING & MOTION UTILITIES
+   */
+  const prefersReducedMotion = () =>
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function formatBytes(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const idx = Math.min(Math.floor(Math.log(num) / Math.log(1024)), units.length - 1);
+    const value = num / Math.pow(1024, idx);
+    return `${value.toFixed(idx === 0 ? 0 : value >= 100 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatDuration(seconds) {
+    const s = Number(seconds);
+    if (!Number.isFinite(s) || s <= 0) return '--:--';
+    const mins = Math.floor(s / 60);
+    const rem = Math.floor(s % 60);
+    return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+
+  function formatTime(isoOrDate) {
+    const d = isoOrDate ? new Date(isoOrDate) : new Date();
+    if (Number.isNaN(d.getTime())) return String(isoOrDate || '');
+    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function formatDateTime(isoOrDate) {
+    if (!isoOrDate) return '--';
+    const d = new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return String(isoOrDate);
+    const now = new Date();
+    const isToday =
+      d.getDate() === now.getDate() &&
+      d.getMonth() === now.getMonth() &&
+      d.getFullYear() === now.getFullYear();
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+    if (isToday) return `Today, ${timeStr}`;
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `${dateStr}, ${timeStr}`;
+  }
+
+  /**
+   * Smooth RAF Numerical Counter Animation
+   * Only runs when target value differs from cached value and tab is visible.
+   */
+  const activeAnimations = new WeakMap();
+
+  function animateValue(el, startVal, endVal, formatter, duration = 380) {
+    if (!el) return;
+    if (prefersReducedMotion() || document.hidden || startVal === null || startVal === endVal) {
+      el.textContent = formatter(endVal);
       return;
     }
-    if (message.lastEventId) state.lastEventId = message.lastEventId;
-    addActivity(event);
-    if (["sync_started", "sync_inventory", "sync_completed", "sync_failed", "sync_finished", "sync_paused", "sync_resumed", "auth_required", "sync_cancelled"].includes(event.type)) {
-      scheduleRefresh();
-    }
-    if (["sync_completed", "sync_failed", "sync_finished", "settings_updated", "staging_cleanup", "inventory_refreshed"].includes(event.type)) {
-      loadHistory().catch(() => {});
-    }
-  };
 
-  source.onerror = () => {
-    state.live = false;
-    setConnection(state.apiOnline);
-    /* EventSource reconnects automatically. */
-  };
-}
+    if (activeAnimations.has(el)) {
+      cancelAnimationFrame(activeAnimations.get(el));
+    }
 
-/* ------------------------------------------------------------------ */
-/* Actions                                                             */
-/* ------------------------------------------------------------------ */
-async function postAction(path, successMessage) {
-  try {
-    await api(path, { method: "POST" });
-    if (successMessage) toast(successMessage, "success");
-    scheduleRefresh();
-  } catch (error) {
-    toast(error.message, "error");
+    const startTime = performance.now();
+    const delta = endVal - startVal;
+
+    function tick(now) {
+      const elapsed = now - startTime;
+      const progress = Math.min(elapsed / duration, 1);
+      // Cubic ease-out
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const current = startVal + delta * eased;
+      el.textContent = formatter(current);
+
+      if (progress < 1) {
+        activeAnimations.set(el, requestAnimationFrame(tick));
+      } else {
+        el.textContent = formatter(endVal);
+        activeAnimations.delete(el);
+      }
+    }
+
+    activeAnimations.set(el, requestAnimationFrame(tick));
   }
-}
 
-async function startBackup() {
-  const button = $("startBtn");
-  button.classList.add("is-busy");
-  button.disabled = true;
-  try {
-    await api("/api/sync/start", { method: "POST" });
-    toast("Backup started.", "success");
-    scheduleRefresh();
-  } catch (error) {
-    toast(error.message, "error");
-  } finally {
-    button.classList.remove("is-busy");
-    button.disabled = false;
-    if (state.status && state.status.sync) renderStatus(state.status);
+  /**
+   * 5. TOAST NOTIFICATION ENGINE
+   */
+  function showToast({ title, message = '', variant = 'info', duration = 4200 }) {
+    if (!dom.toastViewport) return;
+
+    // Prevent toast overflow chaos (max 3 visible)
+    while (dom.toastViewport.children.length >= 3) {
+      dom.toastViewport.firstElementChild.remove();
+    }
+
+    const toast = document.createElement('div');
+    toast.className = 'toast-item';
+    toast.dataset.variant = variant;
+
+    const dot = document.createElement('span');
+    dot.className = 'toast-item__dot';
+
+    const content = document.createElement('div');
+    content.className = 'toast-item__content';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'toast-item__title';
+    titleEl.textContent = title;
+    content.appendChild(titleEl);
+
+    if (message) {
+      const descEl = document.createElement('div');
+      descEl.className = 'toast-item__desc';
+      descEl.textContent = message;
+      content.appendChild(descEl);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'icon-btn icon-btn--sm';
+    closeBtn.setAttribute('aria-label', 'Dismiss notification');
+    closeBtn.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75"><path stroke-linecap="round" d="M3 3l6 6M9 3l-6 6"/></svg>';
+
+    const dismiss = () => {
+      toast.classList.add('is-leaving');
+      setTimeout(() => toast.remove(), 180);
+    };
+
+    closeBtn.addEventListener('click', dismiss);
+    toast.append(dot, content, closeBtn);
+    dom.toastViewport.appendChild(toast);
+
+    if (duration > 0) {
+      setTimeout(dismiss, duration);
+    }
   }
-}
 
-async function cleanupStaging() {
-  if (!window.confirm("Remove only DayVault-owned transient files currently in staging?")) return;
-  try {
-    const result = await api("/api/staging/cleanup", { method: "POST" });
-    toast(`${result.removed} file(s) removed, ${fmtBytes(result.freed_bytes)} freed.`, result.ok ? "success" : "error");
-    scheduleRefresh();
-  } catch (error) {
-    toast(error.message, "error");
+  /**
+   * 6. SYSTEM STATE & PRIMARY SYNC BUTTON ORCHESTRATION
+   */
+  function applySystemState(nextState, statusMeta = {}) {
+    const normalized = String(nextState || 'idle').toLowerCase();
+    state.systemState = normalized;
+
+    // Ambient background lighting state
+    const ambientState =
+      normalized === 'syncing' || normalized === 'initiating'
+        ? 'syncing'
+        : normalized === 'paused'
+        ? 'paused'
+        : normalized === 'error'
+        ? 'error'
+        : 'idle';
+    dom.body.dataset.systemState = ambientState;
+
+    // Header pill
+    dom.engineStatePill.dataset.state = ambientState;
+    const stateLabels = {
+      idle: 'System Idle',
+      completed: 'System Idle',
+      initiating: 'Preparing Backup',
+      syncing: 'Syncing Library',
+      paused: 'Sync Paused',
+      cancelling: 'Cancelling Safely',
+      error: 'Attention Required',
+    };
+    dom.engineStateLabel.textContent = stateLabels[normalized] || 'System Idle';
+
+    // Sync Now Signature Button
+    dom.syncNowBtn.dataset.syncState = normalized;
+    dom.syncWorkstation.dataset.syncActive = String(
+      normalized === 'syncing' || normalized === 'initiating'
+    );
+
+    if (normalized === 'initiating') {
+      dom.syncNowLabel.textContent = 'Preparing Backup...';
+      dom.syncNowBtn.disabled = true;
+      dom.cancelSyncBtn.hidden = false;
+    } else if (normalized === 'syncing') {
+      dom.syncNowLabel.textContent = 'Syncing Your Library';
+      dom.syncNowBtn.disabled = false;
+      dom.cancelSyncBtn.hidden = false;
+      dom.cancelSyncBtn.disabled = false;
+      dom.cancelSyncLabel.textContent = 'Cancel';
+    } else if (normalized === 'paused') {
+      dom.syncNowLabel.textContent = 'Resume Sync';
+      dom.syncNowBtn.disabled = false;
+      dom.cancelSyncBtn.hidden = false;
+    } else if (normalized === 'cancelling') {
+      dom.syncNowLabel.textContent = 'Finishing Safe Op...';
+      dom.syncNowBtn.disabled = true;
+      dom.cancelSyncBtn.disabled = true;
+      dom.cancelSyncLabel.textContent = 'Cancelling...';
+    } else {
+      dom.syncNowLabel.textContent = 'Sync Now';
+      dom.syncNowBtn.disabled = false;
+      dom.cancelSyncBtn.hidden = true;
+    }
+
+    if (statusMeta.last_sync_summary) {
+      dom.lastSyncSummary.textContent = statusMeta.last_sync_summary;
+    } else if (statusMeta.metrics?.last_success_timestamp) {
+      dom.lastSyncSummary.textContent = `Last backup: ${formatDateTime(statusMeta.metrics.last_success_timestamp)} · Verified (${statusMeta.metrics.total || 0} items)`;
+    }
   }
-}
 
-/* ------------------------------------------------------------------ */
-/* Wiring                                                              */
-/* ------------------------------------------------------------------ */
-function markDirty() {
-  state.dirty = true;
-  $("saveHint").textContent = "Unsaved changes.";
-}
+  /**
+   * 7. METRICS RENDERING
+   */
+  function updateMetricsUI(data = {}) {
+    const storageAvoided = Number(data.storage_avoided_bytes ?? data.bytes_saved ?? 0);
+    const stagedBytes = Number(data.staging_bytes ?? data.buffer_bytes ?? 0);
+    const totalBackedUp = Number(data.total_backed_up ?? data.uploaded_count ?? 0);
+    const photosCount = Number(data.photos_backed_up ?? data.photos_count ?? 0);
+    const videosCount = Number(data.videos_backed_up ?? data.videos_count ?? 0);
+    const inventoryTotal = Number(data.icloud_inventory ?? data.total_icloud_items ?? 0);
+    const pendingItems = Number(data.pending_count ?? Math.max(0, inventoryTotal - totalBackedUp));
+    const successRate = Number(data.success_rate ?? data.backup_success_rate ?? 100);
 
-function bindEvents() {
-  $("startBtn").addEventListener("click", startBackup);
-  $("pauseBtn").addEventListener("click", () => postAction("/api/sync/pause", "Pausing after the current item."));
-  $("resumeBtn").addEventListener("click", () => postAction("/api/sync/resume", "Resumed."));
-  $("cancelBtn").addEventListener("click", () => {
-    if (window.confirm("Cancel the running backup? The current step will finish safely.")) {
-      postAction("/api/sync/cancel", "Cancellation requested.");
-    }
-  });
-  $("retryBtn").addEventListener("click", async () => {
-    try {
-      await api("/api/sync/retry-failed", { method: "POST" });
-      toast("Retrying failed items.", "success");
-      scheduleRefresh();
-    } catch (error) {
-      toast(error.message, "error");
-    }
-  });
-  $("saveSettingsBtn").addEventListener("click", saveSettings);
-  $("refreshSystemBtn").addEventListener("click", () => {
-    refreshStatus().then(() => toast("System status refreshed.")).catch((error) => toast(error.message, "error"));
-  });
-  $("inventoryBtn").addEventListener("click", async () => {
-    try {
-      await api("/api/inventory/refresh", { method: "POST" });
-      toast("Inventory refresh started. Watch the activity feed.", "success");
-    } catch (error) {
-      toast(error.message, "error");
-    }
-  });
-  $("cleanupBtn").addEventListener("click", cleanupStaging);
-  $("notifyTestBtn").addEventListener("click", async () => {
-    try {
-      await api("/api/notifications/test", { method: "POST" });
-      toast("Test notification sent.", "success");
-    } catch (error) {
-      toast(error.message, "error");
-    }
-  });
-  $("refreshHistoryBtn").addEventListener("click", () => loadHistory().then(() => toast("History refreshed.")).catch((error) => toast(error.message, "error")));
-  $("clearActivityBtn").addEventListener("click", () => {
-    state.activity = [];
-    renderActivity();
-  });
-
-  document.querySelectorAll(".chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      document.querySelectorAll(".chip").forEach((node) => node.classList.remove("is-active"));
-      chip.classList.add("is-active");
-      state.filter = chip.dataset.filter || "all";
-      state.page = 1;
-      loadUploads().catch((error) => toast(error.message, "error"));
+    // Reveal from skeleton
+    Object.values(dom.metricCards).forEach((el) => {
+      if (el && el.classList?.contains('metric-card')) {
+        el.dataset.loading = 'false';
+      }
     });
-  });
 
-  $("searchInput").addEventListener("input", (event) => {
-    const value = event.target.value || "";
-    window.clearTimeout(state.searchTimer);
-    state.searchTimer = window.setTimeout(() => {
-      state.search = value.trim();
-      state.page = 1;
-      loadUploads().catch((error) => toast(error.message, "error"));
-    }, 300);
-  });
+    animateValue(
+      dom.metricCards.storageVal,
+      state.metricsCache.storageAvoidedBytes,
+      storageAvoided,
+      formatBytes
+    );
+    state.metricsCache.storageAvoidedBytes = storageAvoided;
+    dom.metricCards.stagingFootprint.textContent = `${formatBytes(stagedBytes)} staged`;
 
-  $("prevPageBtn").addEventListener("click", () => {
-    if (state.page > 1) {
-      state.page -= 1;
-      loadUploads().catch((error) => toast(error.message, "error"));
-    }
-  });
-  $("nextPageBtn").addEventListener("click", () => {
-    state.page += 1;
-    loadUploads().catch((error) => toast(error.message, "error"));
-  });
+    animateValue(
+      dom.metricCards.backedUpVal,
+      state.metricsCache.totalBackedUpCount,
+      totalBackedUp,
+      (v) => Math.round(v).toLocaleString()
+    );
+    state.metricsCache.totalBackedUpCount = totalBackedUp;
+    dom.metricCards.mediaSplit.textContent = `${photosCount.toLocaleString()} photos · ${videosCount.toLocaleString()} videos`;
 
-  [
-    "scheduleSelect", "uploadModeSelect", "mediaTypeSelect", "maxItemsInput",
-    "batteryThresholdInput", "maxRetriesInput",
-  ].forEach((id) => $(id).addEventListener("change", markDirty));
-  [
-    "batteryPauseToggle", "lowPowerToggle", "resumeAcToggle", "notificationsToggle",
-    "verifyToggle", "dryRunToggle", "autoSyncToggle",
-  ].forEach((id) => $(id).addEventListener("change", markDirty));
+    animateValue(
+      dom.metricCards.inventoryVal,
+      state.metricsCache.icloudInventoryCount,
+      inventoryTotal,
+      (v) => Math.round(v).toLocaleString()
+    );
+    state.metricsCache.icloudInventoryCount = inventoryTotal;
+    dom.metricCards.pendingCount.textContent = `${pendingItems.toLocaleString()} pending`;
 
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
-      refreshStatus().catch(() => {});
-      loadUploads().catch(() => {});
-    }
-  });
-}
-
-async function boot() {
-  bindEvents();
-  setConnection(false);
-  try {
-    await Promise.all([loadSettings(), refreshStatus(), loadUploads(), loadHistory()]);
-  } catch (error) {
-    toast(error.message, "error");
+    animateValue(
+      dom.metricCards.rateVal,
+      state.metricsCache.successRatePct,
+      successRate,
+      (v) => `${v.toFixed(1)}%`
+    );
+    state.metricsCache.successRatePct = successRate;
+    dom.metricCards.rateBar.style.width = `${Math.max(0, Math.min(100, successRate))}%`;
   }
-  loadRecentEvents();
-  connectEvents();
 
-  window.setInterval(() => {
-    if (!document.hidden) refreshStatus().catch(() => {});
-  }, 5000);
-  window.setInterval(() => {
-    if (!document.hidden && !(state.status && state.status.sync && state.status.sync.active)) {
-      loadUploads().catch(() => {});
-      loadHistory().catch(() => {});
+  async function fetchMetrics() {
+    try {
+      const res = await fetch(DAYVAULT_CONFIG.endpoints.metrics);
+      if (!res.ok) return;
+      const data = await res.json();
+      updateMetricsUI(data);
+    } catch {
+      // Handled silently
     }
-  }, 15000);
-}
+  }
 
-document.addEventListener("DOMContentLoaded", boot);
+  function updateAutoSyncUI(settings = {}) {
+    if (!dom.autoSyncSegmented) return;
+    let mode = 'enabled';
+    if (settings.auto_sync_enabled === false) {
+      mode = 'disabled';
+    } else if (settings.automation_paused === true) {
+      mode = 'paused';
+    }
+    state.autoSyncMode = mode;
+    const buttons = dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option');
+    buttons.forEach((btn, idx) => {
+      const match = btn.dataset.autosyncMode === mode;
+      btn.classList.toggle('is-active', match);
+      btn.setAttribute('aria-checked', String(match));
+      if (match) {
+        dom.autoSyncSegmented.style.setProperty('--active-index', String(idx));
+      }
+    });
+  }
+
+  /**
+   * 8. PIPELINE & ACTIVE FILE TRANSITIONS
+   */
+  const PIPELINE_ORDER = ['icloud', 'download', 'sha256', 'telegram', 'cleanup'];
+
+  function updatePipelineStage(activeStageName, stageStatus = 'active') {
+    const normalizedStage = String(activeStageName || '').toLowerCase();
+    const activeIdx = PIPELINE_ORDER.indexOf(normalizedStage);
+    const stages = dom.pipelineStepper.querySelectorAll('.pipeline-stage');
+    const connectors = dom.pipelineStepper.querySelectorAll('.pipeline-connector__fill');
+
+    stages.forEach((stageEl, idx) => {
+      if (activeIdx === -1) {
+        stageEl.dataset.state = stageStatus === 'completed' ? 'completed' : 'inactive';
+      } else if (idx < activeIdx) {
+        stageEl.dataset.state = 'completed';
+      } else if (idx === activeIdx) {
+        stageEl.dataset.state = stageStatus; // 'active' | 'completed' | 'failed'
+      } else {
+        stageEl.dataset.state = 'inactive';
+      }
+    });
+
+    connectors.forEach((connEl, idx) => {
+      const isComplete =
+        stageStatus === 'completed' && activeIdx === -1
+          ? true
+          : idx < activeIdx || (idx === activeIdx && stageStatus === 'completed');
+      connEl.classList.toggle('is-complete', isComplete);
+    });
+  }
+
+  function updateSyncProgressUI(payload = {}) {
+    const filename = payload.filename || payload.current_file;
+    const mediaType = String(payload.media_type || payload.type || '').toLowerCase();
+    const fileSize = payload.file_size ?? payload.size_bytes;
+    const sha256 = payload.sha256 || payload.checksum;
+    const phase = String(payload.phase || payload.stage || 'syncing').toLowerCase();
+    const pct = payload.progress ?? payload.percent;
+    const speedBps = payload.speed_bps ?? payload.upload_speed;
+    const completed = payload.completed_items ?? payload.completed ?? 0;
+    const total = payload.total_items ?? payload.total ?? 0;
+    const remaining = payload.remaining_items ?? Math.max(0, total - completed);
+    const etaSeconds = payload.eta_seconds ?? payload.eta;
+
+    dom.currentPhaseBadge.dataset.phase = phase;
+    dom.currentPhaseBadge.textContent = phase.toUpperCase();
+
+    // Smooth File Name Transition when current asset changes
+    if (filename && filename !== state.lastFilename) {
+      state.lastFilename = filename;
+      dom.activeFilename.classList.add('is-switching');
+      setTimeout(() => {
+        dom.activeFilename.textContent = filename;
+        dom.activeFilename.classList.remove('is-switching');
+      }, 150);
+
+      // Update icon based on photo vs video
+      if (mediaType.includes('video') || /\.(mov|mp4|m4v)$/i.test(filename)) {
+        dom.activeFileMediaIcon.innerHTML =
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="2.5" y="5" width="14" height="14" rx="2.5"/><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10l5-3v10l-5-3v-4z"/></svg>';
+      } else {
+        dom.activeFileMediaIcon.innerHTML =
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.75"/><path stroke-linecap="round" stroke-linejoin="round" d="M21 15l-4.5-4.5L7 20"/></svg>';
+      }
+    }
+
+    if (mediaType) dom.activeFileType.textContent = mediaType.toUpperCase();
+    if (fileSize !== undefined) dom.activeFileSize.textContent = formatBytes(fileSize);
+    if (sha256) dom.activeFileHash.textContent = `${sha256.slice(0, 12)}…`;
+
+    // Progress Bar (Real percentage or indeterminate)
+    if (typeof pct === 'number' && Number.isFinite(pct)) {
+      const clamped = Math.max(0, Math.min(100, pct));
+      dom.syncProgressTrack.dataset.indeterminate = 'false';
+      dom.syncProgressTrack.setAttribute('aria-valuenow', String(Math.round(clamped)));
+      dom.syncProgressFill.style.transform = `scaleX(${clamped / 100})`;
+      dom.progressPercentText.textContent = `${Math.round(clamped)}%`;
+    } else if (phase === 'downloading' || phase === 'uploading') {
+      dom.syncProgressTrack.dataset.indeterminate = 'true';
+      dom.progressPercentText.textContent = 'Streaming…';
+    }
+
+    if (payload.status_message) {
+      dom.progressStatusText.textContent = payload.status_message;
+    }
+
+    if (speedBps !== undefined) {
+      dom.syncSpeedValue.textContent = `${formatBytes(speedBps)}/s`;
+    }
+    dom.syncCompletedValue.textContent = `${completed} / ${total}`;
+    dom.syncRemainingValue.textContent = `${remaining} items`;
+    dom.syncEtaValue.textContent = formatDuration(etaSeconds);
+
+    // Map phase to pipeline stage
+    const stageMap = {
+      icloud: 'icloud',
+      fetching: 'icloud',
+      download: 'download',
+      downloading: 'download',
+      sha256: 'sha256',
+      integrity: 'sha256',
+      hashing: 'sha256',
+      telegram: 'telegram',
+      uploading: 'telegram',
+      cleanup: 'cleanup',
+      purging: 'cleanup',
+    };
+    if (stageMap[phase]) {
+      updatePipelineStage(stageMap[phase], payload.failed ? 'failed' : 'active');
+    }
+
+    // Trigger Cleanup Signature Badge ONLY when backend confirms buffer purge
+    if (payload.buffer_purged === true || phase === 'cleanup_complete') {
+      triggerCleanupConfirmation(payload.remaining_buffer_bytes ?? 0);
+    }
+  }
+
+  let cleanupBadgeTimer = null;
+  function triggerCleanupConfirmation(remainingBytes = 0) {
+    updatePipelineStage('cleanup', 'completed');
+    dom.cleanupSignatureMeta.textContent = `${formatBytes(remainingBytes)} Remaining`;
+    dom.cleanupSignatureBadge.dataset.visible = 'true';
+    clearTimeout(cleanupBadgeTimer);
+    cleanupBadgeTimer = setTimeout(() => {
+      dom.cleanupSignatureBadge.dataset.visible = 'false';
+    }, 4500);
+  }
+
+  /**
+   * 9. LIVE ACTIVITY FEED TIMELINE
+   */
+  function appendActivityEvent(evt = {}, isFresh = true) {
+    const type = String(evt.level || evt.type || evt.phase || 'info').toLowerCase();
+    const tag = String(evt.tag || evt.type || evt.event_type || 'SYSTEM').toUpperCase();
+    let message = evt.message || evt.description || '';
+    if (!message && evt.data) {
+      if (typeof evt.data === 'string') {
+        message = evt.data;
+      } else if (evt.data.message) {
+        message = evt.data.message;
+      } else if (evt.data.error) {
+        message = evt.data.error;
+      }
+    }
+    if (!message) {
+      const t = evt.type || evt.event_type || '';
+      if (t === 'settings_updated') {
+        message = 'Preferences updated and synchronized';
+      } else if (t === 'sync_inventory') {
+        message = `iCloud scan: ${evt.discovered ?? evt.data?.discovered ?? 0} found, ${evt.pending ?? evt.data?.pending ?? 0} pending`;
+      } else if (t === 'sync_started') {
+        message = `Synchronization started (${evt.trigger ?? evt.data?.trigger ?? 'auto'})`;
+      } else if (t === 'sync_completed') {
+        message = `Session completed (${evt.items_uploaded ?? evt.data?.items_uploaded ?? 0} items uploaded)`;
+      } else if (t === 'sync_failed') {
+        message = `Sync session notice: ${evt.error ?? evt.data?.error ?? 'Service notification'}`;
+      } else if (t === 'file_complete') {
+        message = `Uploaded and verified ${evt.filename ?? evt.data?.filename ?? 'asset'}`;
+      } else if (t) {
+        message = `System notification: ${t}`;
+      }
+    }
+    if (!message) return;
+
+    dom.activityEmptyState.hidden = true;
+    state.activityCount += 1;
+    dom.activityEventCount.textContent = `${state.activityCount} events`;
+
+    const li = document.createElement('li');
+    li.className = isFresh ? 'activity-entry is-fresh' : 'activity-entry';
+    li.dataset.type = type;
+
+    const dot = document.createElement('span');
+    dot.className = 'activity-entry__dot';
+
+    const head = document.createElement('div');
+    head.className = 'activity-entry__head';
+
+    const timeEl = document.createElement('time');
+    timeEl.className = 'activity-entry__time tabular-nums';
+    timeEl.textContent = formatTime(evt.timestamp);
+
+    const tagEl = document.createElement('span');
+    tagEl.className = 'activity-entry__tag';
+    tagEl.textContent = tag;
+
+    head.append(timeEl, tagEl);
+
+    const msgEl = document.createElement('p');
+    msgEl.className = 'activity-entry__msg';
+    msgEl.textContent = message;
+
+    li.append(dot, head, msgEl);
+
+    if (evt.error_details || evt.traceback) {
+      const details = document.createElement('details');
+      details.className = 'activity-entry__details';
+      const summary = document.createElement('summary');
+      summary.textContent = 'Inspect diagnostic trace';
+      const pre = document.createElement('pre');
+      pre.textContent = evt.error_details || evt.traceback;
+      details.append(summary, pre);
+      li.appendChild(details);
+    }
+
+    // Insert newest at top of timeline
+    dom.activityTimeline.prepend(li);
+    if (isFresh) {
+      setTimeout(() => li.classList.remove('is-fresh'), 1400);
+    }
+
+    // Cap DOM nodes for performance
+    while (dom.activityTimeline.children.length > DAYVAULT_CONFIG.maxActivityItems) {
+      dom.activityTimeline.lastElementChild.remove();
+    }
+
+    if (state.autoScrollActivity && isFresh) {
+      dom.activityFeedBody.scrollTop = 0;
+    }
+  }
+
+  async function fetchRecentEvents() {
+    try {
+      const res = await fetch(DAYVAULT_CONFIG.endpoints.eventsRecent);
+      if (!res.ok) return;
+      const data = await res.json();
+      const events = Array.isArray(data.events) ? data.events : [];
+      // Events are newest first; reverse so prepend() leaves newest at top
+      events.slice().reverse().forEach((evt) => {
+        appendActivityEvent(evt, false);
+      });
+    } catch {
+      // Handled silently
+    }
+  }
+
+  /**
+   * 10. MEDIA LEDGER TABLE, COPY INTERACTIONS & DETAIL DRAWER
+   */
+  async function fetchLedger() {
+    dom.ledgerSearchSpinner.hidden = false;
+    if (state.ledger.records.length === 0) {
+      dom.ledgerSkeleton.hidden = false;
+    }
+
+    try {
+      const params = new URLSearchParams({
+        page: String(state.ledger.page),
+        limit: String(DAYVAULT_CONFIG.ledgerPageSize),
+        filter: state.ledger.filter,
+        q: state.ledger.query,
+      });
+
+      const res = await fetch(`${DAYVAULT_CONFIG.endpoints.ledger}?${params.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+
+      state.ledger.records = Array.isArray(data.items || data.records) ? (data.items || data.records) : [];
+      state.ledger.totalRecords = Number(data.total ?? state.ledger.records.length);
+      state.ledger.totalPages = Math.max(1, Number(data.total_pages ?? Math.ceil(state.ledger.totalRecords / DAYVAULT_CONFIG.ledgerPageSize)));
+
+      renderLedgerTable();
+    } catch (err) {
+      renderLedgerTable();
+    } finally {
+      dom.ledgerSearchSpinner.hidden = true;
+      dom.ledgerSkeleton.hidden = true;
+    }
+  }
+
+  function renderLedgerTable() {
+    dom.ledgerTableBody.innerHTML = '';
+    const records = state.ledger.records;
+    dom.ledgerTotalCount.textContent = `${state.ledger.totalRecords.toLocaleString()} records`;
+
+    if (records.length === 0) {
+      dom.ledgerEmptyState.hidden = false;
+      const hasActiveFilter = state.ledger.filter !== 'all' || state.ledger.query.length > 0;
+      dom.ledgerResetFiltersBtn.hidden = !hasActiveFilter;
+      dom.ledgerEmptyTitle.textContent = hasActiveFilter
+        ? 'No matching media records'
+        : 'No uploaded media records yet';
+      dom.ledgerEmptySub.textContent = hasActiveFilter
+        ? 'Try clearing your search query or switching the active filter pill.'
+        : 'Start a synchronization session to verify and back up your iCloud library.';
+      dom.ledgerRangeText.textContent = 'Showing 0 of 0 records';
+      return;
+    }
+
+    dom.ledgerEmptyState.hidden = true;
+
+    const fragment = document.createDocumentFragment();
+    records.forEach((rec) => {
+      const tr = document.createElement('tr');
+      tr.tabIndex = 0;
+      const filename = rec.filename || rec.name || 'Unnamed Asset';
+      const mediaType = String(rec.media_type || rec.type || 'Photo');
+      const sizeBytes = rec.file_size ?? rec.size_bytes ?? 0;
+      const sha256 = String(rec.sha256 || rec.checksum || '');
+      const tgMsgId = String(rec.telegram_message_id ?? rec.message_id ?? '--');
+      const status = String(rec.status || 'verified').toLowerCase();
+      const uploadedAt = rec.uploaded_at || rec.timestamp || '';
+
+      tr.innerHTML = `
+        <td>
+          <div class="ledger-file-cell">
+            <span class="ledger-file-cell__name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
+          </div>
+        </td>
+        <td>${escapeHtml(mediaType)}</td>
+        <td class="col-num tabular-nums">${formatBytes(sizeBytes)}</td>
+        <td>
+          ${
+            sha256
+              ? `<button type="button" class="copy-inline-btn" data-copy="${escapeHtml(sha256)}" data-label="SHA-256 checksum" title="Copy full SHA-256">
+                  <span>${escapeHtml(sha256.slice(0, 10))}…${escapeHtml(sha256.slice(-6))}</span>
+                </button>`
+              : '<span class="mono-hash">--</span>'
+          }
+        </td>
+        <td>
+          ${
+            tgMsgId && tgMsgId !== '--'
+              ? `<button type="button" class="copy-inline-btn tabular-nums" data-copy="${escapeHtml(tgMsgId)}" data-label="Telegram Message ID" title="Copy Telegram Message ID">
+                  <span>#${escapeHtml(tgMsgId)}</span>
+                </button>`
+              : '<span>--</span>'
+          }
+        </td>
+        <td>
+          <span class="status-badge status-badge--${escapeHtml(status)}">${escapeHtml(status.charAt(0).toUpperCase() + status.slice(1))}</span>
+        </td>
+        <td class="col-num tabular-nums">${escapeHtml(formatDateTime(uploadedAt))}</td>
+      `;
+
+      // Row click opens inspector drawer (unless clicking copy button)
+      tr.addEventListener('click', (e) => {
+        const copyBtn = e.target.closest('.copy-inline-btn');
+        if (copyBtn) {
+          e.stopPropagation();
+          handleCopyInteraction(copyBtn, copyBtn.dataset.copy, copyBtn.dataset.label);
+          return;
+        }
+        openRecordDrawer(rec);
+      });
+
+      tr.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openRecordDrawer(rec);
+        }
+      });
+
+      fragment.appendChild(tr);
+    });
+
+    dom.ledgerTableBody.appendChild(fragment);
+
+    const startIdx = (state.ledger.page - 1) * DAYVAULT_CONFIG.ledgerPageSize + 1;
+    const endIdx = Math.min(state.ledger.totalRecords, startIdx + records.length - 1);
+    dom.ledgerRangeText.textContent = `Showing ${startIdx}–${endIdx} of ${state.ledger.totalRecords.toLocaleString()} records`;
+    dom.ledgerPageNumbers.innerHTML = `<span class="pagination-current">Page ${state.ledger.page} of ${state.ledger.totalPages}</span>`;
+    dom.ledgerPrevBtn.disabled = state.ledger.page <= 1;
+    dom.ledgerNextBtn.disabled = state.ledger.page >= state.ledger.totalPages;
+  }
+
+  async function handleCopyInteraction(btnEl, textValue, label = 'Value') {
+    if (!textValue) return;
+    try {
+      await navigator.clipboard.writeText(textValue);
+      const originalHtml = btnEl.innerHTML;
+      btnEl.classList.add('is-copied');
+      btnEl.innerHTML = '<span>✓ Copied</span>';
+      showToast({
+        title: `${label} copied`,
+        message: textValue.length > 28 ? `${textValue.slice(0, 24)}…` : textValue,
+        variant: 'success',
+        duration: 2400,
+      });
+      setTimeout(() => {
+        btnEl.classList.remove('is-copied');
+        btnEl.innerHTML = originalHtml;
+      }, 1600);
+    } catch {
+      showToast({ title: 'Clipboard unavailable', variant: 'warning' });
+    }
+  }
+
+  function openRecordDrawer(rec) {
+    state.lastFocusedElement = document.activeElement;
+    const status = String(rec.status || 'verified').toLowerCase();
+
+    dom.recordDrawerTitle.textContent = rec.filename || rec.name || 'Media Record';
+    dom.recordDrawerStatusBadge.className = `status-badge status-badge--${status}`;
+    dom.recordDrawerStatusBadge.textContent = status.toUpperCase();
+    dom.detailFilename.textContent = rec.filename || rec.name || '--';
+    dom.detailMediaType.textContent = (rec.media_type || rec.type || '--').toUpperCase();
+    dom.detailFileSize.textContent = formatBytes(rec.file_size ?? rec.size_bytes ?? 0);
+    dom.detailTimestamp.textContent = formatDateTime(rec.uploaded_at || rec.timestamp) || '--';
+    dom.detailSha256.textContent = rec.sha256 || rec.checksum || 'Not computed';
+    dom.detailTelegramId.textContent = rec.telegram_message_id ?? rec.message_id ?? '--';
+
+    dom.detailCopyHashBtn.dataset.copyValue = rec.sha256 || rec.checksum || '';
+    dom.detailCopyMsgIdBtn.dataset.copyValue = String(rec.telegram_message_id ?? rec.message_id ?? '');
+
+    if (rec.error_details || rec.error || rec.last_error) {
+      dom.detailErrorBox.hidden = false;
+      dom.detailErrorText.textContent = rec.error_details || rec.error || rec.last_error;
+    } else {
+      dom.detailErrorBox.hidden = true;
+    }
+
+    dom.recordDrawerBackdrop.hidden = false;
+    dom.recordDrawer.hidden = false;
+    dom.closeRecordDrawerBtn.focus();
+  }
+
+  function closeRecordDrawer() {
+    dom.recordDrawerBackdrop.hidden = true;
+    dom.recordDrawer.hidden = true;
+    if (state.lastFocusedElement) {
+      state.lastFocusedElement.focus();
+    }
+  }
+
+  /**
+   * 11. SYSTEM HEALTH DIAGNOSTICS
+   */
+  function updateHealthUI(health = {}) {
+    dom.healthLastChecked.textContent = `Checked ${formatTime(new Date())}`;
+
+    const applyService = (serviceKey, status, descText, badgeText) => {
+      const item = dom.healthList.querySelector(`[data-service="${serviceKey}"]`);
+      if (!item) return;
+      item.dataset.status = status; // 'healthy' | 'warning' | 'error'
+      const descEl = item.querySelector('.health-item__desc');
+      const badgeEl = item.querySelector('.health-badge');
+      if (descEl && descText) descEl.textContent = descText;
+      if (badgeEl && badgeText) badgeEl.textContent = badgeText;
+    };
+
+    if (health.server) {
+      applyService('server', health.server.ok ? 'healthy' : 'error', health.server.detail || 'FastAPI / ASGI worker active', health.server.ok ? 'Online' : 'Offline');
+    } else {
+      applyService('server', 'healthy', 'Local HTTP & SSE telemetry active', 'Online');
+    }
+
+    if (health.telegram) {
+      applyService('telegram', health.telegram.connected ? 'healthy' : 'error', health.telegram.detail || 'Saved Messages channel ready', health.telegram.connected ? 'Connected' : 'Disconnected');
+    }
+
+    if (health.icloud) {
+      applyService('icloud', health.icloud.authenticated ? 'healthy' : 'warning', health.icloud.detail || 'Apple ID session valid', health.icloud.authenticated ? 'Authenticated' : 'Auth Needed');
+    }
+
+    if (health.scheduler) {
+      applyService('scheduler', health.scheduler.running ? 'healthy' : 'warning', health.scheduler.detail || 'Automated polling active', health.scheduler.running ? 'Running' : 'Paused');
+    }
+
+    if (health.battery) {
+      const pct = health.battery.percent ?? 100;
+      const ac = health.battery.power_plugged ? 'AC Power' : 'Battery';
+      applyService('battery', health.battery.low_battery_paused ? 'warning' : 'healthy', `${pct}% · ${ac}`, `${pct}%`);
+    }
+
+    if (health.network) {
+      applyService('network', health.network.online !== false ? 'healthy' : 'error', health.network.detail || 'Upstream reachable', health.network.online !== false ? 'Reachable' : 'Offline');
+    }
+
+    if (health.staging) {
+      const bytes = health.staging.bytes ?? 0;
+      applyService('staging', bytes === 0 ? 'healthy' : 'warning', bytes === 0 ? 'Transient buffer clean' : 'Active transfer buffer', formatBytes(bytes));
+    }
+  }
+
+  /**
+   * 12. SETTINGS MODAL & DIRTY-STATE MANAGEMENT
+   */
+  function openSettingsModal() {
+    state.lastFocusedElement = document.activeElement;
+    dom.settingsBackdrop.hidden = false;
+    dom.settingsModal.hidden = false;
+    dom.openSettingsBtn.setAttribute('aria-expanded', 'true');
+    loadSettingsFromBackend();
+    dom.closeSettingsBtn.focus();
+  }
+
+  function closeSettingsModal() {
+    dom.settingsBackdrop.hidden = true;
+    dom.settingsModal.hidden = true;
+    dom.openSettingsBtn.setAttribute('aria-expanded', 'false');
+    if (state.lastFocusedElement) {
+      state.lastFocusedElement.focus();
+    }
+  }
+
+  async function loadSettingsFromBackend() {
+    try {
+      const res = await fetch(DAYVAULT_CONFIG.endpoints.settings);
+      if (!res.ok) return;
+      const data = await res.json();
+      state.settings.original = { ...data };
+      state.settings.draft = { ...data };
+      populateSettingsControls(data);
+      markSettingsClean('All changes saved');
+    } catch {
+      // Keep current form defaults if endpoint is unreachable
+    }
+  }
+
+  function populateSettingsControls(data) {
+    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((ctrl) => {
+      const key = ctrl.dataset.settingKey;
+      if (!(key in data)) return;
+      let val = data[key];
+      if (key === 'media_scope') {
+        if (val === 'photos_only') val = 'photos';
+        if (val === 'videos_only') val = 'videos';
+      }
+      if (ctrl.getAttribute('role') === 'switch') {
+        ctrl.setAttribute('aria-checked', String(Boolean(val)));
+      } else {
+        ctrl.value = String(val);
+      }
+    });
+  }
+
+  function collectSettingsDraft() {
+    const draft = {};
+    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((ctrl) => {
+      const key = ctrl.dataset.settingKey;
+      if (ctrl.getAttribute('role') === 'switch') {
+        draft[key] = ctrl.getAttribute('aria-checked') === 'true';
+      } else if (ctrl.type === 'number') {
+        draft[key] = Number(ctrl.value);
+      } else {
+        draft[key] = ctrl.value;
+      }
+    });
+    return draft;
+  }
+
+  function checkSettingsDirty() {
+    state.settings.draft = collectSettingsDraft();
+    const isDirty = JSON.stringify(state.settings.draft) !== JSON.stringify(state.settings.original);
+    state.settings.isDirty = isDirty;
+
+    if (isDirty) {
+      dom.settingsDirtyStatus.dataset.state = 'dirty';
+      dom.settingsDirtyStatus.textContent = 'Unsaved changes';
+      dom.saveSettingsBtn.disabled = false;
+      dom.discardSettingsBtn.hidden = false;
+    } else {
+      markSettingsClean('All changes saved');
+    }
+  }
+
+  function markSettingsClean(msg = 'All changes saved') {
+    state.settings.isDirty = false;
+    dom.settingsDirtyStatus.dataset.state = 'clean';
+    dom.settingsDirtyStatus.textContent = msg;
+    dom.saveSettingsBtn.disabled = true;
+    dom.discardSettingsBtn.hidden = true;
+  }
+
+  /**
+   * 13. SERVER-SENT EVENTS (SSE) REAL-TIME STREAM
+   */
+  let eventSource = null;
+  let sseReconnectTimer = null;
+
+  function connectSSE() {
+    if (eventSource) {
+      eventSource.close();
+    }
+
+    try {
+      eventSource = new EventSource(DAYVAULT_CONFIG.endpoints.eventsStream);
+
+      eventSource.onopen = () => {
+        state.sseConnected = true;
+        dom.connectionPill.dataset.status = 'connected';
+        dom.connectionLabel.textContent = 'Live Telemetry';
+      };
+
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          handleRealtimePayload(payload);
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+
+      // Support named SSE events commonly emitted by Python backends
+      ['sync_progress', 'file_complete', 'buffer_purged', 'session_complete', 'metrics', 'health', 'log', 'error'].forEach(
+        (eventName) => {
+          eventSource.addEventListener(eventName, (event) => {
+            try {
+              const payload = JSON.parse(event.data);
+              handleRealtimePayload({ event_type: eventName, ...payload });
+            } catch {
+              // Ignore malformed frames
+            }
+          });
+        }
+      );
+
+      eventSource.onerror = () => {
+        state.sseConnected = false;
+        dom.connectionPill.dataset.status = 'disconnected';
+        dom.connectionLabel.textContent = 'Reconnecting…';
+        eventSource.close();
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(connectSSE, 4000);
+      };
+    } catch {
+      dom.connectionPill.dataset.status = 'disconnected';
+      dom.connectionLabel.textContent = 'Stream Offline';
+    }
+  }
+
+  function handleRealtimePayload(payload = {}) {
+    if (payload.system_state || payload.state) {
+      applySystemState(payload.system_state || payload.state, payload);
+    }
+
+    if (payload.metrics) {
+      updateMetricsUI(payload.metrics);
+    }
+
+    if (payload.health) {
+      updateHealthUI(payload.health);
+    }
+
+    if (
+      payload.event_type === 'sync_progress' ||
+      payload.filename ||
+      payload.progress !== undefined ||
+      payload.phase
+    ) {
+      updateSyncProgressUI(payload);
+    }
+
+    if (payload.event_type === 'buffer_purged' || payload.buffer_purged === true) {
+      triggerCleanupConfirmation(payload.remaining_buffer_bytes ?? 0);
+    }
+
+    if (payload.event_type === 'file_complete') {
+      fetchLedger();
+      fetchMetrics();
+    }
+
+    if (payload.event_type === 'session_complete') {
+      applySystemState('idle', payload);
+      updatePipelineStage(null, 'completed');
+      dom.sessionCompleteCard.hidden = false;
+      if (payload.summary) dom.sessionCompleteSummary.textContent = payload.summary;
+      showToast({
+        title: 'Backup Session Completed',
+        message: payload.summary || 'All media verified and local buffer purged to 0 B.',
+        variant: 'success',
+      });
+      fetchLedger();
+      fetchMetrics();
+    }
+
+    if (payload.message || payload.log) {
+      appendActivityEvent({
+        type: payload.level || payload.phase || 'info',
+        tag: payload.tag || payload.phase || 'EVENT',
+        message: payload.message || payload.log,
+        timestamp: payload.timestamp,
+        error_details: payload.error_details,
+      });
+    }
+  }
+
+  /**
+   * 14. INITIAL HYDRATION & EVENT LISTENERS
+   */
+  async function hydrateInitialDashboard() {
+    try {
+      const [statusRes, metricsRes, healthRes] = await Promise.allSettled([
+        fetch(DAYVAULT_CONFIG.endpoints.status),
+        fetch(DAYVAULT_CONFIG.endpoints.metrics),
+        fetch(DAYVAULT_CONFIG.endpoints.health),
+      ]);
+
+      if (statusRes.status === 'fulfilled' && statusRes.value.ok) {
+        const statusData = await statusRes.value.json();
+        applySystemState(statusData.state || statusData.status || 'idle', statusData);
+        if (statusData.sync_progress) updateSyncProgressUI(statusData.sync_progress);
+        if (statusData.settings || statusData.scheduler) {
+          updateAutoSyncUI(statusData.settings || statusData.scheduler);
+        }
+      }
+
+      if (metricsRes.status === 'fulfilled' && metricsRes.value.ok) {
+        const metricsData = await metricsRes.value.json();
+        updateMetricsUI(metricsData);
+      } else {
+        updateMetricsUI({});
+      }
+
+      if (healthRes.status === 'fulfilled' && healthRes.value.ok) {
+        const healthData = await healthRes.value.json();
+        updateHealthUI(healthData);
+      } else {
+        updateHealthUI({});
+      }
+    } catch {
+      updateMetricsUI({});
+    }
+
+    fetchRecentEvents();
+    fetchLedger();
+    connectSSE();
+  }
+
+  function bindEventListeners() {
+    // Sticky header elevation on scroll
+    window.addEventListener(
+      'scroll',
+      () => {
+        dom.header.classList.toggle('is-scrolled', window.scrollY > 8);
+      },
+      { passive: true }
+    );
+
+    // Primary Sync Now Action
+    dom.syncNowBtn.addEventListener('click', async () => {
+      dom.sessionCompleteCard.hidden = true;
+      const current = state.systemState;
+      const endpoint =
+        current === 'paused'
+          ? DAYVAULT_CONFIG.endpoints.syncResume
+          : current === 'syncing'
+          ? DAYVAULT_CONFIG.endpoints.syncPause
+          : DAYVAULT_CONFIG.endpoints.syncStart;
+
+      if (current === 'idle' || current === 'completed') {
+        applySystemState('initiating');
+      }
+
+      try {
+        const res = await fetch(endpoint, { method: 'POST' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applySystemState(data.state || (current === 'syncing' ? 'paused' : 'syncing'), data);
+        showToast({
+          title: current === 'syncing' ? 'Backup Paused' : 'Backup Session Started',
+          message: data.message || 'Streaming iCloud assets through SHA-256 verification.',
+          variant: 'info',
+        });
+      } catch (err) {
+        applySystemState('idle');
+        showToast({
+          title: 'Could not start synchronization',
+          message: 'Verify that the DayVault backend service is reachable.',
+          variant: 'error',
+        });
+      }
+    });
+
+    // Safe Cancel Action
+    dom.cancelSyncBtn.addEventListener('click', async () => {
+      applySystemState('cancelling');
+      try {
+        const res = await fetch(DAYVAULT_CONFIG.endpoints.syncCancel, { method: 'POST' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applySystemState(data.state || 'idle', data);
+        showToast({
+          title: 'Backup Session Cancelled',
+          message: 'Safe operation completed and transient staging purged.',
+          variant: 'warning',
+        });
+      } catch {
+        applySystemState('idle');
+      }
+    });
+
+    // Auto-Sync Segmented Control
+    dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option').forEach((btn, idx) => {
+      btn.addEventListener('click', async () => {
+        const mode = btn.dataset.autosyncMode;
+        dom.autoSyncSegmented.style.setProperty('--active-index', String(idx));
+        dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
+          b.classList.toggle('is-active', i === idx);
+          b.setAttribute('aria-checked', String(i === idx));
+        });
+
+        try {
+          await fetch(DAYVAULT_CONFIG.endpoints.autoSync, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode }),
+          });
+          showToast({
+            title: `Auto-Sync ${mode.charAt(0).toUpperCase() + mode.slice(1)}`,
+            variant: 'info',
+            duration: 2400,
+          });
+        } catch {
+          // Handled silently if backend is offline
+        }
+      });
+    });
+
+    // Activity Feed Controls
+    dom.toggleAutoScrollBtn.addEventListener('click', () => {
+      state.autoScrollActivity = !state.autoScrollActivity;
+      dom.toggleAutoScrollBtn.setAttribute('aria-pressed', String(state.autoScrollActivity));
+      dom.autoScrollDot.classList.toggle('is-on', state.autoScrollActivity);
+    });
+
+    dom.clearActivityBtn.addEventListener('click', () => {
+      dom.activityTimeline.innerHTML = '';
+      state.activityCount = 0;
+      dom.activityEventCount.textContent = '0 events';
+      dom.activityEmptyState.hidden = false;
+    });
+
+    dom.collapseActivityBtn.addEventListener('click', () => {
+      const collapsed = dom.activityPanel.classList.toggle('is-collapsed');
+      dom.collapseActivityBtn.setAttribute('aria-expanded', String(!collapsed));
+    });
+
+    // Ledger Search & Segmented Filters
+    let searchDebounce = null;
+    dom.ledgerSearchInput.addEventListener('input', () => {
+      const val = dom.ledgerSearchInput.value.trim();
+      dom.ledgerSearchClearBtn.hidden = val.length === 0;
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => {
+        state.ledger.query = val;
+        state.ledger.page = 1;
+        fetchLedger();
+      }, 220);
+    });
+
+    dom.ledgerSearchClearBtn.addEventListener('click', () => {
+      dom.ledgerSearchInput.value = '';
+      dom.ledgerSearchClearBtn.hidden = true;
+      state.ledger.query = '';
+      state.ledger.page = 1;
+      fetchLedger();
+      dom.ledgerSearchInput.focus();
+    });
+
+    dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        dom.ledgerFilterGroup.style.setProperty('--active-index', String(idx));
+        dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
+          b.classList.toggle('is-active', i === idx);
+          b.setAttribute('aria-selected', String(i === idx));
+        });
+        state.ledger.filter = btn.dataset.filter;
+        state.ledger.page = 1;
+        fetchLedger();
+      });
+    });
+
+    dom.ledgerResetFiltersBtn.addEventListener('click', () => {
+      dom.ledgerSearchInput.value = '';
+      dom.ledgerSearchClearBtn.hidden = true;
+      state.ledger.query = '';
+      state.ledger.filter = 'all';
+      state.ledger.page = 1;
+      dom.ledgerFilterGroup.style.setProperty('--active-index', '0');
+      dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
+        b.classList.toggle('is-active', i === 0);
+        b.setAttribute('aria-selected', String(i === 0));
+      });
+      fetchLedger();
+    });
+
+    dom.ledgerPrevBtn.addEventListener('click', () => {
+      if (state.ledger.page > 1) {
+        state.ledger.page -= 1;
+        fetchLedger();
+      }
+    });
+
+    dom.ledgerNextBtn.addEventListener('click', () => {
+      if (state.ledger.page < state.ledger.totalPages) {
+        state.ledger.page += 1;
+        fetchLedger();
+      }
+    });
+
+    // Detail Drawer
+    dom.closeRecordDrawerBtn.addEventListener('click', closeRecordDrawer);
+    dom.recordDrawerBackdrop.addEventListener('click', closeRecordDrawer);
+    dom.detailCopyHashBtn.addEventListener('click', () =>
+      handleCopyInteraction(dom.detailCopyHashBtn, dom.detailCopyHashBtn.dataset.copyValue, 'SHA-256 checksum')
+    );
+    dom.detailCopyMsgIdBtn.addEventListener('click', () =>
+      handleCopyInteraction(dom.detailCopyMsgIdBtn, dom.detailCopyMsgIdBtn.dataset.copyValue, 'Telegram Message ID')
+    );
+
+    // Settings Modal Navigation & Switches
+    dom.openSettingsBtn.addEventListener('click', openSettingsModal);
+    dom.closeSettingsBtn.addEventListener('click', closeSettingsModal);
+    dom.settingsBackdrop.addEventListener('click', closeSettingsModal);
+
+    document.querySelectorAll('.settings-nav__item').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        const target = tabBtn.dataset.settingsTab;
+        document.querySelectorAll('.settings-nav__item').forEach((b) => {
+          const active = b === tabBtn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        document.querySelectorAll('.settings-pane').forEach((pane) => {
+          const match = pane.dataset.pane === target;
+          pane.hidden = !match;
+          pane.classList.toggle('is-active', match);
+        });
+        dom.settingsActiveTabTitle.textContent = tabBtn.textContent.trim();
+      });
+    });
+
+    dom.settingsForm.querySelectorAll('.os-switch').forEach((switchBtn) => {
+      switchBtn.addEventListener('click', () => {
+        const current = switchBtn.getAttribute('aria-checked') === 'true';
+        switchBtn.setAttribute('aria-checked', String(!current));
+        checkSettingsDirty();
+      });
+    });
+
+    dom.settingsForm.addEventListener('input', checkSettingsDirty);
+
+    dom.discardSettingsBtn.addEventListener('click', () => {
+      populateSettingsControls(state.settings.original);
+      markSettingsClean('Changes reverted');
+    });
+
+    dom.settingsForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      dom.saveSettingsBtn.disabled = true;
+      dom.saveSettingsBtnLabel.textContent = 'Saving…';
+
+      try {
+        const payload = collectSettingsDraft();
+        const res = await fetch(DAYVAULT_CONFIG.endpoints.settings, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        state.settings.original = { ...payload };
+        markSettingsClean('Preferences saved');
+        showToast({ title: 'Settings saved', variant: 'success', duration: 2600 });
+      } catch {
+        dom.saveSettingsBtn.disabled = false;
+        showToast({
+          title: 'Failed to save preferences',
+          message: 'Backend did not confirm settings update.',
+          variant: 'error',
+        });
+      } finally {
+        dom.saveSettingsBtnLabel.textContent = 'Save Preferences';
+      }
+    });
+
+    // Global Keyboard Shortcuts ('/' for search, 'Escape' for modals/drawers)
+    document.addEventListener('keydown', (e) => {
+      if (e.key === '/' && document.activeElement.tagName !== 'INPUT') {
+        e.preventDefault();
+        dom.ledgerSearchInput.focus();
+      } else if (e.key === 'Escape') {
+        if (!dom.settingsModal.hidden) closeSettingsModal();
+        if (!dom.recordDrawer.hidden) closeRecordDrawer();
+      }
+    });
+
+    // Health Refresh Button
+    dom.refreshHealthBtn.addEventListener('click', async () => {
+      try {
+        const res = await fetch(DAYVAULT_CONFIG.endpoints.health);
+        if (res.ok) updateHealthUI(await res.json());
+      } catch {
+        showToast({ title: 'Health check unreachable', variant: 'warning' });
+      }
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+  }
+
+  // Boot DayVault UI
+  document.addEventListener('DOMContentLoaded', () => {
+    bindEventListeners();
+    hydrateInitialDashboard();
+  });
+})();

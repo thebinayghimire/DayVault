@@ -28,7 +28,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageOps
 from telethon.tl.types import (
     DocumentAttributeFilename,
     DocumentAttributeVideo,
@@ -107,6 +107,188 @@ def _convert_heic_to_jpeg(heic_path: Path, dest_dir: Path) -> Path:
     )
     os.chmod(preview_path, 0o600)
     return preview_path
+
+
+def _auto_orient_preview_image(image_path: Path) -> Path:
+    """Ensure an image preview is oriented upright according to EXIF."""
+    try:
+        with Image.open(image_path) as img:
+            exif = img.getexif()
+            orient = exif.get(274) if exif else None
+            is_mpo = (getattr(img, "format", None) == "MPO")
+            if orient in (2, 3, 4, 5, 6, 7, 8) or is_mpo:
+                transposed = ImageOps.exif_transpose(img)
+                if transposed.mode not in ("RGB", "L"):
+                    transposed = transposed.convert("RGB")
+                transposed.save(image_path, format="JPEG", quality=95)
+    except Exception as e:
+        logger.debug("Could not auto-orient %s: %s", image_path.name, e)
+    return image_path
+
+
+def _prepare_photo_preview(image_path: Path, dest_dir: Path) -> Path:
+    """
+    Prepare an image for inline Telegram photo preview:
+    1. Converts HEIC, DNG, TIFF, or RAW formats to JPEG via macOS `sips`.
+    2. Inspects EXIF orientation and transposes rotated photos upright
+       using `ImageOps.exif_transpose` so portrait photos are never sideways.
+    3. Handles Apple MPO photos by normalizing them to standard upright JPEG.
+    4. Returns the path to the prepared upright image (either a newly generated preview
+       or the untouched original if already standard JPEG/PNG and already upright).
+    """
+    ext = image_path.suffix.lower()
+    needs_sips = ext in (
+        ".heic", ".heif", ".dng", ".tiff", ".tif", ".raw", ".arw", ".cr2", ".cr3"
+    )
+    working_path = image_path
+    temp_sips: Optional[Path] = None
+
+    try:
+        if ext in (".heic", ".heif"):
+            working_path = _convert_heic_to_jpeg(image_path, dest_dir)
+            temp_sips = working_path
+        elif needs_sips:
+            sips_name = f"{image_path.stem}_sips.jpg"
+            temp_sips = dest_dir / sips_name
+            subprocess.run(
+                [
+                    "sips",
+                    "-s", "format", "jpeg",
+                    "-s", "formatOptions", "95",
+                    str(image_path),
+                    "--out", str(temp_sips),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            working_path = temp_sips
+
+        # Inspect orientation and mode with Pillow
+        try:
+            with Image.open(working_path) as img:
+                exif = img.getexif()
+                orient = exif.get(274) if exif else None
+                is_mpo = (getattr(img, "format", None) == "MPO")
+
+                if orient in (2, 3, 4, 5, 6, 7, 8) or is_mpo or temp_sips:
+                    preview_name = f"{image_path.stem}_preview.jpg"
+                    out_path = dest_dir / preview_name
+                    transposed = ImageOps.exif_transpose(img)
+                    if transposed.mode not in ("RGB", "L"):
+                        transposed = transposed.convert("RGB")
+                    transposed.save(out_path, format="JPEG", quality=95)
+                    try:
+                        os.chmod(out_path, 0o600)
+                    except OSError:
+                        pass
+
+                    if temp_sips and temp_sips != out_path and temp_sips.exists():
+                        try:
+                            temp_sips.unlink()
+                        except OSError:
+                            pass
+                    return out_path
+        except Exception as e:
+            logger.warning("Could not auto-orient photo %s with Pillow: %s", image_path.name, e)
+            if temp_sips and temp_sips.exists():
+                return temp_sips
+
+        return image_path
+    except Exception as e:
+        logger.warning("Failed to prepare photo preview for %s: %s", image_path.name, e)
+        return image_path
+
+
+def get_video_display_dimensions_and_duration(filepath: Path | str) -> Tuple[int, int, int]:
+    """
+    Extract accurate display dimensions (width, height) and duration in seconds
+    for a video file, correctly accounting for QuickTime/MP4 track rotation matrices.
+
+    Apple iPhone cameras record 4K portrait videos (2160x3840) by storing raw sensor
+    data horizontally (3840x2160) with a 90° or 270° transform matrix in the QuickTime
+    'tkhd' atom. Standard tools like hachoir ignore this matrix, causing Telegram to
+    stretch vertical videos into a horizontal 16:9 widescreen frame.
+
+    This function extracts the true display width and height so Telegram renders the
+    video with the correct vertical aspect ratio.
+    """
+    filepath = Path(filepath)
+    w: Optional[int] = None
+    h: Optional[int] = None
+    duration: Optional[int] = None
+
+    # Method 1: Native macOS AVFoundation via PyObjC (most accurate on macOS)
+    try:
+        import AVFoundation
+        import Foundation
+
+        url = Foundation.NSURL.fileURLWithPath_(str(filepath))
+        asset = AVFoundation.AVURLAsset.URLAssetWithURL_options_(url, None)
+        tracks = asset.tracksWithMediaType_(AVFoundation.AVMediaTypeVideo)
+        if tracks:
+            track = tracks[0]
+            size = track.naturalSize()
+            t = track.preferredTransform()
+            raw_w = int(round(size.width))
+            raw_h = int(round(size.height))
+            # If rotated by 90 or 270 degrees (transform matrix components b and c are non-zero)
+            if abs(t.b) > 0.5 and abs(t.c) > 0.5:
+                w, h = raw_h, raw_w
+            else:
+                w, h = raw_w, raw_h
+
+            dur = asset.duration()
+            if dur.timescale:
+                duration = int(round(dur.value / dur.timescale))
+    except Exception:
+        pass
+
+    # Method 2: Pure Python QuickTime / MP4 'tkhd' atom parser
+    if w is None or h is None:
+        try:
+            import struct
+            with open(filepath, "rb") as f:
+                data = f.read(1024 * 1024)
+                idx = data.find(b"tkhd")
+                if idx != -1 and len(data) >= idx + 84:
+                    version = data[idx + 4]
+                    offset = idx + 8
+                    if version == 1:
+                        offset += 8 + 8 + 4 + 4 + 8
+                    else:
+                        offset += 4 + 4 + 4 + 4 + 4
+                    offset += 8 + 2 + 2 + 2 + 2
+                    matrix = struct.unpack(">9i", data[offset:offset + 36])
+                    offset += 36
+                    w_raw, h_raw = struct.unpack(">2i", data[offset:offset + 8])
+                    raw_w = w_raw >> 16
+                    raw_h = h_raw >> 16
+                    b = matrix[1] / 65536.0
+                    c = matrix[3] / 65536.0
+                    if abs(b) > 0.5 and abs(c) > 0.5:
+                        w, h = raw_h, raw_w
+                    else:
+                        w, h = raw_w, raw_h
+        except Exception:
+            pass
+
+    # Method 3: Fall back to Hachoir metadata if still unresolved
+    if duration is None or w is None or h is None:
+        try:
+            from telethon.utils import _get_metadata
+            m = _get_metadata(str(filepath))
+            if m:
+                if duration is None and m.has("duration"):
+                    duration = int(m.get("duration").seconds)
+                if w is None and m.has("width"):
+                    w = int(m.get("width"))
+                if h is None and m.has("height"):
+                    h = int(m.get("height"))
+        except Exception:
+            pass
+
+    return (w or 1920, h or 1080, max(1, duration or 1))
 
 
 def _extract_telegram_media_metadata(msg) -> Tuple[Optional[str], Optional[int], str]:
@@ -201,11 +383,12 @@ class UploadSession:
         ext = exported.suffix.lower()
         is_video = bool(self.photo_info.ismovie)
 
-        if not is_video and ext in (".heic", ".heif"):
-            preview_jpg = _convert_heic_to_jpeg(exported, self.staging_dir)
-            self.preview_upload_path = str(preview_jpg)
-            self.converted_for_preview = True
-            return str(preview_jpg), True
+        if not is_video:
+            preview_jpg = _prepare_photo_preview(exported, self.staging_dir)
+            if preview_jpg != exported:
+                self.preview_upload_path = str(preview_jpg)
+                self.converted_for_preview = True
+                return str(preview_jpg), True
 
         self.preview_upload_path = self.exported_path
         self.converted_for_preview = False
@@ -338,12 +521,24 @@ class UploadSession:
                 attributes=[DocumentAttributeFilename(self.photo_info.original_filename)],
             )
         else:
+            attributes = None
+            if is_video:
+                w, h, duration = get_video_display_dimensions_and_duration(upload_target)
+                attributes = [
+                    DocumentAttributeVideo(
+                        duration=duration,
+                        w=w,
+                        h=h,
+                        supports_streaming=True,
+                    )
+                ]
             msg = await client.client.send_file(
                 "me",
                 upload_target,
                 caption=caption,
                 force_document=False,
                 supports_streaming=is_video,
+                attributes=attributes,
             )
 
         return self.record_delivery(msg, converted)

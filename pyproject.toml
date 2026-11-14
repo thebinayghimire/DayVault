@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dayvault"
-version = "0.1.0"
+version = "0.3.0"
 description = "Secure DayVault Telegram storage and backup manager"
 readme = "README.md"
 requires-python = ">=3.10"

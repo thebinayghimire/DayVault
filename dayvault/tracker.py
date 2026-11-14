@@ -83,6 +83,27 @@ CREATE TABLE IF NOT EXISTS sync_sessions (
 );
 """
 
+CREATE_RESTORES_TABLE = """
+CREATE TABLE IF NOT EXISTS restores (
+    id                    TEXT PRIMARY KEY,
+    upload_id             INTEGER NOT NULL,
+    uuid                  TEXT NOT NULL,
+    filename              TEXT NOT NULL,
+    destination_path      TEXT NOT NULL,
+    expected_sha256       TEXT,
+    actual_sha256         TEXT,
+    bytes_transferred     INTEGER NOT NULL DEFAULT 0,
+    status                TEXT NOT NULL,  -- pending, completed, failed
+    verify_required       INTEGER NOT NULL DEFAULT 0,
+    integrity_match       INTEGER,
+    conflict_renamed      INTEGER NOT NULL DEFAULT 0,
+    error                 TEXT,
+    notes                 TEXT,
+    started_at            TEXT NOT NULL,
+    completed_at          TEXT
+);
+"""
+
 CREATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_uploads_uuid ON uploads(uuid);
 CREATE INDEX IF NOT EXISTS idx_uploads_status ON uploads(status);
@@ -91,6 +112,9 @@ CREATE INDEX IF NOT EXISTS idx_uploads_uploaded_at ON uploads(uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_uploads_sync_session ON uploads(sync_session_id);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_started ON sync_sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_status ON sync_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_restores_upload ON restores(upload_id);
+CREATE INDEX IF NOT EXISTS idx_restores_started ON restores(started_at);
+CREATE INDEX IF NOT EXISTS idx_restores_status ON restores(status);
 """
 
 _MIGRATION_COLUMNS = {
@@ -105,7 +129,9 @@ _MIGRATION_COLUMNS = {
 
 _UPLOAD_FILTERS = {
     "all": None,
+    "photo": "media_type = 'photo'",
     "photos": "media_type = 'photo'",
+    "video": "media_type = 'video'",
     "videos": "media_type = 'video'",
     "uploaded": "status IN ('uploaded', 'verified', 'verified_preview')",
     "failed": "status IN ('failed', 'interrupted')",
@@ -136,14 +162,16 @@ class UploadTracker:
         self.conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
-            timeout=30.0,
+            timeout=60.0,
         )
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
-            self.conn.execute("PRAGMA busy_timeout=5000")
-            self.conn.executescript(CREATE_UPLOADS_TABLE + CREATE_SYNC_SESSIONS_TABLE)
+            self.conn.execute("PRAGMA busy_timeout=60000")
+            self.conn.executescript(
+                CREATE_UPLOADS_TABLE + CREATE_SYNC_SESSIONS_TABLE + CREATE_RESTORES_TABLE
+            )
             self._migrate_schema()
             self.conn.executescript(CREATE_INDEXES)
             self.conn.commit()
@@ -502,9 +530,11 @@ class UploadTracker:
                     OR upload_timestamp LIKE ? ESCAPE '\\'
                     OR uploaded_at LIKE ? ESCAPE '\\'
                     OR uuid LIKE ? ESCAPE '\\'
+                    OR source_sha256 LIKE ? ESCAPE '\\'
+                    OR downloaded_sha256 LIKE ? ESCAPE '\\'
                     OR CAST(telegram_message_id AS TEXT) LIKE ? ESCAPE '\\')"""
             )
-            params.extend([pattern] * 6)
+            params.extend([pattern] * 8)
 
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
         order_sql = "ASC" if sort == "oldest" else "DESC"
@@ -668,6 +698,150 @@ class UploadTracker:
                     ORDER BY ended_at DESC LIMIT 1"""
             ).fetchone()
         return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Restore ledger
+    # ------------------------------------------------------------------
+    def create_restore(
+        self,
+        restore_id: str,
+        upload_id: int,
+        uuid: str,
+        filename: str,
+        destination_path: str,
+        expected_sha256: Optional[str] = None,
+        verify_required: bool = False,
+        conflict_renamed: bool = False,
+        started_at: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO restores
+                    (id, upload_id, uuid, filename, destination_path, expected_sha256,
+                     status, verify_required, conflict_renamed, started_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                (
+                    restore_id,
+                    int(upload_id),
+                    uuid,
+                    filename,
+                    destination_path,
+                    expected_sha256,
+                    int(bool(verify_required)),
+                    int(bool(conflict_renamed)),
+                    started_at or _utc_now(),
+                ),
+            )
+            self.conn.commit()
+
+    def update_restore_target(
+        self,
+        restore_id: str,
+        filename: str,
+        destination_path: str,
+        conflict_renamed: bool,
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                """UPDATE restores SET filename = ?, destination_path = ?,
+                   conflict_renamed = ? WHERE id = ?""",
+                (filename, destination_path, int(bool(conflict_renamed)), restore_id),
+            )
+            self.conn.commit()
+
+    def update_restore_destination(
+        self,
+        restore_id: str,
+        destination_path: str,
+        conflict_renamed: bool,
+        filename: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            if filename:
+                self.conn.execute(
+                    """UPDATE restores SET filename = ?, destination_path = ?,
+                       conflict_renamed = ? WHERE id = ?""",
+                    (
+                        filename,
+                        destination_path,
+                        int(bool(conflict_renamed)),
+                        restore_id,
+                    ),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE restores SET destination_path = ?, conflict_renamed = ? WHERE id = ?",
+                    (destination_path, int(bool(conflict_renamed)), restore_id),
+                )
+            self.conn.commit()
+
+    def finish_restore(
+        self,
+        restore_id: str,
+        status: str,
+        *,
+        actual_sha256: Optional[str] = None,
+        bytes_transferred: int = 0,
+        integrity_match: Optional[bool] = None,
+        error: Optional[str] = None,
+        notes: Optional[str] = None,
+        completed_at: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        completed = completed_at or _utc_now()
+        with self._lock:
+            self.conn.execute(
+                """UPDATE restores SET
+                    actual_sha256 = ?, bytes_transferred = ?, status = ?,
+                    integrity_match = ?, error = ?, notes = ?, completed_at = ?
+                WHERE id = ?""",
+                (
+                    actual_sha256,
+                    int(bytes_transferred or 0),
+                    status,
+                    None if integrity_match is None else int(bool(integrity_match)),
+                    sanitize_error_text(error) if error else None,
+                    notes,
+                    completed,
+                    restore_id,
+                ),
+            )
+            self.conn.commit()
+        return self.get_restore(restore_id)
+
+    def get_restore(self, restore_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM restores WHERE id = ?", (restore_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_restores_for_upload(
+        self, upload_id: int, limit: int = 5
+    ) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit), 50))
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT * FROM restores WHERE upload_id = ?
+                    ORDER BY started_at DESC LIMIT ?""",
+                (int(upload_id), limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_restores(
+        self, page: int = 1, limit: int = 50
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        page = max(1, int(page))
+        limit = max(1, min(int(limit), 200))
+        offset = (page - 1) * limit
+        with self._lock:
+            total = int(
+                self.conn.execute("SELECT COUNT(*) FROM restores").fetchone()[0]
+            )
+            rows = self.conn.execute(
+                "SELECT * FROM restores ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], total
 
     # ------------------------------------------------------------------
     # Lifecycle

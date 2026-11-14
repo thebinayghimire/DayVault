@@ -222,7 +222,12 @@ def uninstall_agent(
 
 
 def parse_launchctl_status(output: str) -> Dict[str, Any]:
-    """Parse ``launchctl print`` output for the fields the dashboard needs."""
+    """Parse ``launchctl print`` output for the fields the dashboard needs.
+
+    ``launchctl print`` nests dictionaries, and nested coalition blocks also
+    contain ``state = active`` lines. Only the job's own top-level fields are
+    authoritative, so braces are tracked to skip nested values.
+    """
     info: Dict[str, Any] = {
         "loaded": False,
         "running": False,
@@ -231,23 +236,27 @@ def parse_launchctl_status(output: str) -> Dict[str, Any]:
     }
     if not output:
         return info
+
+    depth = 0
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        if line.startswith("state = "):
+        top_level = depth <= 1
+        if top_level and line.startswith("state = "):
             state = line.split("=", 1)[1].strip()
             info["loaded"] = True
             info["running"] = state == "running"
             info["state"] = state
-        elif line.startswith("pid = "):
+        elif top_level and line.startswith("pid = "):
             try:
                 info["pid"] = int(line.split("=", 1)[1].strip())
             except ValueError:
                 pass
-        elif line.startswith("last exit code = "):
+        elif top_level and line.startswith("last exit code = "):
             try:
                 info["last_exit_status"] = int(line.split("=", 1)[1].strip())
             except ValueError:
                 pass
+        depth = max(0, depth + line.count("{") - line.count("}"))
     return info
 
 

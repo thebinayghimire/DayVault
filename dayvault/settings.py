@@ -29,6 +29,7 @@ DEFAULT_SETTINGS_PATH = Path.home() / ".dayvault" / "settings.json"
 SETTINGS_VERSION = 1
 
 SCHEDULE_OPTIONS = [
+    {"value": "realtime", "label": "Realtime (every 60s)"},
     {"value": "hourly", "label": "Every hour"},
     {"value": "every_6h", "label": "Every 6 hours"},
     {"value": "every_12h", "label": "Every 12 hours"},
@@ -48,6 +49,7 @@ DEFAULTS: Dict[str, Any] = {
     "auto_sync_enabled": False,
     "automation_paused": False,
     "schedule": "hourly",
+    "realtime_interval_seconds": 60,
     "continuous_interval_minutes": 15,
     # Upload
     "upload_mode": "preview",
@@ -68,6 +70,17 @@ DEFAULTS: Dict[str, Any] = {
     "retry_delay_seconds": 30,
     "storage_safety_margin_mb": 500,
     "verify_after_upload": False,
+    # UI aliases & controls
+    "sync_interval_minutes": 15,
+    "batch_size": 0,
+    "media_scope": "all",
+    "max_concurrent_uploads": 5,
+    "include_metadata_caption": False,
+    "battery_protection_enabled": True,
+    "min_battery_percent": 20,
+    "telegram_session_summary": False,
+    "strict_sha256_dedup": True,
+    "verify_zero_buffer": True,
 }
 
 
@@ -132,6 +145,8 @@ def validate_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             cleaned[key] = _require_choice(key, value, set(UPLOAD_MODES))
         elif key == "media_type":
             cleaned[key] = _require_choice(key, value, set(MEDIA_TYPES))
+        elif key == "realtime_interval_seconds":
+            cleaned[key] = _require_int(key, value, 15, 3600)
         elif key == "continuous_interval_minutes":
             cleaned[key] = _require_int(key, value, 5, 1440)
         elif key == "max_items_per_session":
@@ -144,6 +159,52 @@ def validate_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             cleaned[key] = _require_int(key, value, 5, 3600)
         elif key == "storage_safety_margin_mb":
             cleaned[key] = _require_int(key, value, 100, 10_000)
+        elif key in ("sync_interval_minutes", "batch_size", "min_battery_percent", "max_concurrent_uploads"):
+            cleaned[key] = _require_int(key, value, 0, 100_000)
+        elif key == "media_scope":
+            val_str = str(value or "").strip().lower()
+            if val_str in ("photos_only", "photo", "photos"):
+                cleaned[key] = "photos"
+            elif val_str in ("videos_only", "video", "videos"):
+                cleaned[key] = "videos"
+            else:
+                cleaned[key] = _require_choice(key, value, set(MEDIA_TYPES))
+
+    # Synchronize UI aliases with core settings
+    if "sync_interval_minutes" in cleaned and "continuous_interval_minutes" not in cleaned:
+        cleaned["continuous_interval_minutes"] = max(5, cleaned["sync_interval_minutes"])
+    if "continuous_interval_minutes" in cleaned and "sync_interval_minutes" not in cleaned:
+        cleaned["sync_interval_minutes"] = cleaned["continuous_interval_minutes"]
+
+    if "batch_size" in cleaned and "max_items_per_session" not in cleaned:
+        cleaned["max_items_per_session"] = cleaned["batch_size"]
+    if "max_items_per_session" in cleaned and "batch_size" not in cleaned:
+        cleaned["batch_size"] = cleaned["max_items_per_session"]
+
+    if "media_scope" in cleaned and "media_type" not in cleaned:
+        cleaned["media_type"] = cleaned["media_scope"]
+    if "media_type" in cleaned and "media_scope" not in cleaned:
+        cleaned["media_scope"] = cleaned["media_type"]
+
+    if "battery_protection_enabled" in cleaned and "battery_pause_enabled" not in cleaned:
+        cleaned["battery_pause_enabled"] = cleaned["battery_protection_enabled"]
+    if "battery_pause_enabled" in cleaned and "battery_protection_enabled" not in cleaned:
+        cleaned["battery_protection_enabled"] = cleaned["battery_pause_enabled"]
+
+    if "min_battery_percent" in cleaned and "battery_threshold" not in cleaned:
+        cleaned["battery_threshold"] = cleaned["min_battery_percent"]
+    if "battery_threshold" in cleaned and "min_battery_percent" not in cleaned:
+        cleaned["min_battery_percent"] = cleaned["battery_threshold"]
+
+    if "telegram_session_summary" in cleaned and "notify_on_complete" not in cleaned:
+        cleaned["notify_on_complete"] = cleaned["telegram_session_summary"]
+    if "notify_on_complete" in cleaned and "telegram_session_summary" not in cleaned:
+        cleaned["telegram_session_summary"] = cleaned["notify_on_complete"]
+
+    if "verify_zero_buffer" in cleaned and "verify_after_upload" not in cleaned:
+        cleaned["verify_after_upload"] = cleaned["verify_zero_buffer"]
+    if "verify_after_upload" in cleaned and "verify_zero_buffer" not in cleaned:
+        cleaned["verify_zero_buffer"] = cleaned["verify_after_upload"]
 
     # Enabling automation always clears a previous manual pause unless the
     # caller explicitly asks for a paused state in the same request.

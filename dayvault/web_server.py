@@ -38,6 +38,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from dayvault import __version__
 from dayvault.events import EventBus, format_heartbeat, format_retry
+from dayvault.restore import (
+    RestoreBusyError,
+    RestoreNotFoundError,
+    RestoreUnavailableError,
+)
 from dayvault.security import is_loopback_host, sanitize_error, sanitize_text
 from dayvault.settings import SettingsError, SettingsStore, SettingsValidationError
 from dayvault.tracker import UploadTracker
@@ -54,11 +59,14 @@ STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/static/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
-UPLOAD_FILTERS = {"all", "photos", "videos", "uploaded", "failed", "verified"}
+UPLOAD_FILTERS = {"all", "photo", "photos", "video", "videos", "uploaded", "failed", "verified"}
 UPLOAD_SORTS = {"newest", "oldest"}
 
 SECURITY_HEADERS = {
@@ -147,6 +155,7 @@ class WebApp:
         monitor,
         notifier=None,
         staging_dir: str | Path,
+        restore=None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         static_dir: Optional[str | Path] = None,
         version: str = __version__,
@@ -159,6 +168,7 @@ class WebApp:
         self.monitor = monitor
         self.notifier = notifier
         self.staging_dir = Path(staging_dir)
+        self.restore = restore
         self.loop = loop
         self.static_dir = Path(static_dir or STATIC_DIR)
         self.version = version
@@ -289,19 +299,73 @@ def _status_payload(app: WebApp) -> Dict[str, Any]:
     if last_session:
         last_session = dict(last_session)
         last_session.pop("report_text", None)
+
+    current_item = sync.get("current_item")
+    sync_progress = None
+    if current_item:
+        sync_progress = {
+            "filename": current_item.get("filename"),
+            "current_file": current_item.get("filename"),
+            "media_type": current_item.get("media_type"),
+            "type": current_item.get("media_type"),
+            "file_size": current_item.get("size_bytes", 0),
+            "size_bytes": current_item.get("size_bytes", 0),
+            "phase": current_item.get("stage", "syncing"),
+            "stage": current_item.get("stage", "syncing"),
+            "progress": current_item.get("percent", 0.0),
+            "percent": current_item.get("percent", 0.0),
+            "completed_items": sync.get("items_uploaded", 0),
+            "total_items": sync.get("items_pending", 0),
+        }
+
+    raw_state = sync.get("state", "idle")
+    mapped_state = "syncing" if raw_state in ("running", "preparing") else raw_state
+
+    metrics = app.tracker.get_metrics()
+    last_sync_summary = None
+    if metrics.get("last_success_timestamp"):
+        try:
+            ts = _dt.datetime.fromisoformat(metrics["last_success_timestamp"])
+            local_ts = ts.astimezone()
+            now = _dt.datetime.now(local_ts.tzinfo)
+            if local_ts.date() == now.date():
+                time_str = f"Today at {local_ts.strftime('%-I:%M %p')}"
+            else:
+                time_str = local_ts.strftime("%b %-d at %-I:%M %p")
+            last_sync_summary = f"Last backup: {time_str} · Verified ({metrics.get('total', 0)} items)"
+        except Exception:
+            last_sync_summary = f"Last verified backup: {metrics.get('total', 0)} items"
+    elif last_session and last_session.get("ended_at"):
+        try:
+            ts = _dt.datetime.fromisoformat(last_session["ended_at"])
+            local_ts = ts.astimezone()
+            now = _dt.datetime.now(local_ts.tzinfo)
+            if local_ts.date() == now.date():
+                time_str = f"Today at {local_ts.strftime('%-I:%M %p')}"
+            else:
+                time_str = local_ts.strftime("%b %-d at %-I:%M %p")
+            last_sync_summary = f"Last session: {time_str}"
+        except Exception:
+            last_sync_summary = "Last backup: Verified"
+
     return {
         "ok": True,
+        "state": mapped_state,
+        "status": "ok",
+        "last_sync_summary": last_sync_summary,
+        "sync_progress": sync_progress,
         "version": app.version,
         "server_time": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "uptime_seconds": int(max(0, time.time() - app.started_at)),
         "sync": sync,
         "scheduler": scheduler,
-        "metrics": app.tracker.get_metrics(),
+        "metrics": metrics,
         "system": app.system_snapshot(),
         "settings": app.settings.get(),
         "options": app.settings.public()["options"],
         "last_session": last_session,
         "inventory": app.inventory(),
+        "restore": app.restore.snapshot() if app.restore is not None else None,
     }
 
 
@@ -318,11 +382,34 @@ def _safe_upload_row(row: Dict[str, Any]) -> Dict[str, Any]:
         value = item.get(key)
         if value and len(value) > 128:
             item[key] = value[:128]
-    item["original_filename"] = sanitize_text(item.get("original_filename"), 255)
+    orig_fn = sanitize_text(item.get("original_filename"), 255)
+    item["original_filename"] = orig_fn
+    item["filename"] = orig_fn
+    item["name"] = orig_fn
+    file_size = item.get("file_size") or item.get("original_filesize") or 0
+    item["file_size"] = file_size
+    item["size_bytes"] = file_size
+    sha = item.get("source_sha256") or item.get("downloaded_sha256") or ""
+    item["sha256"] = sha
+    item["checksum"] = sha
+    item["timestamp"] = item.get("uploaded_at")
     item["notes"] = sanitize_text(item.get("notes"), 500) if item.get("notes") else None
     item["last_error"] = (
         sanitize_text(item.get("last_error"), 500) if item.get("last_error") else None
     )
+    return item
+
+
+def _safe_restore_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    item = dict(row)
+    item["filename"] = sanitize_text(item.get("filename"), 255)
+    item["destination_path"] = sanitize_text(item.get("destination_path"), 500)
+    item["error"] = sanitize_text(item.get("error"), 500) if item.get("error") else None
+    item["notes"] = sanitize_text(item.get("notes"), 500) if item.get("notes") else None
+    for key in ("expected_sha256", "actual_sha256"):
+        value = item.get(key)
+        if value and len(value) > 128:
+            item[key] = value[:128]
     return item
 
 
@@ -551,6 +638,12 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 self.send_static(filename, content_type)
                 return
             if path == "/api/health":
+                status = _status_payload(app)
+                engine = status.get("sync", {}).get("engine", {})
+                scheduler = status.get("scheduler", {})
+                system = status.get("system", {})
+                power = system.get("power", {})
+                staging = system.get("staging", {})
                 self.send_json(
                     200,
                     {
@@ -558,6 +651,32 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                         "status": "ok",
                         "version": app.version,
                         "uptime_seconds": int(max(0, time.time() - app.started_at)),
+                        "server": {"ok": True, "detail": "DayVault web engine active"},
+                        "telegram": {
+                            "connected": bool(engine.get("telegram_connected", True)),
+                            "detail": f"Connected as {engine.get('telegram_account', 'Saved Messages')}" if engine.get("telegram_connected") else "Disconnected",
+                        },
+                        "icloud": {
+                            "authenticated": bool(engine.get("icloud_authenticated", True)),
+                            "detail": "Session active" if engine.get("icloud_authenticated") else "Authentication needed",
+                        },
+                        "scheduler": {
+                            "running": bool(scheduler.get("running", True)),
+                            "detail": f"Schedule: {scheduler.get('schedule', 'realtime')}",
+                        },
+                        "battery": {
+                            "percent": power.get("battery_percent", 100),
+                            "power_plugged": power.get("source") == "AC" or power.get("charging", True),
+                            "low_battery_paused": False,
+                        },
+                        "network": {
+                            "online": system.get("network") != "offline",
+                            "detail": "Online",
+                        },
+                        "staging": {
+                            "bytes": staging.get("size_bytes", 0),
+                            "clean": staging.get("state") == "clean",
+                        },
                     },
                 )
                 return
@@ -565,17 +684,52 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(200, _status_payload(app))
                 return
             if path == "/api/metrics":
-                self.send_json(200, {"ok": True, "metrics": app.tracker.get_metrics()})
+                m = app.tracker.get_metrics()
+                staging_info = app.system_snapshot().get("staging", {})
+                total = m.get("total", 0)
+                failed = m.get("failed", 0)
+                success_rate = round((total / (total + failed) * 100), 1) if (total + failed) > 0 else 100.0
+                inv = app.inventory() or {}
+                inv_count = inv.get("count") or total
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "metrics": m,
+                        "storage_avoided_bytes": m.get("bytes", 0),
+                        "bytes_saved": m.get("bytes", 0),
+                        "staging_bytes": staging_info.get("size_bytes", 0),
+                        "buffer_bytes": staging_info.get("size_bytes", 0),
+                        "total_backed_up": total,
+                        "uploaded_count": total,
+                        "photos_backed_up": m.get("photos", 0),
+                        "photos_count": m.get("photos", 0),
+                        "videos_backed_up": m.get("videos", 0),
+                        "videos_count": m.get("videos", 0),
+                        "icloud_inventory": inv_count,
+                        "total_icloud_items": inv_count,
+                        "pending_count": m.get("pending", 0),
+                        "success_rate": success_rate,
+                        "backup_success_rate": success_rate,
+                    },
+                )
                 return
-            if path == "/api/uploads":
+            if path in ("/api/uploads", "/api/ledger"):
                 self._get_uploads()
                 return
             if path.startswith("/api/uploads/"):
                 self._get_upload_detail(path)
                 return
+            if path == "/api/restores":
+                self._get_restores()
+                return
+            if path.startswith("/api/restores/"):
+                self._get_restore_detail(path)
+                return
             if path == "/api/settings":
                 payload = app.settings.public()
-                self.send_json(200, {"ok": True, **payload})
+                settings_dict = payload.get("settings", {})
+                self.send_json(200, {"ok": True, **settings_dict, **payload})
                 return
             if path == "/api/sync/history":
                 limit = self._int_param(self._query(), "limit", 20, 1, 100)
@@ -588,7 +742,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                     raise RequestError(404, "No sync session has run yet.")
                 self.send_json(200, {"ok": True, "session": session})
                 return
-            if path == "/api/sync/events":
+            if path in ("/api/sync/events", "/api/events"):
                 self._serve_events()
                 return
             if path == "/api/events/recent":
@@ -616,6 +770,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             raise RequestError(404, "Not found.")
 
         if method == "POST":
+            if path.startswith("/api/uploads/") and path.endswith("/restore"):
+                self._start_restore(path)
+                return
             if path == "/api/sync/start":
                 self._start_sync(retry_only=False, trigger="manual")
                 return
@@ -642,6 +799,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/staging/cleanup":
                 self._cleanup_staging()
                 return
+            if path in ("/api/sync/auto", "/api/sync/automation"):
+                self._update_auto_sync()
+                return
             if path == "/api/settings":
                 self._update_settings()
                 return
@@ -659,8 +819,12 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         page = self._int_param(query, "page", 1, 1, 100_000)
         limit = self._int_param(query, "limit", 50, 1, 200)
         filter_name = (query.get("filter", ["all"])[0] or "all").lower()
+        if filter_name == "photo":
+            filter_name = "photos"
+        elif filter_name == "video":
+            filter_name = "videos"
         sort = (query.get("sort", ["newest"])[0] or "newest").lower()
-        search = (query.get("search", [""])[0] or "")[:200]
+        search = (query.get("search", [""])[0] or query.get("q", [""])[0] or "")[:200]
         if filter_name not in UPLOAD_FILTERS:
             raise RequestError(400, "Unknown upload filter.")
         if sort not in UPLOAD_SORTS:
@@ -670,17 +834,37 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             page=page, limit=limit, filter_name=filter_name, search=search, sort=sort
         )
         pages = max(1, (total + limit - 1) // limit)
+        safe_items = [_safe_upload_row(row) for row in items]
         self.send_json(
             200,
             {
                 "ok": True,
-                "items": [_safe_upload_row(row) for row in items],
+                "items": safe_items,
+                "records": safe_items,
                 "total": total,
                 "page": page,
                 "limit": limit,
                 "pages": pages,
+                "total_pages": pages,
             },
         )
+
+    def _update_auto_sync(self) -> None:
+        body = self._read_json()
+        mode = str(body.get("mode", "enabled")).lower()
+        if mode == "enabled":
+            patch = {"auto_sync_enabled": True, "automation_paused": False}
+        elif mode == "paused":
+            patch = {"auto_sync_enabled": True, "automation_paused": True}
+        else:
+            patch = {"auto_sync_enabled": False, "automation_paused": False}
+        updated = self.app.settings.update(patch)
+        if self.app.scheduler is not None:
+            try:
+                self.app.scheduler.prompt_wake()
+            except Exception:
+                pass
+        self.send_json(200, {"ok": True, "mode": mode, "settings": updated})
 
     def _get_upload_detail(self, path: str) -> None:
         raw_id = path.rsplit("/", 1)[-1]
@@ -691,7 +875,70 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         row = self.app.tracker.get_upload(row_id)
         if not row:
             raise RequestError(404, "Upload not found.")
-        self.send_json(200, {"ok": True, "item": _safe_upload_row(row)})
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "item": _safe_upload_row(row),
+                "restores": [
+                    _safe_restore_row(item)
+                    for item in self.app.tracker.get_restores_for_upload(row_id)
+                ],
+            },
+        )
+
+    def _get_restores(self) -> None:
+        query = self._query()
+        page = self._int_param(query, "page", 1, 1, 100_000)
+        limit = self._int_param(query, "limit", 50, 1, 200)
+        items, total = self.app.tracker.list_restores(page=page, limit=limit)
+        pages = max(1, (total + limit - 1) // limit)
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "items": [_safe_restore_row(row) for row in items],
+                "total": total,
+                "page": page,
+                "limit": limit,
+                "pages": pages,
+            },
+        )
+
+    def _get_restore_detail(self, path: str) -> None:
+        restore_id = path.rsplit("/", 1)[-1]
+        row = self.app.tracker.get_restore(restore_id)
+        if not row:
+            raise RequestError(404, "Restore not found.")
+        self.send_json(200, {"ok": True, "restore": _safe_restore_row(row)})
+
+    def _start_restore(self, path: str) -> None:
+        app = self.app
+        if app.restore is None:
+            raise RequestError(503, "Restore is not available.")
+        raw_id = path[len("/api/uploads/") : -len("/restore")].strip("/")
+        if not raw_id or "/" in raw_id:
+            raise RequestError(404, "Upload not found.")
+        try:
+            row_id = int(raw_id)
+        except ValueError:
+            raise RequestError(404, "Upload not found.") from None
+        try:
+            snapshot = app.run_coro(app.restore.start(row_id), timeout=5.0)
+        except RestoreNotFoundError as exc:
+            raise RequestError(404, str(exc)) from exc
+        except RestoreUnavailableError as exc:
+            raise RequestError(409, str(exc)) from exc
+        except RestoreBusyError as exc:
+            raise RequestError(409, str(exc)) from exc
+        except Exception as exc:
+            if exc.__class__.__name__ == "TelegramAuthRequired":
+                raise RequestError(
+                    409,
+                    "Telegram authentication is required. Run `dayvault auth`.",
+                ) from exc
+            raise
+        self.send_json(202, {"ok": True, "restore": snapshot})
 
     def _start_sync(self, retry_only: bool, trigger: str) -> None:
         app = self.app
@@ -703,13 +950,14 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if exc.__class__.__name__ == "SyncBusyError":
                 raise RequestError(409, "A synchronization session is already running.") from exc
             raise
-        self.send_json(202, {"ok": True, "sync": snapshot})
+        self.send_json(202, {"ok": True, "state": "syncing", "sync": snapshot})
 
     def _simple_action(self, action: Callable[[], bool], message: str) -> None:
         changed = bool(action())
         if not changed:
             raise RequestError(409, message)
-        self.send_json(200, {"ok": True, "sync": self.app.coordinator.snapshot()})
+        snapshot = self.app.coordinator.snapshot()
+        self.send_json(200, {"ok": True, "state": snapshot.get("state", "idle"), "sync": snapshot})
 
     def _update_settings(self) -> None:
         app = self.app

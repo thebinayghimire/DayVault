@@ -255,3 +255,57 @@ async def test_icloud_zero_storage_guarantees_cleanup_on_failure(tmp_path, temp_
     # GUARANTEE: Even on upload failure, transient staging file MUST be wiped!
     remaining_files = list(staging_dir.glob("transient_*"))
     assert len(remaining_files) == 0, f"Transient file leaked on failure: {remaining_files}"
+
+
+def test_icloud_discover_new_media_with_index(tmp_path):
+    session_dir = tmp_path / "sessions" / "icloud"
+    mgr = ICloudPhotosManager(apple_id="user@icloud.com", session_dir=session_dir)
+
+    a1 = MagicMock(id="p-new-1", filename="new1.jpg", size=100, item_type="image")
+    a2 = MagicMock(id="p-new-2", filename="new2.jpg", size=200, item_type="image")
+    a3 = MagicMock(id="p-old-3", filename="old3.jpg", size=300, item_type="image")
+    a4 = MagicMock(id="p-old-4", filename="old4.jpg", size=400, item_type="image")
+
+    mock_album = MagicMock()
+    mock_album._get_photos_at.return_value = [a1, a2, a3, a4]
+
+    mock_service = MagicMock()
+    mock_service.photos.all = mock_album
+    mock_service.photos.albums.get.return_value = None
+    mgr.api = mock_service
+
+    mock_tracker = MagicMock()
+    # a1 and a2 are unuploaded, a3 and a4 are already uploaded
+    mock_tracker.is_uploaded.side_effect = lambda uid: uid in ("p-old-3", "p-old-4")
+
+    # With consecutive_uploaded_threshold=2, it will break after seeing a3 and a4
+    items = mgr.discover_new_media(
+        tracker=mock_tracker,
+        media_type="photos",
+        consecutive_uploaded_threshold=2,
+    )
+
+    assert len(items) == 2
+    assert items[0].id == "p-new-1"
+    assert items[1].id == "p-new-2"
+
+
+def test_icloud_discover_new_media_fallback(tmp_path):
+    session_dir = tmp_path / "sessions" / "icloud"
+    mgr = ICloudPhotosManager(apple_id="user@icloud.com", session_dir=session_dir)
+
+    a1 = MagicMock(id="p-1", filename="img1.jpg", size=100, item_type="image")
+    a2 = MagicMock(id="p-2", filename="img2.jpg", size=200, item_type="image")
+
+    mock_service = MagicMock()
+    # Plain list without _get_photos_at
+    mock_service.photos.all = [a1, a2]
+    mock_service.photos.albums.get.return_value = None
+    mgr.api = mock_service
+
+    mock_tracker = MagicMock()
+    mock_tracker.is_uploaded.side_effect = lambda uid: uid == "p-2"
+
+    items = mgr.discover_new_media(tracker=mock_tracker, media_type="photos")
+    assert len(items) == 1
+    assert items[0].id == "p-1"

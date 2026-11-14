@@ -59,6 +59,18 @@ def test_compute_next_run_intervals():
         {**BASE_SETTINGS, "schedule": "continuous", "continuous_interval_minutes": 20},
         now=now,
     ) == now + timedelta(minutes=20)
+    # Realtime runs immediately on first start
+    assert compute_next_run(
+        {**BASE_SETTINGS, "schedule": "realtime", "realtime_interval_seconds": 45},
+        now=now,
+    ) == now
+    # Realtime respects interval on subsequent runs
+    recent = now - timedelta(seconds=10)
+    assert compute_next_run(
+        {**BASE_SETTINGS, "schedule": "realtime", "realtime_interval_seconds": 45},
+        now=now,
+        last_started=recent,
+    ) == recent + timedelta(seconds=45)
 
 
 def test_compute_next_run_daily_boundary_is_local_2am():

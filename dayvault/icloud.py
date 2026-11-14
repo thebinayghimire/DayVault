@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,7 +31,7 @@ from pyicloud.exceptions import (
     PyiCloudAPIResponseException,
     PyiCloudException,
 )
-from telethon.tl.types import DocumentAttributeFilename, MessageMediaPhoto
+from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, MessageMediaPhoto
 
 from dayvault.client import DayVaultTelegramClient
 from dayvault.keychain import (
@@ -43,9 +44,12 @@ from dayvault.photos import compute_sha256
 from dayvault.security import sanitize_error, sanitize_filename
 from dayvault.tracker import UploadTracker
 from dayvault.uploader import (
+    _auto_orient_preview_image,
     _convert_heic_to_jpeg,
+    _prepare_photo_preview,
     _extract_telegram_media_metadata,
     _format_size,
+    get_video_display_dimensions_and_duration,
     STAGING_DIR,
     VALID_UPLOAD_MODES,
 )
@@ -217,6 +221,7 @@ class ICloudPhotosManager:
         media_type: str = "all",
         limit: Optional[int] = 50,
         filename_filter: Optional[str] = None,
+        after_date: Optional[datetime] = None,
     ) -> List[ICloudMediaItem]:
         """
         Discover media assets from iCloud Photos without downloading them.
@@ -250,8 +255,38 @@ class ICloudPhotosManager:
         else:
             album = photos_service.all
 
+        if after_date and hasattr(album, "_get_photos_at"):
+            try:
+                from pyicloud.services.photos import DirectionEnum
+                offset = 0
+                page_size = 100
+                stop = False
+                matched_assets = []
+                while not stop:
+                    page = list(album._get_photos_at(offset, DirectionEnum.ASCENDING, page_size))
+                    if not page:
+                        break
+                    for asset in page:
+                        created = getattr(asset, "created", None)
+                        if not created:
+                            continue
+                        c_dt = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+                        a_dt = after_date if after_date.tzinfo else after_date.replace(tzinfo=timezone.utc)
+                        if c_dt < a_dt:
+                            stop = True
+                            break
+                        matched_assets.append(asset)
+                    offset += len(page)
+                # Reverse to maintain chronological order (from after_date forward)
+                asset_iterator = reversed(matched_assets)
+            except Exception as e:
+                logger.warning("Fast indexed discovery fallback: %s", e)
+                asset_iterator = album
+        else:
+            asset_iterator = album
+
         count = 0
-        for asset in album:
+        for asset in asset_iterator:
             asset_id = getattr(asset, "id", str(uuid.uuid4()))
             if asset_id in hidden_ids:
                 logger.info("Strictly ignoring hidden asset %s (%s)", getattr(asset, "filename", "unknown"), asset_id)
@@ -262,6 +297,14 @@ class ICloudPhotosManager:
                 continue
             size = getattr(asset, "size", 0)
             created = getattr(asset, "created", None)
+            if after_date:
+                if not created:
+                    continue
+                c_dt = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+                a_dt = after_date if after_date.tzinfo else after_date.replace(tzinfo=timezone.utc)
+                if c_dt < a_dt:
+                    continue
+
             item_type = getattr(asset, "item_type", "image")
             ext = Path(filename).suffix.upper()
             is_video = media_type == "videos" or item_type == "movie" or ext in (
@@ -282,12 +325,124 @@ class ICloudPhotosManager:
                 is_video=is_video,
                 asset=asset,
             )
+            setattr(item, "_discovered_at", time.time())
             items.append(item)
             count += 1
             if limit and count >= limit:
                 break
 
         return items
+
+    def discover_new_media(
+        self,
+        tracker: Optional[UploadTracker] = None,
+        media_type: str = "all",
+        limit: Optional[int] = 50,
+        page_size: int = 25,
+        consecutive_uploaded_threshold: int = 3,
+    ) -> List[ICloudMediaItem]:
+        """
+        Discover unuploaded media from iCloud Photos in reverse-chronological order.
+
+        Walks newest-first via ``_get_photos_at(offset, ASCENDING, page_size)`` when available.
+        Stops early when ``consecutive_uploaded_threshold`` items are already marked
+        uploaded in the tracker ledger, making steady-state polling take only ~1-2 seconds.
+        """
+        if not self.api:
+            self.authenticate()
+
+        photos_service = self.api.photos
+        items: List[ICloudMediaItem] = []
+
+        hidden_ids: set[str] = set()
+        if hasattr(photos_service, "albums"):
+            try:
+                hidden_album = photos_service.albums.get("Hidden")
+                if hidden_album:
+                    hidden_ids = {getattr(a, "id", "") for a in hidden_album if getattr(a, "id", None)}
+            except Exception as e:
+                logger.warning("Could not query Hidden album: %s", e)
+
+        if media_type == "videos" and hasattr(photos_service, "albums"):
+            try:
+                album = photos_service.albums.get("Videos")
+                if album is None:
+                    album = photos_service.all
+            except Exception:
+                album = photos_service.all
+        else:
+            album = photos_service.all
+
+        if hasattr(album, "_get_photos_at"):
+            from pyicloud.services.photos import DirectionEnum
+            offset = 0
+            consecutive_uploaded = 0
+            stop = False
+
+            while not stop:
+                try:
+                    page = list(album._get_photos_at(offset, DirectionEnum.ASCENDING, page_size))
+                except Exception as e:
+                    logger.warning("Fast indexed discovery page error: %s", e)
+                    break
+
+                if not page:
+                    break
+
+                for asset in page:
+                    asset_id = getattr(asset, "id", str(uuid.uuid4()))
+                    if asset_id in hidden_ids:
+                        continue
+
+                    filename = getattr(asset, "filename", "unknown")
+                    item_type = getattr(asset, "item_type", "image")
+                    ext = Path(filename).suffix.upper()
+                    is_video = media_type == "videos" or item_type == "movie" or ext in (
+                        ".MOV", ".MP4", ".M4V", ".AVI"
+                    )
+
+                    if media_type == "photos" and is_video:
+                        continue
+                    if media_type == "videos" and not is_video:
+                        continue
+
+                    # Check tracker deduplication
+                    if tracker is not None and tracker.is_uploaded(asset_id):
+                        consecutive_uploaded += 1
+                        if consecutive_uploaded >= consecutive_uploaded_threshold:
+                            stop = True
+                            break
+                        continue
+
+                    # Found an unuploaded asset; reset streak
+                    consecutive_uploaded = 0
+                    size = getattr(asset, "size", 0)
+                    created = getattr(asset, "created", None)
+
+                    item = ICloudMediaItem(
+                        id=asset_id,
+                        filename=filename,
+                        size=size,
+                        created=created,
+                        item_type="movie" if is_video else "image",
+                        is_video=is_video,
+                        asset=asset,
+                    )
+                    setattr(item, "_discovered_at", time.time())
+                    items.append(item)
+                    if limit and len(items) >= limit:
+                        stop = True
+                        break
+
+                offset += len(page)
+
+            return items
+
+        # Fallback when _get_photos_at is not available (e.g. test mocks with plain lists)
+        fallback_items = self.discover_media(media_type=media_type, limit=limit)
+        if tracker is not None:
+            return [it for it in fallback_items if not tracker.is_uploaded(it.id)]
+        return fallback_items
 
 
 ProgressCallback = Callable[[Dict[str, Any]], None]
@@ -346,27 +501,65 @@ def stream_icloud_asset_to_file(
         percent=0.0 if total else None,
     )
 
+    version = getattr(item, "_download_version", "original")
+
+    # Proactively refresh token if asset was discovered >10m ago to prevent 410 Gone delays
+    discovered_at = getattr(item, "_discovered_at", 0)
+    if time.time() - discovered_at > 600:
+        if hasattr(item.asset, "_refresh_from_library"):
+            try:
+                item.asset._refresh_from_library()
+            except Exception:
+                pass
+        item.asset._resources = None
+        setattr(item, "_discovered_at", time.time())
+
     # Always invalidate cached pre-signed resources to get a brand-new signed URL right before streaming
     item.asset._resources = None
-    url = item.asset.download_url("original")
+    try:
+        url = item.asset.download_url(version)
+    except Exception:
+        url = item.asset.download_url("original")
+
     if url and hasattr(item.asset, "_service") and hasattr(item.asset._service, "session"):
         session = item.asset._service.session
         response = None
-        for attempt in range(2):
-            response = session.get(url, stream=True)
-            if response.status_code in (401, 403, 410) and attempt == 0:
-                logger.info("URL expired (%d) for %s; refreshing signed URL from Apple...", response.status_code, item.filename)
-                item.asset._resources = None
-                if hasattr(item.asset, "_refresh_from_library"):
-                    try:
-                        item.asset._refresh_from_library()
-                    except Exception:
-                        pass
-                fresh_url = item.asset.download_url("original")
-                if fresh_url:
-                    url = fresh_url
+        for attempt in range(3):
+            try:
+                try:
+                    response = session.get(url, stream=True, timeout=(10, 30))
+                except TypeError:
+                    response = session.get(url, stream=True)
+                if response.status_code in (401, 403, 410) and attempt < 2:
+                    logger.info("URL expired (%d) for %s; refreshing signed URL from Apple...", response.status_code, item.filename)
+                    if hasattr(item.asset, "_refresh_from_library"):
+                        try:
+                            item.asset._refresh_from_library()
+                        except Exception:
+                            pass
+                    item.asset._resources = None
+                    fresh_url = item.asset.download_url(version)
+                    if fresh_url:
+                        url = fresh_url
+                        continue
+                if hasattr(response, "raise_for_status"):
+                    response.raise_for_status()
+                break
+            except Exception as e:
+                if attempt < 2:
+                    logger.warning("Download connection attempt %d failed for %s (%s); retrying...", attempt + 1, item.filename, e)
+                    if hasattr(item.asset, "_refresh_from_library"):
+                        try:
+                            item.asset._refresh_from_library()
+                        except Exception:
+                            pass
+                    item.asset._resources = None
+                    fresh_url = item.asset.download_url(version)
+                    if fresh_url:
+                        url = fresh_url
+                    time.sleep(0.1)
                     continue
-            break
+                raise
 
         try:
             if hasattr(response, "raise_for_status"):
@@ -657,7 +850,13 @@ class ICloudZeroStorageUploader:
         )
 
         try:
-            logger.info("Streaming %s (%s) from iCloud...", item.filename, _format_size(item.size))
+            download_version = "original"
+            if self.upload_mode == "preview" and not item.is_video and item.extension == "DNG":
+                if hasattr(item.asset, "versions") and "medium" in item.asset.versions:
+                    download_version = "medium"
+
+            setattr(item, "_download_version", download_version)
+            logger.info("Streaming %s (%s) from iCloud [%s]...", item.filename, _format_size(item.size), download_version)
             source_sha256 = await asyncio.to_thread(
                 stream_icloud_asset_to_file,
                 item,
@@ -670,18 +869,30 @@ class ICloudZeroStorageUploader:
             _check_cancel(cancel)
 
             converted = False
-            if self.upload_mode == "preview":
-                if not item.is_video and item.extension in ("HEIC", "HEIF"):
-                    _emit_progress(
-                        progress_callback,
-                        "converting",
-                        filename=item.filename,
-                    )
+            if self.upload_mode == "preview" and not item.is_video:
+                _emit_progress(
+                    progress_callback,
+                    "converting",
+                    filename=item.filename,
+                )
+                if item.extension in ("HEIC", "HEIF"):
                     preview_converted_path = await asyncio.to_thread(
                         _convert_heic_to_jpeg, transient_path, self.staging_dir
                     )
+                    preview_converted_path = await asyncio.to_thread(
+                        _auto_orient_preview_image, preview_converted_path
+                    )
                     upload_target = preview_converted_path
                     converted = True
+                else:
+                    preview_converted_path = await asyncio.to_thread(
+                        _prepare_photo_preview, transient_path, self.staging_dir
+                    )
+                    if preview_converted_path != transient_path:
+                        upload_target = preview_converted_path
+                        converted = True
+                    else:
+                        preview_converted_path = None
             _check_cancel(cancel)
 
             final_caption: Optional[str] = None
@@ -753,12 +964,25 @@ class ICloudZeroStorageUploader:
                     progress_callback=telegram_progress,
                 )
             else:
+                attributes = None
+                if item.is_video:
+                    w, h, duration = get_video_display_dimensions_and_duration(upload_target)
+                    logger.info("Video display dimensions for %s: %dx%d (duration: %ds)", item.filename, w, h, duration)
+                    attributes = [
+                        DocumentAttributeVideo(
+                            duration=duration,
+                            w=w,
+                            h=h,
+                            supports_streaming=True,
+                        )
+                    ]
                 msg = await client.client.send_file(
                     "me",
                     upload_target,
                     caption=final_caption,
                     force_document=False,
                     supports_streaming=item.is_video,
+                    attributes=attributes,
                     progress_callback=telegram_progress,
                 )
 

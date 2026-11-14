@@ -14,6 +14,11 @@ from pathlib import Path
 import pytest
 
 from dayvault.events import EventBus
+from dayvault.restore import (
+    RestoreBusyError,
+    RestoreNotFoundError,
+    RestoreUnavailableError,
+)
 from dayvault.settings import SettingsStore
 from dayvault.tracker import UploadTracker
 from dayvault.web_server import (
@@ -158,6 +163,37 @@ class FakeNotifier:
         return {"ok": True, "error": None}
 
 
+class FakeRestoreService:
+    def __init__(self):
+        self.calls = []
+        self.error = None
+
+    async def start(self, upload_id, **kwargs):
+        if self.error is not None:
+            raise self.error
+        self.calls.append(upload_id)
+        return self.snapshot()
+
+    def snapshot(self):
+        return {
+            "active": True,
+            "state": "pending",
+            "restore_id": "restore_test",
+            "upload_id": self.calls[-1] if self.calls else None,
+            "filename": "IMG_0001.HEIC",
+            "stage": "queued",
+            "percent": 0.0,
+            "bytes_transferred": 0,
+            "total_bytes": 100,
+            "destination_path": None,
+            "started_at": "2026-11-14T10:00:00+00:00",
+            "completed_at": None,
+            "last_error": None,
+            "integrity_match": None,
+            "verified": None,
+        }
+
+
 @pytest.fixture
 def web_env(tmp_path):
     tracker = UploadTracker(db_path=tmp_path / "dayvault.db")
@@ -183,7 +219,7 @@ def web_env(tmp_path):
         staging_dir=tmp_path / "staging",
         loop=loop,
         static_dir=Path(__file__).resolve().parents[1] / "dayvault" / "static",
-        version="0.2.0-test",
+        version="0.3.0-test",
     )
     (tmp_path / "staging").mkdir()
     server = WebServer(
@@ -239,7 +275,7 @@ def test_health_and_security_headers(web_env):
     response, payload, headers = http_request(web_env["port"], "GET", "/api/health")
     assert response.status == 200
     assert payload["ok"] is True
-    assert payload["version"] == "0.2.0-test"
+    assert payload["version"] == "0.3.0-test"
     assert "default-src 'self'" in headers["Content-Security-Policy"]
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert headers["X-Frame-Options"] == "DENY"
@@ -327,6 +363,202 @@ def test_upload_detail_and_missing(web_env):
 
     response, payload, _ = http_request(web_env["port"], "GET", "/api/uploads/not-a-number")
     assert response.status == 404
+
+
+def test_upload_detail_includes_restore_history(web_env):
+    tracker = web_env["tracker"]
+    row_id = tracker.record_upload(
+        uuid="detail-restore",
+        original_filename="IMG_restore.HEIC",
+        media_type="photo",
+        format="HEIC",
+        capture_date=None,
+        original_filesize=500,
+        source_sha256="a" * 64,
+        status="verified",
+        telegram_message_id=4321,
+    )
+    tracker.create_restore(
+        "restore_detail",
+        upload_id=row_id,
+        uuid="detail-restore",
+        filename="IMG_restore.HEIC",
+        destination_path="/tmp/IMG_restore.HEIC",
+        expected_sha256="a" * 64,
+        verify_required=True,
+        started_at="2026-11-14T10:00:00+00:00",
+    )
+    tracker.finish_restore(
+        "restore_detail",
+        "completed",
+        actual_sha256="a" * 64,
+        bytes_transferred=500,
+        integrity_match=True,
+    )
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", f"/api/uploads/{row_id}"
+    )
+    assert response.status == 200
+    assert len(payload["restores"]) == 1
+    assert payload["restores"][0]["id"] == "restore_detail"
+    assert payload["restores"][0]["status"] == "completed"
+    assert payload["restores"][0]["integrity_match"] == 1
+
+
+def test_restore_ledger_endpoints(web_env):
+    tracker = web_env["tracker"]
+    for index in range(3):
+        tracker.create_restore(
+            f"restore_{index}",
+            upload_id=1,
+            uuid=f"u-{index}",
+            filename=f"IMG_{index}.JPG",
+            destination_path=f"/tmp/IMG_{index}.JPG",
+            started_at=f"2026-11-14T10:0{index}:00+00:00",
+        )
+    tracker.finish_restore(
+        "restore_2",
+        "completed",
+        actual_sha256="b" * 64,
+        bytes_transferred=1234,
+        integrity_match=True,
+    )
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores?limit=2&page=1"
+    )
+    assert response.status == 200
+    assert payload["ok"] is True
+    assert payload["total"] == 3
+    assert payload["pages"] == 2
+    assert len(payload["items"]) == 2
+    assert payload["items"][0]["id"] == "restore_2"
+    assert payload["items"][0]["bytes_transferred"] == 1234
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores?limit=2&page=2"
+    )
+    assert response.status == 200
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["id"] == "restore_0"
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores/restore_2"
+    )
+    assert response.status == 200
+    assert payload["restore"]["status"] == "completed"
+    assert payload["restore"]["integrity_match"] == 1
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores/missing"
+    )
+    assert response.status == 404
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores?page=not-a-number"
+    )
+    assert response.status == 400
+
+
+def test_restore_api_sanitizes_ledger_output(web_env):
+    tracker = web_env["tracker"]
+    tracker.create_restore(
+        "restore_unsafe",
+        upload_id=1,
+        uuid="u-unsafe",
+        filename="bad\nname.jpg",
+        destination_path="/tmp/x",
+        expected_sha256="a" * 200,
+        started_at="2026-11-14T10:00:00+00:00",
+    )
+    tracker.finish_restore(
+        "restore_unsafe",
+        "failed",
+        error="token=super-secret failed\nline",
+        notes="n" * 600,
+    )
+
+    response, payload, _ = http_request(
+        web_env["port"], "GET", "/api/restores/restore_unsafe"
+    )
+    assert response.status == 200
+    item = payload["restore"]
+    assert "\n" not in item["filename"]
+    assert len(item["expected_sha256"]) == 128
+    assert "\n" not in item["error"]
+    assert "super-secret" not in item["error"]
+    assert len(item["notes"]) <= 500
+
+
+def test_restore_start_endpoint(web_env):
+    tracker = web_env["tracker"]
+    row_id = tracker.record_upload(
+        uuid="restorable",
+        original_filename="IMG_restorable.HEIC",
+        media_type="photo",
+        format="HEIC",
+        capture_date=None,
+        original_filesize=100,
+        source_sha256="c" * 64,
+        status="verified",
+        telegram_message_id=9876,
+    )
+    fake = FakeRestoreService()
+    web_env["app"].restore = fake
+
+    response, payload, _ = http_request(
+        web_env["port"], "POST", f"/api/uploads/{row_id}/restore"
+    )
+    assert response.status == 202
+    assert payload["ok"] is True
+    assert payload["restore"]["state"] == "pending"
+    assert fake.calls == [row_id]
+
+    fake.error = RestoreNotFoundError("Backup not found.")
+    response, payload, _ = http_request(
+        web_env["port"], "POST", "/api/uploads/99999/restore"
+    )
+    assert response.status == 404
+
+    fake.error = RestoreUnavailableError(
+        "Only successfully uploaded backups can be restored."
+    )
+    response, payload, _ = http_request(
+        web_env["port"], "POST", f"/api/uploads/{row_id}/restore"
+    )
+    assert response.status == 409
+    assert "successfully uploaded" in payload["error"]
+
+    fake.error = RestoreBusyError("A restore is already running.")
+    response, payload, _ = http_request(
+        web_env["port"], "POST", f"/api/uploads/{row_id}/restore"
+    )
+    assert response.status == 409
+    assert "already running" in payload["error"]
+
+    fake.error = None
+    for path in (
+        "/api/uploads/not-a-number/restore",
+        "/api/uploads/1/extra/restore",
+        "/api/uploads//restore",
+    ):
+        response, payload, _ = http_request(web_env["port"], "POST", path)
+        assert response.status == 404
+
+
+def test_restore_start_unavailable_without_service(web_env):
+    response, payload, _ = http_request(
+        web_env["port"], "POST", "/api/uploads/1/restore"
+    )
+    assert response.status == 503
+
+
+def test_status_includes_restore_snapshot(web_env):
+    web_env["app"].restore = FakeRestoreService()
+    response, payload, _ = http_request(web_env["port"], "GET", "/api/status")
+    assert response.status == 200
+    assert payload["restore"]["state"] == "pending"
 
 
 def test_settings_get_and_update(web_env):
@@ -498,11 +730,24 @@ def test_sse_streams_published_events(web_env):
     response = connection.getresponse()
     assert response.status == 200
     assert "text/event-stream" in response.getheader("Content-Type")
-    sock.settimeout(3)
+    sock.settimeout(5)
+
+    # The handler subscribes before emitting the retry directive, so waiting for
+    # it guarantees the live subscription exists before we publish.
+    deadline = time.time() + 5
+    saw_retry = False
+    while time.time() < deadline:
+        line = response.fp.readline()
+        if not line:
+            break
+        if line.decode("utf-8", errors="replace").strip().startswith("retry:"):
+            saw_retry = True
+            break
+    assert saw_retry
 
     web_env["events"].publish("sync_test", {"message": "hello"})
     data_line = None
-    deadline = time.time() + 3
+    deadline = time.time() + 5
     while time.time() < deadline:
         line = response.fp.readline()
         if not line:

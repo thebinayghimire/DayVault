@@ -260,3 +260,23 @@ async def test_batch_upload_session_album(tmp_path):
         assert len(tracker.get_all_uploads(status="verified_preview")) == 5
 
     tracker.close()
+
+
+def test_video_display_dimensions_orientation(tmp_path):
+    from dayvault.uploader import get_video_display_dimensions_and_duration
+
+    # Test fallback on non-existent / empty file
+    empty_file = tmp_path / "empty.mov"
+    empty_file.write_bytes(b"")
+    w, h, duration = get_video_display_dimensions_and_duration(empty_file)
+    assert w == 1920
+    assert h == 1080
+    assert duration >= 1
+
+    # Test sample video if exists
+    sample_video = Path.home() / ".dayvault" / "export_test" / "sample_video.mp4"
+    if sample_video.exists():
+        w, h, duration = get_video_display_dimensions_and_duration(sample_video)
+        assert w == 320
+        assert h == 240
+        assert duration >= 1

@@ -209,6 +209,15 @@ class DayVaultEngine:
         logger.info("Telegram ready for synchronization.")
         return {"connected": True, "account": self._account}
 
+    async def require_telegram(self) -> DayVaultTelegramClient:
+        """Ensure the shared Telegram client is connected and return it."""
+        await self.ensure_telegram()
+        with self._lock:
+            telegram = self._telegram
+        if telegram is None:  # pragma: no cover - defensive
+            raise TelegramAuthRequired(TELEGRAM_AUTH_MESSAGE)
+        return telegram
+
     async def ensure_icloud(self) -> Dict[str, Any]:
         with self._lock:
             icloud = self._icloud
@@ -257,6 +266,33 @@ class DayVaultEngine:
         try:
             items = await asyncio.to_thread(
                 icloud.discover_media, media_type=media_type, limit=None
+            )
+        except Exception as exc:
+            message = sanitize_error(exc, 240)
+            lowered = message.lower()
+            if "auth" in lowered or "2fa" in lowered or "session" in lowered:
+                raise ICloudReauthRequired(ICLOUD_REAUTH_MESSAGE) from exc
+            raise SyncError(f"iCloud discovery failed: {message}") from exc
+        return items
+
+    async def discover_new_media(
+        self, tracker: UploadTracker, media_type: str, limit: Optional[int] = None
+    ) -> List[ICloudMediaItem]:
+        with self._lock:
+            icloud = self._icloud
+        if icloud is None:
+            await self.ensure_icloud()
+            with self._lock:
+                icloud = self._icloud
+        if icloud is None:  # pragma: no cover - defensive
+            raise ICloudReauthRequired(ICLOUD_REAUTH_MESSAGE)
+
+        try:
+            items = await asyncio.to_thread(
+                icloud.discover_new_media,
+                tracker=tracker,
+                media_type=media_type,
+                limit=limit,
             )
         except Exception as exc:
             message = sanitize_error(exc, 240)
@@ -633,7 +669,12 @@ class SyncCoordinator:
                     "sync_preflight",
                     {"step": "inventory", "message": "Scanning iCloud Photos…"},
                 )
-                inventory = await self.engine.discover_media(media_type)
+                if (trigger == "realtime" or settings.get("schedule") == "realtime") and hasattr(self.engine, "discover_new_media"):
+                    inventory = await self.engine.discover_new_media(
+                        self.tracker, media_type, limit=max_items if max_items > 0 else 50
+                    )
+                else:
+                    inventory = await self.engine.discover_media(media_type)
                 inventory = [item for item in inventory if getattr(item, "id", None)]
                 inventory.sort(key=_created_sort_key, reverse=True)
                 discovered = len(inventory)

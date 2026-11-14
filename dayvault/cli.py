@@ -6,11 +6,14 @@ Command line interface for DayVault Telegram secure configuration.
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import signal
 import sys
 from pathlib import Path
+
+from telethon.errors import FloodWaitError
 
 from dayvault.auth import run_setup_and_auth, verify_connection
 from dayvault.client import DayVaultTelegramClient, MediaUploadBlockedError
@@ -250,7 +253,19 @@ def cmd_icloud_discover(args):
     mgr = ICloudPhotosManager()
     try:
         mgr.authenticate(interactive=True)
-        items = mgr.discover_media(media_type=args.type, limit=args.limit)
+        after_date = None
+        if getattr(args, "after", None):
+            try:
+                after_date = datetime.strptime(args.after, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                try:
+                    after_date = datetime.fromisoformat(args.after)
+                    if after_date.tzinfo is None:
+                        after_date = after_date.replace(tzinfo=timezone.utc)
+                except Exception:
+                    print("Invalid --after date format. Please use YYYY-MM-DD.", file=sys.stderr)
+                    sys.exit(1)
+        items = mgr.discover_media(media_type=args.type, limit=args.limit, after_date=after_date)
         print("=" * 65)
         print(f" iCloud Photos Discovery (Found {len(items)} items) ")
         print("=" * 65)
@@ -273,10 +288,24 @@ def cmd_icloud_stream(args):
         mgr = ICloudPhotosManager()
         mgr.authenticate(interactive=True)
         limit = None if getattr(args, "all", False) else args.limit
+        after_date = None
+        if getattr(args, "after", None):
+            try:
+                after_date = datetime.strptime(args.after, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except ValueError:
+                try:
+                    after_date = datetime.fromisoformat(args.after)
+                    if after_date.tzinfo is None:
+                        after_date = after_date.replace(tzinfo=timezone.utc)
+                except Exception:
+                    print("Invalid --after date format. Please use YYYY-MM-DD.", file=sys.stderr)
+                    sys.exit(1)
+
         items = mgr.discover_media(
             media_type=args.type,
             limit=limit,
             filename_filter=getattr(args, "filename", None),
+            after_date=after_date,
         )
         if not items:
             print("No media items found in iCloud matching criteria.")
@@ -306,26 +335,50 @@ def cmd_icloud_stream(args):
                 print("Aborted by user.")
                 return
 
-        client = DayVaultTelegramClient(allow_media_upload=True)
+        client = DayVaultTelegramClient(allow_media_upload=True, use_memory_session=True)
         await client.connect()
-        try:
-            total_items = len(items)
-            for idx, item in enumerate(items, 1):
+        concurrency = max(1, getattr(args, "concurrency", 3))
+        queue = asyncio.Queue()
+        for idx, item in enumerate(items, 1):
+            queue.put_nowait((idx, item))
+
+        total_items = len(items)
+
+        async def _worker():
+            while True:
                 try:
-                    res = await uploader.stream_and_upload(
-                        item,
-                        client,
-                        include_caption=getattr(args, "include_caption", False),
-                    )
-                    if res.get("status") == "skipped":
-                        print(f"[{idx}/{total_items}] [SKIPPED] {item.filename} (already uploaded)")
-                    else:
-                        print(f"[{idx}/{total_items}] [UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Msg ID: {res['telegram_message_id']}")
-                        print(f"             SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
-                        await asyncio.sleep(1.5)
-                except Exception as err:
-                    print(f"[{idx}/{total_items}] [ERROR] {item.filename}: {err}")
-                    await asyncio.sleep(2.0)
+                    idx, item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                for attempt in range(3):
+                    try:
+                        if not client.client.is_connected():
+                            await client.connect()
+                        res = await uploader.stream_and_upload(
+                            item,
+                            client,
+                            include_caption=getattr(args, "include_caption", False),
+                        )
+                        if res.get("status") == "skipped":
+                            print(f"[{idx}/{total_items}] [SKIPPED] {item.filename} (already uploaded)")
+                        else:
+                            print(f"[{idx}/{total_items}] [UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Msg ID: {res['telegram_message_id']}")
+                            print(f"             SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
+                        await asyncio.sleep(0.05)
+                        break
+                    except FloodWaitError as fwe:
+                        print(f"[{idx}/{total_items}] [RATE-LIMIT] Telegram FloodWait: sleeping {fwe.seconds}s...")
+                        await asyncio.sleep(fwe.seconds + 2)
+                    except Exception as err:
+                        if attempt < 2:
+                            await asyncio.sleep(1.0)
+                            continue
+                        print(f"[{idx}/{total_items}] [ERROR] {item.filename}: {err}")
+                queue.task_done()
+
+        try:
+            workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
+            await asyncio.gather(*workers)
         finally:
             await client.disconnect()
 
@@ -339,11 +392,115 @@ def cmd_icloud_stream(args):
         sys.exit(1)
 
 
+def _resolve_upload_target(tracker, target: str) -> int:
+    """Resolve a numeric ledger ID or asset UUID to a restorable row ID."""
+    from dayvault.tracker import SUCCESS_STATUSES
+
+    try:
+        candidate = int(target)
+    except (TypeError, ValueError):
+        candidate = None
+    if candidate is not None:
+        row = tracker.get_upload(candidate)
+        if row and row.get("status") in SUCCESS_STATUSES and row.get("telegram_message_id"):
+            return int(row["id"])
+    rows = [
+        row
+        for row in tracker.get_uploads_by_uuid(str(target))
+        if row.get("status") in SUCCESS_STATUSES and row.get("telegram_message_id")
+    ]
+    if not rows:
+        raise SystemExit(f"No successful backup found for {target!r}.")
+    return int(rows[-1]["id"])
+
+
+def cmd_restore(args):
+    """Restore one backed-up item from Telegram to a local folder."""
+    from dayvault.coordinator import DayVaultEngine
+    from dayvault.events import EventBus
+    from dayvault.restore import DEFAULT_RESTORE_DIR, RestoreError, RestoreService
+    from dayvault.security import sanitize_text
+    from dayvault.tracker import UploadTracker
+    from dayvault.uploader import STAGING_DIR
+
+    tracker = UploadTracker()
+    engine = DayVaultEngine(tracker=tracker, staging_dir=STAGING_DIR)
+    service = RestoreService(
+        tracker=tracker,
+        engine=engine,
+        events=EventBus(),
+        restore_dir=args.dest or DEFAULT_RESTORE_DIR,
+    )
+
+    async def _run():
+        try:
+            upload_id = _resolve_upload_target(tracker, args.target)
+            return await service.restore_now(upload_id, dest_dir=args.dest)
+        finally:
+            await engine.close()
+
+    try:
+        result = asyncio.run(_run())
+    except RestoreError as exc:
+        print(f"Restore failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print(f"Restore failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print("Restore complete.")
+        print(f"  File:         {result['filename']}")
+        print(f"  Destination:  {sanitize_text(result['destination_path'])}")
+        print(f"  Size:         {_format_size(result['size_bytes'])}")
+        print(f"  SHA-256:      {result['sha256']}")
+        if result.get("preview"):
+            print("  Verification: preview-mode upload (Telegram may recompress)")
+        elif result.get("integrity_match"):
+            print("  Verification: bit-exact match with the original")
+        else:
+            print("  Verification: CHECKSUM MISMATCH — the file was kept for inspection")
+
+    if not result.get("preview") and result.get("integrity_match") is False:
+        sys.exit(2)
+
+
+def cmd_restore_list(args):
+    """Show the local restore ledger."""
+    from dayvault.security import sanitize_text
+    from dayvault.tracker import UploadTracker
+
+    tracker = UploadTracker()
+    try:
+        items, total = tracker.list_restores(page=args.page, limit=args.limit)
+    finally:
+        tracker.close()
+
+    if args.json:
+        print(json.dumps({"total": total, "items": items}, indent=2, sort_keys=True))
+        return
+    if not items:
+        print("No restores recorded yet.")
+        return
+    print(f"{'Status':<10} {'When':<20} {'Size':>9}  File")
+    for item in items:
+        when = (item.get("completed_at") or item.get("started_at") or "")[:19]
+        size = _format_size(int(item.get("bytes_transferred") or 0))
+        print(
+            f"{(item.get('status') or 'pending'):<10} {when:<20} {size:>9}  "
+            f"{sanitize_text(item.get('destination_path'), 200)}"
+        )
+    print(f"\n{total} restore(s) recorded.")
+
+
 def cmd_web(args):
     """Run the local dashboard, scheduler, and background sync coordinator."""
     from dayvault.coordinator import DayVaultEngine, SyncCoordinator
     from dayvault.events import EventBus
     from dayvault.notifications import Notifier
+    from dayvault.restore import DEFAULT_RESTORE_DIR, RestoreService
     from dayvault.scheduler import Scheduler
     from dayvault.settings import SettingsStore
     from dayvault.system_monitor import SystemMonitor
@@ -398,6 +555,14 @@ def cmd_web(args):
         events=events,
         monitor=monitor,
     )
+    restore_service = RestoreService(
+        tracker=tracker,
+        engine=engine,
+        events=events,
+        monitor=monitor,
+        settings=settings_store,
+        restore_dir=DEFAULT_RESTORE_DIR,
+    )
     app = WebApp(
         tracker=tracker,
         settings=settings_store,
@@ -407,6 +572,7 @@ def cmd_web(args):
         monitor=monitor,
         notifier=notifier,
         staging_dir=staging_dir,
+        restore=restore_service,
     )
     web = WebServer(
         app,
@@ -467,6 +633,7 @@ def cmd_web(args):
                     logging.getLogger("dayvault.cli").warning(
                         "Sync session did not stop within the shutdown grace period."
                     )
+            await restore_service.close()
             await engine.close()
             tracker.close()
 
@@ -528,7 +695,7 @@ def cmd_daemon_status(args):
     print(f"  Running:   {'yes' if status.get('running') else 'no'}")
     if status.get("pid"):
         print(f"  PID:       {status['pid']}")
-    if status.get("last_exit_status") is not None:
+    if status.get("last_exit_status") is not None and not status.get("running"):
         print(f"  Last exit: {status['last_exit_status']}")
     print(f"  Plist:     {status.get('plist')}")
     if status.get("error"):
@@ -587,6 +754,7 @@ def main():
     # icloud-discover
     parser_id = subparsers.add_parser("icloud-discover", help="Discover photos and videos directly in iCloud without downloading")
     parser_id.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to discover")
+    parser_id.add_argument("--after", help="Filter media created on or after date (YYYY-MM-DD)")
     parser_id.add_argument("--limit", type=int, default=20, help="Maximum number of items to list (default: 20)")
     parser_id.set_defaults(func=cmd_icloud_discover)
 
@@ -594,13 +762,28 @@ def main():
     parser_is = subparsers.add_parser("icloud-stream", help="Stream media from iCloud to Telegram with 0 MB persistent Mac storage")
     parser_is.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to stream")
     parser_is.add_argument("--filename", help="Target specific filename (e.g. IMG_2255.MOV)")
+    parser_is.add_argument("--after", help="Filter media created on or after date (YYYY-MM-DD)")
     parser_is.add_argument("--limit", type=int, default=1, help="Number of items to stream (default: 1)")
     parser_is.add_argument("--all", action="store_true", help="Stream all available media matching criteria")
     parser_is.add_argument("--mode", choices=["preview", "document"], default="preview", help="Upload mode (default: preview)")
     parser_is.add_argument("--include-caption", action="store_true", help="Include text caption with metadata in Telegram message")
     parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")
+    parser_is.add_argument("-c", "--concurrency", type=int, default=3, help="Number of concurrent streaming workers (default: 3)")
     parser_is.add_argument("-y", "--yes", action="store_true", help="Confirm upload without interactive prompt")
     parser_is.set_defaults(func=cmd_icloud_stream)
+
+    # restore
+    parser_restore = subparsers.add_parser("restore", help="Restore a backed-up item from Telegram")
+    parser_restore.add_argument("target", help="Ledger ID or asset UUID of a successful backup")
+    parser_restore.add_argument("--dest", help="Destination folder (default: ~/Downloads/DayVault Restore)")
+    parser_restore.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser_restore.set_defaults(func=cmd_restore)
+
+    parser_restore_list = subparsers.add_parser("restore-list", help="Show the local restore ledger")
+    parser_restore_list.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
+    parser_restore_list.add_argument("--limit", type=int, default=50, help="Rows per page (default: 50)")
+    parser_restore_list.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser_restore_list.set_defaults(func=cmd_restore_list)
 
     # web dashboard
     parser_web = subparsers.add_parser("web", help="Run the local dashboard, scheduler, and sync service")

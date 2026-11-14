@@ -37,13 +37,27 @@ class Event:
     data: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        res: Dict[str, Any] = {
             "id": self.id,
             "type": self.type,
+            "event_type": self.type,
             "level": self.level,
             "timestamp": self.timestamp,
             "data": self.data,
         }
+        for k, v in self.data.items():
+            if k not in res:
+                res[k] = v
+        if self.type in ("sync_item_uploaded", "sync_item_failed"):
+            res["event_type"] = "file_complete"
+        elif self.type in ("sync_completed", "sync_finished"):
+            res["event_type"] = "session_complete"
+        elif self.type in ("sync_staging_cleanup", "staging_cleanup"):
+            res["event_type"] = "buffer_purged"
+            res["buffer_purged"] = True
+        elif self.type in ("sync_item_progress", "sync_progress"):
+            res["event_type"] = "sync_progress"
+        return res
 
     def to_sse(self) -> str:
         payload = json.dumps(
@@ -184,6 +198,8 @@ class EventBus:
         event_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         limit = max(0, min(int(limit), self.history_size))
+        if limit == 0:
+            return []
         with self._lock:
             items: Iterable[Event] = reversed(self._history)
             result: List[Dict[str, Any]] = []

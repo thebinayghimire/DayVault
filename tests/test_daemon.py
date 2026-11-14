@@ -138,6 +138,39 @@ def test_parse_launchctl_status():
     assert parsed["last_exit_status"] == 0
 
 
+def test_parse_launchctl_status_ignores_nested_state_lines():
+    output = """gui/501/com.dayvault.web = {
+\tactive count = 3
+\tpath = /Users/x/Library/LaunchAgents/com.dayvault.web.plist
+\ttype = LaunchAgent
+\tstate = running
+
+\tprogram = /usr/bin/python3
+\targuments = {
+\t\t/usr/bin/python3
+\t\t-m
+\t\tdayvault
+\t}
+
+\tpid = 7498
+\tlast exit code = 1
+\tresource coalition = {
+\t\tstate = active
+\t}
+\tjetsam coalition = {
+\t\tstate = active
+\t}
+\tjob state = running
+}
+"""
+    parsed = parse_launchctl_status(output)
+    assert parsed["loaded"] is True
+    assert parsed["running"] is True
+    assert parsed["state"] == "running"
+    assert parsed["pid"] == 7498
+    assert parsed["last_exit_status"] == 1
+
+
 def test_agent_status_loaded(tmp_path):
     runner = RecordingRunner(stdout="state = running\npid = 99\n")
     status = agent_status(plist_path=tmp_path / "agent.plist", runner=runner)

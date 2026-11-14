@@ -17,18 +17,49 @@ env/
 venv/
 ENV/
 
-# Secrets and environment variables
+# Secrets, tokens and environment variables
 .env
+.env.*
 *.key
 *.pem
+*.token
 credentials.json
+writing-block.md
+
+# Local databases and SQLite files
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
 
 # Logs
 *.log
+logs/
 
-# OS artifacts
+# macOS, LaunchAgents, and OS artifacts
 .DS_Store
 Thumbs.db
+*.plist
+*.lock
+
+# Temporary scratch files
+testcss.css
+testhtml.html
+testjs.js
+
+# IDEs and editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # Build / packaging
 dist/
