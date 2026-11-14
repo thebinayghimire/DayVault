@@ -1,0 +1,81 @@
+/* ==========================================================================
+   DAYVAULT MOTION TOKENS
+   One vocabulary for every transition, reveal, spring and press in the OS.
+   Loaded after style.css so these become the canonical motion values.
+   ========================================================================== */
+
+:root {
+  /* 1. Motion Intensity -----------------------------------------------------
+     Runtime switches set --motion-time-scale / --motion-intensity on <html>.
+     Full = 1 / 1 · Reduced = .75 / .35 · Off = .001 / 0                    */
+  --motion-intensity: 1;
+  --motion-time-scale: 1;
+
+  /* 2. Durations ------------------------------------------------------------
+     Updated aliases at the bottom feed the original design-system names.  */
+  --motion-duration-instant: 90ms;
+  --motion-duration-fast: 150ms;
+  --motion-duration-base: 240ms;
+  --motion-duration-medium: 380ms;
+  --motion-duration-slow: 560ms;
+  --motion-duration-enter: 720ms;
+  --motion-duration-exit: 220ms;
+
+  /* 3. Easing Curves -------------------------------------------------------- */
+  --motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --motion-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --motion-ease-spring-soft: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --motion-ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --motion-ease-linear: linear;
+
+  /* 4. Reveal Choreography -------------------------------------------------- */
+  --motion-reveal-distance: 18px;
+  --motion-reveal-distance-sm: 8px;
+  --motion-reveal-scale: 0.988;
+  --motion-stagger: 72ms;
+  --motion-stagger-fast: 42ms;
+  --motion-stagger-slow: 110ms;
+
+  /* 5. Physical Feedback ---------------------------------------------------- */
+  --motion-hover-lift: -2px;
+  --motion-hover-lift-strong: -4px;
+  --motion-hover-scale: 1.012;
+  --motion-press-scale: 0.965;
+  --motion-press-scale-soft: 0.982;
+
+  /* 6. Overlays ------------------------------------------------------------- */
+  --motion-overlay-opacity: 0.68;
+  --motion-overlay-blur: 14px;
+  --motion-overlay-exit-distance: 18px;
+
+  /* 7. Focus, Pointer & Depth ----------------------------------------------- */
+  --motion-focus-ring-width: 2px;
+  --motion-focus-ring-offset: 3px;
+  --motion-focus-ring-alpha: 0.24;
+  --motion-magnetic-distance: 4px;
+  --motion-tilt-max: 1.2deg;
+  --motion-spotlight-size: 260px;
+  --motion-spotlight-alpha: 0.055;
+  --motion-scrollbar-comp: 0px;
+
+  /* 8. Original Design-System Aliases (single source of truth) -------------- */
+  --duration-fast: calc(var(--motion-duration-fast) * var(--motion-time-scale));
+  --duration-normal: calc(var(--motion-duration-base) * var(--motion-time-scale));
+  --duration-smooth: calc(var(--motion-duration-medium) * var(--motion-time-scale));
+  --duration-enter: calc(var(--motion-duration-enter) * var(--motion-time-scale));
+
+  --ease-standard: var(--motion-ease-standard);
+  --ease-enter: var(--motion-ease-enter);
+  --ease-exit: var(--motion-ease-exit);
+  --ease-spring: var(--motion-ease-spring);
+}
+
+/* System accessibility preference is the safe default before JS runs. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-time-scale: 0.001;
+    --motion-intensity: 0.2;
+  }
+}

@@ -202,7 +202,9 @@
    * 4. FORMATTING & MOTION UTILITIES
    */
   const prefersReducedMotion = () =>
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.DayVaultMotion
+      ? window.DayVaultMotion.isReduced()
+      : window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   function formatBytes(bytes) {
     const num = Number(bytes);
@@ -249,11 +251,13 @@
   const activeAnimations = new WeakMap();
 
   function animateValue(el, startVal, endVal, formatter, duration = 380) {
-    if (!el) return;
+    if (!el) return false;
     if (prefersReducedMotion() || document.hidden || startVal === null || startVal === endVal) {
       el.textContent = formatter(endVal);
-      return;
+      return false;
     }
+
+    window.DayVaultMotion?.feedback?.flashMetric(el);
 
     if (activeAnimations.has(el)) {
       cancelAnimationFrame(activeAnimations.get(el));
@@ -279,6 +283,7 @@
     }
 
     activeAnimations.set(el, requestAnimationFrame(tick));
+    return true;
   }
 
   /**
@@ -849,6 +854,7 @@
     });
 
     dom.ledgerTableBody.appendChild(fragment);
+    window.DayVaultMotion?.feedback?.staggerRows(dom.ledgerTableBody);
 
     const startIdx = (state.ledger.page - 1) * DAYVAULT_CONFIG.ledgerPageSize + 1;
     const endIdx = Math.min(state.ledger.totalRecords, startIdx + records.length - 1);
@@ -904,12 +910,26 @@
       dom.detailErrorBox.hidden = true;
     }
 
-    dom.recordDrawerBackdrop.hidden = false;
-    dom.recordDrawer.hidden = false;
-    dom.closeRecordDrawerBtn.focus();
+    const nav = window.DayVaultMotion?.navigation;
+    if (nav) {
+      nav.open(dom.recordDrawer, {
+        backdrop: dom.recordDrawerBackdrop,
+        returnFocus: state.lastFocusedElement,
+        focus: dom.closeRecordDrawerBtn,
+      });
+    } else {
+      dom.recordDrawerBackdrop.hidden = false;
+      dom.recordDrawer.hidden = false;
+      dom.closeRecordDrawerBtn.focus();
+    }
   }
 
   function closeRecordDrawer() {
+    const nav = window.DayVaultMotion?.navigation;
+    if (nav?.isOpen(dom.recordDrawer)) {
+      nav.close(dom.recordDrawer, { returnFocus: state.lastFocusedElement });
+      return;
+    }
     dom.recordDrawerBackdrop.hidden = true;
     dom.recordDrawer.hidden = true;
     if (state.lastFocusedElement) {
@@ -972,17 +992,33 @@
    */
   function openSettingsModal() {
     state.lastFocusedElement = document.activeElement;
-    dom.settingsBackdrop.hidden = false;
-    dom.settingsModal.hidden = false;
     dom.openSettingsBtn.setAttribute('aria-expanded', 'true');
     loadSettingsFromBackend();
-    dom.closeSettingsBtn.focus();
+
+    const nav = window.DayVaultMotion?.navigation;
+    if (nav) {
+      nav.open(dom.settingsModal, {
+        backdrop: dom.settingsBackdrop,
+        returnFocus: state.lastFocusedElement,
+        focus: dom.closeSettingsBtn,
+      });
+    } else {
+      dom.settingsBackdrop.hidden = false;
+      dom.settingsModal.hidden = false;
+      dom.closeSettingsBtn.focus();
+    }
   }
 
   function closeSettingsModal() {
+    dom.openSettingsBtn.setAttribute('aria-expanded', 'false');
+
+    const nav = window.DayVaultMotion?.navigation;
+    if (nav?.isOpen(dom.settingsModal)) {
+      nav.close(dom.settingsModal, { returnFocus: state.lastFocusedElement });
+      return;
+    }
     dom.settingsBackdrop.hidden = true;
     dom.settingsModal.hidden = true;
-    dom.openSettingsBtn.setAttribute('aria-expanded', 'false');
     if (state.lastFocusedElement) {
       state.lastFocusedElement.focus();
     }
@@ -1213,14 +1249,16 @@
   }
 
   function bindEventListeners() {
-    // Sticky header elevation on scroll
-    window.addEventListener(
-      'scroll',
-      () => {
-        dom.header.classList.toggle('is-scrolled', window.scrollY > 8);
-      },
-      { passive: true }
-    );
+    // Sticky header elevation on scroll (motion-scroll owns this when present)
+    if (!window.DayVaultMotion?.scroll?.ownsHeaderScroll) {
+      window.addEventListener(
+        'scroll',
+        () => {
+          dom.header.classList.toggle('is-scrolled', window.scrollY > 8);
+        },
+        { passive: true }
+      );
+    }
 
     // Primary Sync Now Action
     dom.syncNowBtn.addEventListener('click', async () => {
@@ -1402,17 +1440,28 @@
     document.querySelectorAll('.settings-nav__item').forEach((tabBtn) => {
       tabBtn.addEventListener('click', () => {
         const target = tabBtn.dataset.settingsTab;
-        document.querySelectorAll('.settings-nav__item').forEach((b) => {
+        const tabs = Array.from(document.querySelectorAll('.settings-nav__item'));
+        const currentIndex = tabs.findIndex((b) => b.classList.contains('is-active'));
+        const nextIndex = tabs.indexOf(tabBtn);
+        const direction =
+          currentIndex === -1 || nextIndex === currentIndex || nextIndex > currentIndex ? 1 : -1;
+
+        tabs.forEach((b) => {
           const active = b === tabBtn;
           b.classList.toggle('is-active', active);
           b.setAttribute('aria-selected', String(active));
         });
+
+        let activePane = null;
         document.querySelectorAll('.settings-pane').forEach((pane) => {
           const match = pane.dataset.pane === target;
           pane.hidden = !match;
           pane.classList.toggle('is-active', match);
+          if (match) activePane = pane;
         });
-        dom.settingsActiveTabTitle.textContent = tabBtn.textContent.trim();
+
+        dom.settingsActiveTabTitle.textContent = tabBtn.lastElementChild.textContent.trim();
+        window.DayVaultMotion?.navigation?.revealPane(activePane, direction);
       });
     });
 

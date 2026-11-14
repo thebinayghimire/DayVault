@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-motion="full">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -7,12 +7,20 @@
   <meta name="theme-color" content="#090B10" />
   <title>DayVault — Personal iCloud to Telegram Backup Utility</title>
   <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/motion-tokens.css" />
+  <link rel="stylesheet" href="/static/motion-components.css" />
+  <link rel="stylesheet" href="/static/motion-responsive.css" />
 </head>
 <body data-system-state="idle">
   <!-- Ambient OS Lighting Layer (Responds to idle | syncing | paused | error) -->
   <div class="ambient-canvas" aria-hidden="true">
     <div class="ambient-orb ambient-orb--primary"></div>
     <div class="ambient-orb ambient-orb--secondary"></div>
+  </div>
+
+  <!-- Reading Progress Hairline -->
+  <div class="scroll-progress" id="scrollProgress" aria-hidden="true">
+    <span class="scroll-progress__bar" id="scrollProgressBar"></span>
   </div>
 
   <!-- Skip Navigation for Keyboard Accessibility -->
@@ -93,7 +101,7 @@
   <main class="dashboard-shell" id="mainContent">
 
     <!-- 1. HERO SECTION -->
-    <section class="hero-panel reveal-stage" style="--stage-index: 0" aria-labelledby="heroHeading">
+    <section class="hero-panel reveal-stage" data-stage-index="0" aria-labelledby="heroHeading">
       <div class="hero-panel__glow" aria-hidden="true"></div>
       <div class="hero-panel__content">
         <div class="hero-copy">
@@ -102,7 +110,7 @@
             <span class="hero-eyebrow__sep" aria-hidden="true">·</span>
             <span class="hero-eyebrow__meta" id="lastSyncSummary">Awaiting telemetry...</span>
           </div>
-          <h1 class="hero-title" id="heroHeading">Your memories. Always protected.</h1>
+          <h1 class="hero-title" id="heroHeading" data-split="words">Your memories. Always protected.</h1>
           <p class="hero-subtitle">Your personal iCloud library, securely backed up to Telegram.</p>
         </div>
 
@@ -114,6 +122,7 @@
               class="btn-sync-signature"
               id="syncNowBtn"
               data-sync-state="idle"
+              data-magnetic
               aria-live="polite"
             >
               <span class="btn-sync-signature__sheen" aria-hidden="true"></span>
@@ -176,7 +185,7 @@
     </section>
 
     <!-- 2. METRIC CARDS GRID -->
-    <section class="metrics-grid reveal-stage" style="--stage-index: 1" aria-label="Backup Telemetry Metrics">
+    <section class="metrics-grid reveal-stage" data-stage-index="1" aria-label="Backup Telemetry Metrics">
       <!-- Card 1: Storage Avoided -->
       <article class="metric-card" id="metricStorageAvoidedCard" data-loading="true">
         <div class="metric-card__header">
@@ -256,7 +265,7 @@
         <div class="metric-card__footer">
           <span class="metric-card__context" id="metricSuccessRateSub">SHA-256 integrity verified</span>
           <div class="mini-progress-track" aria-hidden="true">
-            <div class="mini-progress-fill" id="metricSuccessRateBar" style="width: 0%"></div>
+            <div class="mini-progress-fill" id="metricSuccessRateBar"></div>
           </div>
         </div>
       </article>
@@ -265,7 +274,7 @@
     <!-- 3. SIGNATURE SYNCHRONIZATION EXPERIENCE PANEL -->
     <section
       class="sync-workstation reveal-stage"
-      style="--stage-index: 2"
+      data-stage-index="2"
       id="syncWorkstation"
       data-sync-active="false"
       aria-labelledby="syncPanelHeading"
@@ -351,7 +360,7 @@
           aria-label="Current file backup progress"
           data-indeterminate="false"
         >
-          <div class="progress-fill" id="syncProgressFill" style="transform: scaleX(0)">
+          <div class="progress-fill" id="syncProgressFill">
             <div class="progress-fill__glow"></div>
           </div>
         </div>
@@ -449,7 +458,7 @@
     </section>
 
     <!-- 4. DUAL WORKSPACE: LIVE ACTIVITY FEED + SYSTEM HEALTH -->
-    <div class="Middle-split-grid reveal-stage" style="--stage-index: 3">
+    <div class="Middle-split-grid reveal-stage" data-stage-index="3">
       <!-- 4A. Live System Activity Feed -->
       <section class="panel-card activity-panel" id="activityPanel" aria-labelledby="activityHeading">
         <div class="panel-card__header">
@@ -628,7 +637,7 @@
     </div>
 
     <!-- 5. THE MEDIA LEDGER -->
-    <section class="panel-card ledger-panel reveal-stage" style="--stage-index: 4" aria-labelledby="ledgerHeading">
+    <section class="panel-card ledger-panel reveal-stage" data-stage-index="4" aria-labelledby="ledgerHeading">
       <div class="ledger-toolbar">
         <div class="ledger-toolbar__left">
           <h2 class="section-title" id="ledgerHeading">Verified Media Ledger</h2>
@@ -852,6 +861,10 @@
             <span class="settings-nav__icon" aria-hidden="true">◉</span>
             <span>Notifications</span>
           </button>
+          <button type="button" role="tab" aria-selected="false" class="settings-nav__item" data-settings-tab="interface">
+            <span class="settings-nav__icon" aria-hidden="true">◐</span>
+            <span>Interface</span>
+          </button>
           <button type="button" role="tab" aria-selected="false" class="settings-nav__item" data-settings-tab="safety">
             <span class="settings-nav__icon" aria-hidden="true">⛨</span>
             <span>Safety &amp; Integrity</span>
@@ -1052,7 +1065,36 @@
             </div>
           </section>
 
-          <!-- Tab 5: Safety & Integrity -->
+          <!-- Tab 5: Interface Motion -->
+          <section class="settings-pane" data-pane="interface" role="tabpanel" hidden>
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <label class="setting-row__label">Motion Intensity</label>
+                <p class="setting-row__desc">Scale interface travel, parallax and spring feedback. DayVault follows macOS Reduce Motion until you choose otherwise.</p>
+              </div>
+              <div
+                class="segmented-pill"
+                id="motionIntensityGroup"
+                role="radiogroup"
+                aria-label="Interface motion intensity"
+                data-active-index="0"
+              >
+                <div class="segmented-pill__indicator" aria-hidden="true"></div>
+                <button type="button" role="radio" aria-checked="true" class="segmented-pill__option is-active" data-motion-intensity="full">Full</button>
+                <button type="button" role="radio" aria-checked="false" class="segmented-pill__option" data-motion-intensity="reduced">Reduced</button>
+                <button type="button" role="radio" aria-checked="false" class="segmented-pill__option" data-motion-intensity="off">Off</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <p class="setting-row__label">Motion Language</p>
+                <p class="setting-row__desc">Motion is applied only to orientation and feedback. Content, routing, telemetry and every control keep their existing behaviour.</p>
+              </div>
+              <span class="health-badge" aria-hidden="true">Native</span>
+            </div>
+          </section>
+
+          <!-- Tab 6: Safety & Integrity -->
           <section class="settings-pane" data-pane="safety" role="tabpanel" hidden>
             <div class="setting-row">
               <div class="setting-row__copy">
@@ -1131,6 +1173,11 @@
   <!-- 8. ACCESSIBLE TOAST NOTIFICATION REGION -->
   <div class="toast-viewport" id="toastViewport" role="region" aria-live="polite" aria-label="System notifications"></div>
 
+  <script src="/static/motion-engine.js" defer></script>
+  <script src="/static/motion-interactions.js" defer></script>
+  <script src="/static/motion-scroll.js" defer></script>
+  <script src="/static/motion-navigation.js" defer></script>
+  <script src="/static/motion-feedback.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>
