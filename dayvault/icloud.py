@@ -188,13 +188,24 @@ class ICloudPhotosManager:
         photos_service = self.api.photos
         items: List[ICloudMediaItem] = []
 
+        if media_type == "videos" and hasattr(photos_service, "albums"):
+            try:
+                album = photos_service.albums.get("Videos")
+                if album is None:
+                    album = photos_service.all
+            except Exception:
+                album = photos_service.all
+        else:
+            album = photos_service.all
+
         count = 0
-        for asset in photos_service.all:
+        for asset in album:
             filename = getattr(asset, "filename", "unknown")
             size = getattr(asset, "size", 0)
             created = getattr(asset, "created", None)
             item_type = getattr(asset, "item_type", "image")
-            is_video = item_type == "movie" or Path(filename).suffix.upper() in (
+            ext = Path(filename).suffix.upper()
+            is_video = media_type == "videos" or item_type == "movie" or ext in (
                 ".MOV", ".MP4", ".M4V", ".AVI"
             )
 

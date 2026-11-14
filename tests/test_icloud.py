@@ -117,6 +117,7 @@ def test_icloud_discover_media(tmp_path):
     mock_service.requires_2fa = False
     mock_service.requires_2sa = False
     mock_service.photos.all = [photo_asset, video_asset]
+    mock_service.photos.albums.get.side_effect = lambda k: [video_asset] if k == "Videos" else None
     mgr.api = mock_service
 
     # Discover all
