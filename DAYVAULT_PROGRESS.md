@@ -1,9 +1,9 @@
 # DayVault — Project Conservation & Session Handoff
 
-**Last Updated:** 2026-11-11  
+**Last Updated:** 2026-11-14  
 **Workspace:** `/Users/user/Documents/Projects/DayVault`  
 **Git Branch:** `main`  
-**Test Suite:** `19/19` passing (`.venv/bin/pytest tests/ -v`)
+**Test Suite:** `29/29` passing (`.venv/bin/pytest tests/ -v`)
 
 ---
 
@@ -16,8 +16,8 @@
 | **Phase 2: Single Photo Upload (`document` mode)** | **Complete** | `IMG_1633.HEIC` uploaded & verified bit-for-bit (`Msg ID: 10915`). |
 | **Phase 2: Single Photo Upload (`preview` mode)** | **Complete** | `IMG_1633.HEIC` converted via `sips` & uploaded as inline photo preview (`Msg ID: 10916`). |
 | **Phase 2: Multi-Photo Album Upload (`preview`)** | **Complete** | 5 photos uploaded together in one grouped album (`Msg IDs: 10917–10921`, `grouped_id: 14355294675181509`). |
-| **Phase 2: Real iPhone Video Test** | **Pending** | Blocked: `0` videos exist on this Mac because iCloud Photos (`CPL`) was turned off on `2026-10-27`. |
-| **Production CLI (`sync` / `cleanup`) & Scheduling** | **Not Started** | Intentionally deferred; auto-scheduling and auto-deletion remain **DISABLED**. |
+| **Direct iCloud-to-Telegram Pipeline (Zero Mac Storage)** | **Complete** | Implemented `dayvault.icloud` with `pyicloud`: streams 1 asset at a time from iCloud, uploads to Telegram, and immediately deletes transient file. **0 MB permanent Mac storage.** |
+| **Production CLI (`sync` / `cleanup`) & Scheduling** | **Not Started** | Intentionally deferred; auto-scheduling and remote auto-deletion remain **DISABLED**. |
 
 ---
 
@@ -36,16 +36,18 @@
   - `UploadSession`: supports `upload_mode="preview"` (default; uses `force_document=False`, converts `.HEIC` copies via macOS `sips` to `.jpg`) and `upload_mode="document"` (`force_document=True`, bit-exact).
   - `BatchUploadSession`: grouped album uploads (`<= 10` items via `SendMultiMediaRequest`) using `UploadSession` per item.
 - [`dayvault/upload_flow.py`](file:///Users/user/Documents/Projects/DayVault/dayvault/upload_flow.py) — `list_recent_photos()` and `run_single_upload_test()` helper workflow.
-- [`dayvault/cli.py`](file:///Users/user/Documents/Projects/DayVault/dayvault/cli.py) — CLI entrypoint `dayvault` with subcommands: `auth`, `test`, `audit`, `set-credentials`, `status`, `clear-credentials`, `photos-discover`, `photos-export-test`.
+- [`dayvault/icloud.py`](file:///Users/user/Documents/Projects/DayVault/dayvault/icloud.py) — Direct iCloud Photos integration (`ICloudPhotosManager`, `ICloudZeroStorageUploader`). Streams media directly from iCloud to Telegram Saved Messages, verifying SHA-256 and immediately wiping local transient files to ensure **0 MB permanent Mac storage**.
+- [`dayvault/cli.py`](file:///Users/user/Documents/Projects/DayVault/dayvault/cli.py) — CLI entrypoint `dayvault` with subcommands: `auth`, `test`, `audit`, `set-credentials`, `status`, `clear-credentials`, `photos-discover`, `photos-export-test`, `icloud-auth`, `icloud-discover`, `icloud-stream`.
 
 ### Automated Tests (`tests/`)
-All 19 tests use mocks for Keychain/network operations so real Keychain credentials are never modified or wiped:
+All 29 tests use mocks for Keychain/network operations so real Keychain credentials are never modified or wiped:
 - [`tests/test_auth_flow.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_auth_flow.py) (2 tests)
 - [`tests/test_client_security.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_client_security.py) (2 tests)
-- [`tests/test_keychain.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_keychain.py) (5 tests — mocked keyring backend)
+- [`tests/test_keychain.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_keychain.py) (6 tests — mocked keyring backend for Telegram and Apple ID)
 - [`tests/test_photos_discovery.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_photos_discovery.py) (4 tests)
 - [`tests/test_session_manager.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_session_manager.py) (2 tests)
-- [`tests/test_uploader_and_tracker.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_uploader_and_tracker.py) (4 tests — tracker migration, single preview upload/verify, 5-item grouped album upload/verify)
+- [`tests/test_uploader_and_tracker.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_uploader_and_tracker.py) (4 tests)
+- [`tests/test_icloud.py`](file:///Users/user/Documents/Projects/DayVault/tests/test_icloud.py) (9 tests — auth 2FA, discovery filtering, streaming, zero-storage guaranteed cleanup on success and failure)
 
 ### Environment Dependencies
 Configured in [`pyproject.toml`](file:///Users/user/Documents/Projects/DayVault/pyproject.toml) and [`requirements.txt`](file:///Users/user/Documents/Projects/DayVault/requirements.txt), installed in `.venv/` (Python 3.15.2):

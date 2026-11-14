@@ -163,6 +163,24 @@ class UploadTracker:
         )
         self.conn.commit()
 
+    def is_uploaded(self, uuid: Optional[str] = None, source_sha256: Optional[str] = None) -> bool:
+        """Check if an asset has already been successfully uploaded to Telegram."""
+        if uuid:
+            row = self.conn.execute(
+                "SELECT id FROM uploads WHERE uuid = ? AND status IN ('uploaded', 'verified', 'verified_preview')",
+                (uuid,),
+            ).fetchone()
+            if row:
+                return True
+        if source_sha256:
+            row = self.conn.execute(
+                "SELECT id FROM uploads WHERE source_sha256 = ? AND status IN ('uploaded', 'verified', 'verified_preview')",
+                (source_sha256,),
+            ).fetchone()
+            if row:
+                return True
+        return False
+
     def get_upload(self, row_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a single upload record by row ID."""
         row = self.conn.execute("SELECT * FROM uploads WHERE id = ?", (row_id,)).fetchone()

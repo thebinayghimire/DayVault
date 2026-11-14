@@ -25,6 +25,8 @@ KEYCHAIN_SERVICE = "DayVault"
 ACCOUNT_API_ID = "telegram_api_id"
 ACCOUNT_API_HASH = "telegram_api_hash"
 ACCOUNT_PHONE = "telegram_phone"
+ACCOUNT_APPLE_ID = "apple_id"
+ACCOUNT_APPLE_PASSWORD = "apple_password"
 
 
 class KeychainError(Exception):
@@ -183,3 +185,110 @@ def get_telegram_credentials(prompt_if_missing: bool = True) -> Tuple[int, str]:
         )
 
     return prompt_credentials_privately()
+
+
+def get_stored_apple_id() -> Optional[str]:
+    """Retrieve the Apple ID (email) from macOS Keychain."""
+    try:
+        val = keyring.get_password(KEYCHAIN_SERVICE, ACCOUNT_APPLE_ID)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+        return None
+    except Exception as e:
+        logger.debug("Failed to retrieve Apple ID from Keychain: %s", type(e).__name__)
+        return None
+
+
+def get_stored_apple_password() -> Optional[str]:
+    """Retrieve the Apple ID password from macOS Keychain."""
+    try:
+        val = keyring.get_password(KEYCHAIN_SERVICE, ACCOUNT_APPLE_PASSWORD)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+        return None
+    except Exception as e:
+        logger.debug("Failed to retrieve Apple password from Keychain: %s", type(e).__name__)
+        return None
+
+
+def store_apple_credentials(apple_id: str, password: str) -> None:
+    """Store Apple ID credentials in macOS Keychain under service 'DayVault'."""
+    apple_id_clean = str(apple_id).strip()
+    pwd_clean = str(password).strip()
+
+    if not apple_id_clean:
+        raise ValueError("apple_id cannot be empty.")
+    if not pwd_clean:
+        raise ValueError("password cannot be empty.")
+
+    try:
+        keyring.set_password(KEYCHAIN_SERVICE, ACCOUNT_APPLE_ID, apple_id_clean)
+        keyring.set_password(KEYCHAIN_SERVICE, ACCOUNT_APPLE_PASSWORD, pwd_clean)
+    except Exception as e:
+        raise KeychainError(f"Failed to store Apple credentials in macOS Keychain: {e}") from e
+
+
+def clear_apple_credentials() -> None:
+    """Clear Apple ID credentials from macOS Keychain."""
+    for account in (ACCOUNT_APPLE_ID, ACCOUNT_APPLE_PASSWORD):
+        try:
+            keyring.delete_password(KEYCHAIN_SERVICE, account)
+        except Exception:
+            pass
+
+
+def prompt_apple_credentials_privately(default_apple_id: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Prompt user interactively for Apple ID and password without echoing secrets.
+    """
+    print("\n--- DayVault: Apple ID Credentials Setup ---", file=sys.stderr)
+    print("Credentials will be securely stored in macOS Keychain under service 'DayVault'.\n", file=sys.stderr)
+
+    while True:
+        try:
+            prompt_str = f"Enter Apple ID (email) [{default_apple_id}]: " if default_apple_id else "Enter Apple ID (email): "
+            raw_id = input(prompt_str).strip()
+            if not raw_id and default_apple_id:
+                raw_id = default_apple_id
+            if not raw_id or "@" not in raw_id:
+                print("Valid email address required. Please try again.", file=sys.stderr)
+                continue
+            apple_id = raw_id
+            break
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup aborted by user.", file=sys.stderr)
+            raise SystemExit(1)
+
+    while True:
+        try:
+            raw_pwd = getpass.getpass("Enter Apple ID Password: ").strip()
+            if not raw_pwd:
+                print("Password cannot be empty. Please try again.", file=sys.stderr)
+                continue
+            password = raw_pwd
+            break
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup aborted by user.", file=sys.stderr)
+            raise SystemExit(1)
+
+    store_apple_credentials(apple_id, password)
+    print("Apple ID credentials successfully saved to macOS Keychain (Service: DayVault).\n", file=sys.stderr)
+    return apple_id, password
+
+
+def get_apple_credentials(prompt_if_missing: bool = True, default_apple_id: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Retrieve Apple ID credentials from macOS Keychain.
+    If missing and prompt_if_missing is True, securely prompts user.
+    """
+    apple_id = get_stored_apple_id()
+    password = get_stored_apple_password()
+
+    if apple_id and password:
+        return apple_id, password
+
+    if not prompt_if_missing:
+        raise KeychainError("Apple ID credentials not found in macOS Keychain.")
+
+    return prompt_apple_credentials_privately(default_apple_id=default_apple_id)
+

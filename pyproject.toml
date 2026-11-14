@@ -14,6 +14,7 @@ dependencies = [
     "osxphotos>=0.70.0",
     "pillow>=10.0.0",
     "hachoir>=3.2.0",
+    "pyicloud>=2026.11.0",
 ]
 
 [project.scripts]

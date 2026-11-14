@@ -25,6 +25,11 @@ from dayvault.sample_media import (
     run_discovery_and_export_test,
     generate_sample_mp4_video,
 )
+from dayvault.icloud import (
+    ICloudMediaItem,
+    ICloudPhotosManager,
+    ICloudZeroStorageUploader,
+)
 
 __version__ = "0.1.0"
 __all__ = [

@@ -94,3 +94,40 @@ def test_prompt_credentials_privately_mock():
         api_id, api_hash = get_telegram_credentials(prompt_if_missing=True)
         assert api_id == 12345678
         assert api_hash == "abcdef0123456789abcdef0123456789"
+
+
+def test_store_and_retrieve_apple_credentials():
+    """Test store/retrieve/clear of Apple ID credentials using mock keyring."""
+    fake_store = {}
+
+    def mock_set(service, account, password):
+        fake_store[(service, account)] = password
+
+    def mock_get(service, account):
+        return fake_store.get((service, account))
+
+    def mock_delete(service, account):
+        fake_store.pop((service, account), None)
+
+    with patch("dayvault.keychain.keyring.set_password", side_effect=mock_set), \
+         patch("dayvault.keychain.keyring.get_password", side_effect=mock_get), \
+         patch("dayvault.keychain.keyring.delete_password", side_effect=mock_delete):
+
+        from dayvault.keychain import (
+            store_apple_credentials,
+            get_stored_apple_id,
+            get_stored_apple_password,
+            clear_apple_credentials,
+        )
+
+        test_apple_id = "testuser@icloud.com"
+        test_password = "supersecretapplepassword"
+
+        store_apple_credentials(test_apple_id, test_password)
+        assert get_stored_apple_id() == test_apple_id
+        assert get_stored_apple_password() == test_password
+
+        clear_apple_credentials()
+        assert get_stored_apple_id() is None
+        assert get_stored_apple_password() is None
+

@@ -21,6 +21,11 @@ from dayvault.keychain import (
 from dayvault.photos import ApplePhotosManager
 from dayvault.sample_media import run_discovery_and_export_test
 from dayvault.session_manager import audit_session_permissions, enforce_session_permissions
+from dayvault.icloud import (
+    ICloudPhotosManager,
+    ICloudZeroStorageUploader,
+    _format_size,
+)
 
 
 def cmd_auth(args):
@@ -208,6 +213,100 @@ def cmd_photos_export_test(args):
         sys.exit(1)
 
 
+def cmd_icloud_auth(args):
+    """Authenticate with Apple iCloud Photos and store session securely."""
+    mgr = ICloudPhotosManager(apple_id=args.apple_id)
+    try:
+        mgr.authenticate(interactive=True)
+        print("\niCloud authentication and 2FA verified successfully!")
+        print(f"Session saved securely with 0700 permissions in {mgr.session_dir}.")
+    except KeyboardInterrupt:
+        print("\nAuthentication aborted by user.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"\niCloud Authentication Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_icloud_discover(args):
+    """Discover media directly from iCloud Photos in the cloud."""
+    mgr = ICloudPhotosManager()
+    try:
+        mgr.authenticate(interactive=True)
+        items = mgr.discover_media(media_type=args.type, limit=args.limit)
+        print("=" * 65)
+        print(f" iCloud Photos Discovery (Found {len(items)} items) ")
+        print("=" * 65)
+        for i, item in enumerate(items, 1):
+            created_str = item.created.strftime("%Y-%m-%d %H:%M") if item.created else "Unknown date"
+            type_tag = "[VIDEO]" if item.is_video else "[PHOTO]"
+            print(f" {i:3d}. {type_tag:7s} {item.filename:25s} | {_format_size(item.size):>9s} | {created_str} | ID: {item.id[:12]}...")
+        print("=" * 65)
+    except KeyboardInterrupt:
+        print("\nDiscovery aborted by user.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"iCloud Discovery Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_icloud_stream(args):
+    """Stream media directly from iCloud to Telegram with zero Mac storage."""
+    async def _run():
+        mgr = ICloudPhotosManager()
+        mgr.authenticate(interactive=True)
+        items = mgr.discover_media(media_type=args.type, limit=args.limit)
+        if not items:
+            print("No media items found in iCloud matching criteria.")
+            return
+
+        uploader = ICloudZeroStorageUploader(upload_mode=args.mode)
+
+        if args.dry_run:
+            print("=" * 65)
+            print(f" DRY-RUN PREVIEW: {len(items)} items ready for Zero-Storage Upload ")
+            print("=" * 65)
+            for item in items:
+                preview = uploader.preview_item(item)
+                print(f"• {preview['media_type'].upper()}: {preview['filename']} ({preview['size_human']}) -> {preview['destination']}")
+                print(f"  Method: {preview['upload_method']}")
+                print(f"  Mac Storage Policy: {preview['mac_storage_policy']}")
+            print("=" * 65)
+            print("No data was uploaded or downloaded (Dry-run mode).")
+            return
+
+        # Explicit confirmation
+        print(f"\nReady to stream {len(items)} item(s) from iCloud to Telegram Saved Messages in {args.mode} mode.")
+        print("Each file will be deleted immediately after Telegram confirms receipt (0 MB permanent Mac storage).")
+        if not args.yes:
+            confirm = input("Proceed with upload? [y/N]: ").strip().lower()
+            if confirm not in ("y", "yes"):
+                print("Aborted by user.")
+                return
+
+        client = DayVaultTelegramClient(allow_media_upload=True)
+        await client.connect()
+        try:
+            for item in items:
+                res = await uploader.stream_and_upload(item, client)
+                if res.get("status") == "skipped":
+                    print(f"[SKIPPED] {item.filename} (already uploaded)")
+                else:
+                    print(f"[UPLOADED] {item.filename} ({_format_size(res['size_bytes'])}) -> Telegram Msg ID: {res['telegram_message_id']}")
+                    print(f"           SHA-256: {res['source_sha256'][:16]}... | Mac Storage Reclaimed: 0 MB left on disk.")
+        finally:
+            await client.disconnect()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        print("\nStreaming aborted by user.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"iCloud Streaming Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="dayvault",
@@ -250,6 +349,26 @@ def main():
     parser_pe = subparsers.add_parser("photos-export-test", help="Test original-quality export on 1 sample photo and 1 sample video")
     parser_pe.add_argument("--dest", help="Optional staging directory for test export")
     parser_pe.set_defaults(func=cmd_photos_export_test)
+
+    # icloud-auth
+    parser_ia = subparsers.add_parser("icloud-auth", help="Authenticate with Apple iCloud Photos and handle 2FA")
+    parser_ia.add_argument("--apple-id", help="Apple ID email address (optional, prompted if omitted)")
+    parser_ia.set_defaults(func=cmd_icloud_auth)
+
+    # icloud-discover
+    parser_id = subparsers.add_parser("icloud-discover", help="Discover photos and videos directly in iCloud without downloading")
+    parser_id.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to discover")
+    parser_id.add_argument("--limit", type=int, default=20, help="Maximum number of items to list (default: 20)")
+    parser_id.set_defaults(func=cmd_icloud_discover)
+
+    # icloud-stream
+    parser_is = subparsers.add_parser("icloud-stream", help="Stream media from iCloud to Telegram with 0 MB persistent Mac storage")
+    parser_is.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to stream")
+    parser_is.add_argument("--limit", type=int, default=1, help="Number of items to stream (default: 1)")
+    parser_is.add_argument("--mode", choices=["preview", "document"], default="preview", help="Upload mode (default: preview)")
+    parser_is.add_argument("--dry-run", action="store_true", help="Preview stream actions without transmitting media")
+    parser_is.add_argument("-y", "--yes", action="store_true", help="Confirm upload without interactive prompt")
+    parser_is.set_defaults(func=cmd_icloud_stream)
 
     args = parser.parse_args()
     if not args.command:
