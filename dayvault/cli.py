@@ -494,8 +494,9 @@ def cmd_reupload_videos(args):
             raise SystemExit("Telegram credentials not found — run `dayvault auth` first.")
 
         from telethon.tl.types import DocumentAttributeVideo
+        from telethon.errors import FloodWaitError
         from dayvault.client import DayVaultTelegramClient
-        client = DayVaultTelegramClient(allow_media_upload=True)
+        client = DayVaultTelegramClient(allow_media_upload=True, use_memory_session=True)
         await client.connect()
 
         ok = failed = 0
@@ -506,6 +507,16 @@ def cmd_reupload_videos(args):
                 old_msg_id = row["telegram_message_id"]
                 row_id = row["id"]
                 print(f"\n[{idx}/{len(candidates)}] Processing {filename} (Msg ID: {old_msg_id}) …")
+
+                # Ensure connection is active
+                if not client.client.is_connected():
+                    try:
+                        print("  🔄 Reconnecting to Telegram …")
+                        await client.connect()
+                    except Exception as conn_exc:
+                        print(f"  ⚠️  Reconnecting failed: {conn_exc} — waiting 5s …")
+                        await asyncio.sleep(5)
+                        await client.connect()
 
                 # Step A: Fetch existing message from Telegram
                 try:
@@ -591,6 +602,12 @@ def cmd_reupload_videos(args):
                         tracker.conn.commit()
 
                     ok += 1
+
+                except FloodWaitError as fwe:
+                    wait_s = int(fwe.seconds) + 1
+                    print(f"  ⏳ Telegram rate limit: waiting {wait_s}s …")
+                    await asyncio.sleep(wait_s)
+                    failed += 1
 
                 except Exception as exc:
                     print(f"  ❌  Failed processing {filename}: {exc}")
