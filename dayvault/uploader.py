@@ -10,6 +10,10 @@ Supports two explicit upload modes:
   `sips` because Telegram's photo preview API (`InputMediaUploadedPhoto`) does
   not accept raw `.HEIC`. Note: Telegram servers recompress photo previews and
   strip EXIF metadata.
+  For `.MOV` / QuickTime videos, transcodes a staging copy to H.264/AAC `.MP4`
+  via macOS AVFoundation so Telegram renders them as inline-playable videos
+  (Telegram's player only streams H.264 MP4 container; raw MOV files appear as
+  grey unplayable blobs in Saved Messages).
 - "document": Sends the untouched original file with `force_document=True`,
   preserving 100% bit-for-bit integrity (SHA-256 identical) and full EXIF,
   displayed as a file attachment in Telegram.
@@ -83,6 +87,98 @@ def _get_image_dimensions(filepath: str | Path) -> Optional[Tuple[int, int]]:
             return img.size
     except Exception:
         return None
+
+
+def _convert_mov_to_mp4(video_path: Path, dest_dir: Path) -> Path:
+    """
+    Transcode a QuickTime .MOV file to a streaming-compatible H.264/AAC .MP4
+    using macOS AVFoundation (AVAssetExportSession).
+
+    WHY this is needed:
+      Telegram's inline player only auto-plays videos in an H.264/H.265 MP4
+      container. Raw .MOV files (even with DocumentAttributeVideo +
+      supports_streaming=True) appear as grey unplayable blobs in Telegram
+      Saved Messages because the client does not recognise the QuickTime
+      container for inline streaming.
+
+    Uses AVAssetExportSession with AVAssetExportPresetHighestQuality, which is
+    the same export path used by macOS "Export As…" — zero extra dependencies,
+    full hardware acceleration, correct rotation matrix handling.
+
+    Returns the .mp4 path (may be unchanged if already .mp4).
+    """
+    ext = video_path.suffix.lower()
+    if ext == ".mp4":
+        # Already MP4 — check if it's genuinely H.264/H.265 streamable.
+        # Trust it and return as-is; Telegram handles MP4 natively.
+        return video_path
+
+    mp4_path = dest_dir / (video_path.stem + "_tg.mp4")
+    if mp4_path.exists():
+        logger.debug("Reusing cached MP4 transcode: %s", mp4_path)
+        return mp4_path
+
+    logger.info("Transcoding %s → %s via AVFoundation …", video_path.name, mp4_path.name)
+    try:
+        import AVFoundation
+        import Foundation
+        import objc
+
+        url_in = Foundation.NSURL.fileURLWithPath_(str(video_path))
+        asset = AVFoundation.AVURLAsset.URLAssetWithURL_options_(url_in, None)
+
+        # Probe available export presets for this asset
+        presets = AVFoundation.AVAssetExportSession.exportPresetsCompatibleWithAsset_(asset)
+        # Prefer highest quality; fall back to medium
+        preferred = [
+            AVFoundation.AVAssetExportPresetHighestQuality,
+            AVFoundation.AVAssetExportPreset1920x1080,
+            AVFoundation.AVAssetExportPreset1280x720,
+            AVFoundation.AVAssetExportPresetMediumQuality,
+        ]
+        chosen_preset = None
+        for p in preferred:
+            if p in presets:
+                chosen_preset = p
+                break
+        if chosen_preset is None:
+            raise RuntimeError("No compatible AVAssetExportPreset found for asset")
+
+        session = AVFoundation.AVAssetExportSession.exportSessionWithAsset_presetName_(
+            asset, chosen_preset
+        )
+        url_out = Foundation.NSURL.fileURLWithPath_(str(mp4_path))
+        session.setOutputURL_(url_out)
+        session.setOutputFileType_(AVFoundation.AVFileTypeMPEG4)
+        session.setShouldOptimizeForNetworkUse_(True)  # moves moov atom to front → streamable
+
+        # Run synchronously via semaphore
+        import threading
+        done_event = threading.Event()
+
+        def _export_handler():
+            done_event.set()
+
+        session.exportAsynchronouslyWithCompletionHandler_(_export_handler)
+        done_event.wait(timeout=600)  # 10 min max
+
+        status = session.status()
+        # AVAssetExportSessionStatus: 1=waiting,2=exporting,3=completed,4=failed,5=cancelled
+        if status == 3:  # completed
+            logger.info("AVFoundation transcode complete: %s", mp4_path.name)
+            return mp4_path
+        else:
+            err = session.error()
+            raise RuntimeError(f"AVFoundation export failed (status={status}): {err}")
+
+    except Exception as exc:
+        logger.error("MOV→MP4 transcode failed: %s", exc)
+        # If transcoding fails, fall back to the original .MOV.
+        # The video will upload but Telegram may not play it inline.
+        if mp4_path.exists():
+            mp4_path.unlink(missing_ok=True)
+        logger.warning("Falling back to original .MOV (Telegram may not play inline)")
+        return video_path
 
 
 def _convert_heic_to_jpeg(heic_path: Path, dest_dir: Path) -> Path:
@@ -389,6 +485,16 @@ class UploadSession:
                 self.preview_upload_path = str(preview_jpg)
                 self.converted_for_preview = True
                 return str(preview_jpg), True
+        else:
+            # Transcode MOV → MP4 so Telegram plays it inline.
+            # Telegram's player only streams H.264/H.265 inside an MPEG-4
+            # container; raw QuickTime .MOV files appear as grey unplayable
+            # blobs even with DocumentAttributeVideo + supports_streaming=True.
+            mp4_path = _convert_mov_to_mp4(exported, self.staging_dir)
+            if mp4_path != exported:
+                self.preview_upload_path = str(mp4_path)
+                self.converted_for_preview = True
+                return str(mp4_path), True
 
         self.preview_upload_path = self.exported_path
         self.converted_for_preview = False
@@ -409,8 +515,13 @@ class UploadSession:
         if self.upload_mode == "preview":
             upload_target, converted = self._prepare_upload_target()
             if is_video:
-                method = "send_file(force_document=False, supports_streaming=True)  # inline playable video preview"
-                recompression = "Depends on Telegram server / container compatibility"
+                orig_ext = Path(self.photo_info.original_filename).suffix.lower()
+                if converted and orig_ext != ".mp4":
+                    method = "send_file(force_document=False, supports_streaming=True)  # MOV→MP4 transcode via AVFoundation"
+                    recompression = "YES — QuickTime .MOV transcoded to H.264/AAC .MP4 for Telegram inline playback"
+                else:
+                    method = "send_file(force_document=False, supports_streaming=True)  # inline playable video preview"
+                    recompression = "Minimal — MP4 container passed through; Telegram streams natively"
             elif converted:
                 method = "send_file(force_document=False) via JPEG preview conversion  # inline photo preview"
                 recompression = "YES — HEIC converted to JPEG + Telegram server recompresses photo previews & strips EXIF"
@@ -437,7 +548,8 @@ class UploadSession:
             "source_sha256": self.source_sha256,
             "exported_staging_path": self.exported_path,
             "upload_file_path": upload_target,
-            "converted_heic_to_jpeg": converted,
+            "converted_heic_to_jpeg": converted and not is_video,
+            "converted_mov_to_mp4": converted and is_video,
             "destination": "Telegram Saved Messages ('me')",
             "upload_method": method,
             "recompression_risk": recompression,
