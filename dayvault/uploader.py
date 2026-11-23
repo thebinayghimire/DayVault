@@ -387,6 +387,92 @@ def get_video_display_dimensions_and_duration(filepath: Path | str) -> Tuple[int
     return (w or 1920, h or 1080, max(1, duration or 1))
 
 
+def generate_video_thumbnail(video_path: Path | str, dest_dir: Path | str) -> Optional[Path]:
+    """
+    Extract a high-quality video preview thumbnail (JPEG <= 320x320) using
+    hardware-accelerated macOS AVFoundation and AppKit.
+
+    Telegram MTProto requires video messages to include a JPEG thumbnail (<= 320x320,
+    typically 10-50KB) via the `thumb` argument in `send_file`. Without this parameter,
+    Telegram stores videos without thumbnails, causing clients to display them as
+    unidentifiable grey cards or black frames instead of a recognizable video preview.
+
+    This function extracts a frame at ~1.0s (or half duration for short clips to avoid
+    black intro frames), applies the video's rotation matrix transform, bounds it to
+    max 320x320 while strictly preserving the aspect ratio, and exports as JPEG.
+
+    Returns the path to the generated thumbnail JPEG, or None if extraction fails.
+    """
+    video_path = Path(video_path)
+    dest_dir = Path(dest_dir)
+    if not video_path.exists():
+        return None
+
+    thumb_path = dest_dir / f"{video_path.stem}_thumb.jpg"
+    if thumb_path.exists() and thumb_path.stat().st_size > 0:
+        return thumb_path
+
+    try:
+        import AVFoundation
+        import Foundation
+        import CoreMedia
+        import AppKit
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        url = Foundation.NSURL.fileURLWithPath_(str(video_path))
+        asset = AVFoundation.AVURLAsset.URLAssetWithURL_options_(url, None)
+
+        tracks = asset.tracksWithMediaType_(AVFoundation.AVMediaTypeVideo)
+        if not tracks:
+            logger.warning("No video track found in %s for thumbnail generation", video_path.name)
+            return None
+
+        generator = AVFoundation.AVAssetImageGenerator.assetImageGeneratorWithAsset_(asset)
+        # CRITICAL: Apply rotation matrix so portrait videos are upright thumbnails
+        generator.setAppliesPreferredTrackTransform_(True)
+        # Bounding box for Telegram thumbnail (maintains aspect ratio within 320x320)
+        generator.setMaximumSize_(Foundation.NSSize(320, 320))
+
+        # Sample at ~1.0s (or midpoint if shorter) to avoid initial black frames
+        dur = asset.duration()
+        duration_sec = dur.value / dur.timescale if dur.timescale else 0.0
+        target_sec = min(1.0, max(0.1, duration_sec / 2.0)) if duration_sec > 0 else 0.0
+
+        cg_image = None
+        for sec in (target_sec, 0.0):
+            try:
+                time = CoreMedia.CMTimeMakeWithSeconds(sec, 600)
+                cg_image, _ = generator.copyCGImageAtTime_actualTime_error_(time, None, None)
+                if cg_image:
+                    break
+            except Exception:
+                continue
+
+        if not cg_image:
+            logger.warning("Could not extract video frame from %s", video_path.name)
+            return None
+
+        bitmap = AppKit.NSBitmapImageRep.alloc().initWithCGImage_(cg_image)
+        props = {AppKit.NSImageCompressionFactor: Foundation.NSNumber.numberWithDouble_(0.7)}
+        jpeg_data = bitmap.representationUsingType_properties_(AppKit.NSBitmapImageFileTypeJPEG, props)
+        if not jpeg_data:
+            return None
+
+        jpeg_data.writeToFile_atomically_(str(thumb_path), True)
+        try:
+            os.chmod(thumb_path, 0o600)
+        except OSError:
+            pass
+
+        if thumb_path.exists() and thumb_path.stat().st_size > 0:
+            logger.info("Generated video thumbnail: %s (%d bytes)", thumb_path.name, thumb_path.stat().st_size)
+            return thumb_path
+        return None
+    except Exception as exc:
+        logger.warning("Failed to generate video thumbnail for %s: %s", video_path.name, exc)
+        return None
+
+
 def _extract_telegram_media_metadata(msg) -> Tuple[Optional[str], Optional[int], str]:
     """Extract (file_id, file_size, delivered_type) from a Telethon Message."""
     tg_file_id = None
@@ -634,6 +720,7 @@ class UploadSession:
             )
         else:
             attributes = None
+            thumb_path = None
             if is_video:
                 w, h, duration = get_video_display_dimensions_and_duration(upload_target)
                 attributes = [
@@ -644,14 +731,24 @@ class UploadSession:
                         supports_streaming=True,
                     )
                 ]
-            msg = await client.client.send_file(
-                "me",
-                upload_target,
-                caption=caption,
-                force_document=False,
-                supports_streaming=is_video,
-                attributes=attributes,
-            )
+                thumb_path = generate_video_thumbnail(upload_target, self.staging_dir)
+
+            try:
+                msg = await client.client.send_file(
+                    "me",
+                    upload_target,
+                    caption=caption,
+                    force_document=False,
+                    supports_streaming=is_video,
+                    attributes=attributes,
+                    thumb=str(thumb_path) if thumb_path else None,
+                )
+            finally:
+                if thumb_path and thumb_path.exists():
+                    try:
+                        thumb_path.unlink()
+                    except OSError:
+                        pass
 
         return self.record_delivery(msg, converted)
 

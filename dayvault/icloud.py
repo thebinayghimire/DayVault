@@ -51,6 +51,7 @@ from dayvault.uploader import (
     _extract_telegram_media_metadata,
     _format_size,
     get_video_display_dimensions_and_duration,
+    generate_video_thumbnail,
     STAGING_DIR,
     VALID_UPLOAD_MODES,
 )
@@ -983,6 +984,7 @@ class ICloudZeroStorageUploader:
                 )
             else:
                 attributes = None
+                thumb_path = None
                 if item.is_video:
                     w, h, duration = get_video_display_dimensions_and_duration(upload_target)
                     logger.info("Video display dimensions for %s: %dx%d (duration: %ds)", item.filename, w, h, duration)
@@ -994,15 +996,25 @@ class ICloudZeroStorageUploader:
                             supports_streaming=True,
                         )
                     ]
-                msg = await client.client.send_file(
-                    "me",
-                    upload_target,
-                    caption=final_caption,
-                    force_document=False,
-                    supports_streaming=item.is_video,
-                    attributes=attributes,
-                    progress_callback=telegram_progress,
-                )
+                    thumb_path = generate_video_thumbnail(upload_target, self.staging_dir)
+
+                try:
+                    msg = await client.client.send_file(
+                        "me",
+                        upload_target,
+                        caption=final_caption,
+                        force_document=False,
+                        supports_streaming=item.is_video,
+                        attributes=attributes,
+                        thumb=str(thumb_path) if thumb_path else None,
+                        progress_callback=telegram_progress,
+                    )
+                finally:
+                    if thumb_path and thumb_path.exists():
+                        try:
+                            thumb_path.unlink()
+                        except OSError:
+                            pass
 
             _check_cancel(cancel)
             tg_file_id, tg_file_size, delivered_type = _extract_telegram_media_metadata(msg)

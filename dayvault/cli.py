@@ -437,39 +437,53 @@ def cmd_reupload_videos(args):
         _extract_telegram_media_metadata,
         _format_size,
         get_video_display_dimensions_and_duration,
+        generate_video_thumbnail,
     )
 
     tracker = UploadTracker()
 
-    # ── 1. Find all MOV video uploads that were successfully delivered ──────
+    # ── 1. Find video uploads that need transcoding or thumbnails ───────────
     with tracker._lock:
-        rows = tracker.conn.execute(
-            """SELECT * FROM uploads
-               WHERE media_type = 'video'
-                 AND UPPER(format) = 'MOV'
-                 AND status IN ({placeholders})
-                 AND telegram_message_id IS NOT NULL
-               ORDER BY COALESCE(uploaded_at, upload_timestamp) ASC""".format(
-                placeholders=", ".join("?" for _ in SUCCESS_STATUSES)
-            ),
-            list(SUCCESS_STATUSES),
-        ).fetchall()
+        if getattr(args, "all", False):
+            rows = tracker.conn.execute(
+                """SELECT * FROM uploads
+                   WHERE media_type = 'video'
+                     AND status IN ({placeholders})
+                     AND telegram_message_id IS NOT NULL
+                   ORDER BY COALESCE(uploaded_at, upload_timestamp) ASC""".format(
+                    placeholders=", ".join("?" for _ in SUCCESS_STATUSES)
+                ),
+                list(SUCCESS_STATUSES),
+            ).fetchall()
+        else:
+            rows = tracker.conn.execute(
+                """SELECT * FROM uploads
+                   WHERE media_type = 'video'
+                     AND (UPPER(format) = 'MOV' OR notes NOT LIKE '%thumbnail%')
+                     AND status IN ({placeholders})
+                     AND telegram_message_id IS NOT NULL
+                   ORDER BY COALESCE(uploaded_at, upload_timestamp) ASC""".format(
+                    placeholders=", ".join("?" for _ in SUCCESS_STATUSES)
+                ),
+                list(SUCCESS_STATUSES),
+            ).fetchall()
     candidates = [dict(r) for r in rows]
 
     if not candidates:
-        print("✅ No old .MOV uploads found in the tracker — nothing to do.")
+        print("✅ All videos are already inline-playable MP4 with thumbnails — nothing to do.")
         tracker.close()
         return
 
     # ── 2. Preview table ────────────────────────────────────────────────────
     print(f"\n{'─'*72}")
-    print(f"  Found {len(candidates)} old .MOV upload(s) to re-upload as playable MP4")
+    print(f"  Found {len(candidates)} video upload(s) to process with streaming MP4 & thumbnails")
     print(f"{'─'*72}")
     print(f"  {'#':<4}  {'Filename':<36}  {'Date':<19}  {'Msg ID'}")
     print(f"  {'─'*4}  {'─'*36}  {'─'*19}  {'─'*10}")
     for i, row in enumerate(candidates, 1):
         date = (row.get("capture_date") or row.get("uploaded_at") or "")[:19]
-        print(f"  {i:<4}  {row['original_filename']:<36}  {date:<19}  {row['telegram_message_id']}")
+        fname = row.get("original_filename") or "video"
+        print(f"  {i:<4}  {fname:<36}  {date:<19}  {row['telegram_message_id']}")
     print(f"{'─'*72}\n")
 
     if args.dry_run:
@@ -479,10 +493,12 @@ def cmd_reupload_videos(args):
 
     if not args.yes:
         answer = input(
-            f"Transcode {len(candidates)} video(s) to MP4 and replace old messages in Telegram? [y/N]: "
+            f"Process {len(candidates)} video(s) (attach thumbnails & ensure MP4 streaming) in Telegram? [y/N]: "
         ).strip().lower()
         if answer not in ("y", "yes"):
             print("Aborted — nothing was changed.")
+            tracker.close()
+            return
             tracker.close()
             return
 
@@ -532,9 +548,11 @@ def cmd_reupload_videos(args):
 
                 # Step B: Download media to transient file
                 temp_mov = STAGING_DIR / f"reup_{old_msg_id}_{filename}"
+                downloaded_path = None
                 temp_mp4 = None
+                thumb_path = None
                 try:
-                    print(f"  ⬇️  Downloading existing MOV from Telegram …")
+                    print(f"  ⬇️  Downloading existing video from Telegram …")
                     downloaded = await client.client.download_media(msg, file=str(temp_mov))
                     if not downloaded or not Path(downloaded).exists():
                         print(f"  ⚠️  Download failed for message {old_msg_id} — skipping.")
@@ -542,18 +560,26 @@ def cmd_reupload_videos(args):
                         continue
                     downloaded_path = Path(downloaded)
 
-                    # Step C: Transcode MOV -> MP4 via AVFoundation
-                    print(f"  🎬  Transcoding to H.264 MP4 (streaming optimized) …")
-                    temp_mp4 = await asyncio.to_thread(_convert_mov_to_mp4, downloaded_path, STAGING_DIR)
-                    if not temp_mp4.exists():
-                        print(f"  ❌  Transcoding failed for {filename} — skipping.")
-                        failed += 1
-                        continue
+                    # Step C: If already MP4, reuse directly; otherwise transcode MOV -> MP4 via AVFoundation
+                    if downloaded_path.suffix.lower() == ".mp4":
+                        temp_mp4 = downloaded_path
+                    else:
+                        print(f"  🎬  Transcoding to H.264 MP4 (streaming optimized) …")
+                        temp_mp4 = await asyncio.to_thread(_convert_mov_to_mp4, downloaded_path, STAGING_DIR)
+                        if not temp_mp4.exists():
+                            print(f"  ❌  Transcoding failed for {filename} — skipping.")
+                            failed += 1
+                            continue
 
                     # Step D: Extract accurate display dimensions & duration
                     w, h, duration = get_video_display_dimensions_and_duration(temp_mp4)
 
-                    # Step E: Upload the playable MP4 to Telegram Saved Messages
+                    # Step E: Generate high-quality video preview thumbnail (JPEG <= 320x320)
+                    thumb_path = generate_video_thumbnail(temp_mp4, STAGING_DIR)
+                    if thumb_path:
+                        print(f"  🖼️   Generated thumbnail preview ({thumb_path.stat().st_size} bytes)")
+
+                    # Step F: Upload the playable MP4 with thumbnail to Telegram Saved Messages
                     caption = msg.message or f"📸 DayVault (preview)\nFile: {Path(filename).stem}.MP4"
                     print(f"  ⬆️  Uploading {temp_mp4.name} ({w}x{h}, {duration}s) to Saved Messages …")
                     new_msg = await client.client.send_file(
@@ -562,6 +588,7 @@ def cmd_reupload_videos(args):
                         caption=caption,
                         force_document=False,
                         supports_streaming=True,
+                        thumb=str(thumb_path) if thumb_path else None,
                         attributes=[
                             DocumentAttributeVideo(
                                 duration=duration,
@@ -576,16 +603,16 @@ def cmd_reupload_videos(args):
                         raise RuntimeError("Upload did not return a valid message")
 
                     new_msg_id = new_msg.id
-                    print(f"  ✅  Delivered new playable video (Message ID: {new_msg_id})")
+                    print(f"  ✅  Delivered new playable video with thumbnail (Message ID: {new_msg_id})")
 
-                    # Step F: Safe deletion of old .MOV message only AFTER new is confirmed
+                    # Step G: Safe deletion of old message only AFTER new is confirmed
                     try:
                         await client.client.delete_messages("me", [old_msg_id], revoke=True)
-                        print(f"  🗑  Deleted old unplayable message ID {old_msg_id}")
+                        print(f"  🗑  Deleted old message ID {old_msg_id}")
                     except Exception as del_exc:
                         logger.warning("Could not delete old message %s: %s", old_msg_id, del_exc)
 
-                    # Step G: Update tracker record
+                    # Step H: Update tracker record
                     tg_file_id, tg_file_size, _ = _extract_telegram_media_metadata(new_msg)
                     with tracker._lock:
                         tracker.conn.execute(
@@ -595,7 +622,7 @@ def cmd_reupload_videos(args):
                                 telegram_file_size = ?,
                                 format = 'MP4',
                                 uploaded_at = ?,
-                                notes = COALESCE(notes || '; ', '') || 'Re-uploaded as inline playable MP4'
+                                notes = COALESCE(notes || '; ', '') || 'Re-uploaded as inline playable MP4 with thumbnail'
                             WHERE id = ?""",
                             (new_msg_id, tg_file_id, tg_file_size or os.path.getsize(temp_mp4), _utc_now(), row_id),
                         )
@@ -614,14 +641,13 @@ def cmd_reupload_videos(args):
                     failed += 1
 
                 finally:
-                    # Step H: Clean up transient files immediately (Zero Mac Storage)
-                    try:
-                        if temp_mov.exists():
-                            temp_mov.unlink(missing_ok=True)
-                        if temp_mp4 and temp_mp4.exists() and temp_mp4 != temp_mov:
-                            temp_mp4.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    # Step I: Clean up all transient files immediately (Zero Mac Storage)
+                    for p in (temp_mov, downloaded_path, temp_mp4, thumb_path):
+                        if p and Path(p).exists():
+                            try:
+                                Path(p).unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
                 # Respect Telegram rate limits
                 if idx < len(candidates):
@@ -1019,7 +1045,11 @@ def main():
     # reupload-videos
     parser_rv = subparsers.add_parser(
         "reupload-videos",
-        help="Delete old .MOV video messages from Telegram and re-upload as inline-playable MP4",
+        help="Re-upload videos to Telegram with inline streaming MP4 format and preview thumbnails",
+    )
+    parser_rv.add_argument(
+        "--all", action="store_true",
+        help="Re-upload all videos (including existing MP4s) to attach missing thumbnails",
     )
     parser_rv.add_argument(
         "--dry-run", action="store_true",
