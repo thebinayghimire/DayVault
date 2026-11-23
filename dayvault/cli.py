@@ -414,6 +414,154 @@ def _resolve_upload_target(tracker, target: str) -> int:
     return int(rows[-1]["id"])
 
 
+def cmd_reupload_videos(args):
+    """
+    Delete old .MOV video messages from Telegram Saved Messages and re-upload
+    them as inline-playable H.264 MP4s via AVFoundation transcoding.
+
+    Steps per video:
+      1. Query the tracker for all successful video uploads whose format is MOV.
+      2. Show a preview table (dry-run) unless --yes is supplied.
+      3. With confirmation: delete the old Telegram message, re-upload via the
+         normal UploadSession pipeline (which now transcodes MOV→MP4), and
+         update the tracker with the new message ID.
+    """
+    from dayvault.coordinator import DayVaultEngine
+    from dayvault.events import EventBus
+    from dayvault.photos import ApplePhotosManager
+    from dayvault.tracker import SUCCESS_STATUSES, UploadTracker
+    from dayvault.uploader import STAGING_DIR, UploadSession
+
+    tracker = UploadTracker()
+
+    # ── 1. Find all MOV video uploads that were successfully delivered ──────
+    with tracker._lock:
+        rows = tracker.conn.execute(
+            """SELECT * FROM uploads
+               WHERE media_type = 'video'
+                 AND UPPER(format) = 'MOV'
+                 AND status IN ({placeholders})
+                 AND telegram_message_id IS NOT NULL
+               ORDER BY COALESCE(uploaded_at, upload_timestamp) ASC""".format(
+                placeholders=", ".join("?" for _ in SUCCESS_STATUSES)
+            ),
+            list(SUCCESS_STATUSES),
+        ).fetchall()
+    candidates = [dict(r) for r in rows]
+
+    if not candidates:
+        print("✅ No old .MOV uploads found in the tracker — nothing to do.")
+        tracker.close()
+        return
+
+    # ── 2. Preview table ────────────────────────────────────────────────────
+    print(f"\n{'─'*72}")
+    print(f"  Found {len(candidates)} old .MOV upload(s) to re-upload as MP4")
+    print(f"{'─'*72}")
+    print(f"  {'#':<4}  {'Filename':<36}  {'Date':<19}  {'Msg ID'}")
+    print(f"  {'─'*4}  {'─'*36}  {'─'*19}  {'─'*10}")
+    for i, row in enumerate(candidates, 1):
+        date = (row.get("capture_date") or row.get("uploaded_at") or "")[:19]
+        print(f"  {i:<4}  {row['original_filename']:<36}  {date:<19}  {row['telegram_message_id']}")
+    print(f"{'─'*72}\n")
+
+    if args.dry_run:
+        print("Dry-run complete — no changes made.")
+        tracker.close()
+        return
+
+    if not args.yes:
+        answer = input(
+            f"Delete {len(candidates)} old Telegram message(s) and re-upload as MP4? [y/N]: "
+        ).strip().lower()
+        if answer not in ("y", "yes"):
+            print("Aborted — nothing was changed.")
+            tracker.close()
+            return
+
+    # ── 3. Process each video ───────────────────────────────────────────────
+    async def _run():
+        api_id = get_stored_api_id()
+        api_hash = get_stored_api_hash()
+        if not api_id or not api_hash:
+            raise SystemExit("Telegram credentials not found — run `dayvault auth` first.")
+
+        from dayvault.client import DayVaultTelegramClient
+        client = DayVaultTelegramClient(allow_media_upload=True)
+        await client.connect()
+
+        ok = failed = 0
+        try:
+            mgr = ApplePhotosManager()
+            for idx, row in enumerate(candidates, 1):
+                filename = row["original_filename"]
+                old_msg_id = row["telegram_message_id"]
+                uuid = row["uuid"]
+                print(f"\n[{idx}/{len(candidates)}] Processing {filename} …")
+
+                # Look up the asset in Apple Photos by UUID
+                try:
+                    photo_infos = mgr.db.photos(uuid=uuid)
+                    if not photo_infos:
+                        print(f"  ⚠️  Asset UUID {uuid} not found in Apple Photos — skipping.")
+                        failed += 1
+                        continue
+                    photo_info = photo_infos[0]
+                except Exception as exc:
+                    print(f"  ⚠️  Could not look up asset in Apple Photos: {exc} — skipping.")
+                    failed += 1
+                    continue
+
+                # Delete the old Telegram message
+                try:
+                    await client.client.delete_messages("me", [old_msg_id], revoke=True)
+                    print(f"  🗑  Deleted old Telegram message ID {old_msg_id}")
+                except Exception as exc:
+                    print(f"  ⚠️  Could not delete message {old_msg_id}: {exc} — skipping re-upload.")
+                    failed += 1
+                    continue
+
+                # Re-upload via UploadSession (MOV→MP4 transcode happens inside)
+                try:
+                    session = UploadSession(
+                        photo_info=photo_info,
+                        tracker=tracker,
+                        staging_dir=STAGING_DIR,
+                        keep_temp=False,
+                        upload_mode="preview",
+                    )
+                    session.export_original()
+                    delivery = await session.upload_to_telegram(client)
+                    new_msg_id = delivery["telegram_message_id"]
+                    print(f"  ✅  Re-uploaded as MP4 — new Telegram message ID {new_msg_id}")
+                    ok += 1
+                except Exception as exc:
+                    print(f"  ❌  Re-upload failed: {exc}")
+                    failed += 1
+
+                # Respect Telegram rate limits
+                if idx < len(candidates):
+                    import asyncio as _aio
+                    await _aio.sleep(2)
+
+        finally:
+            await client.disconnect()
+            tracker.close()
+
+        print(f"\n{'─'*72}")
+        print(f"  Re-upload complete: {ok} succeeded, {failed} failed")
+        print(f"{'─'*72}\n")
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        print("\nInterrupted — partial progress was saved to the tracker.")
+        sys.exit(1)
+    except Exception as exc:
+        print(f"\nRe-upload failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_restore(args):
     """Restore one backed-up item from Telegram to a local folder."""
     from dayvault.coordinator import DayVaultEngine
@@ -784,6 +932,21 @@ def main():
     parser_restore_list.add_argument("--limit", type=int, default=50, help="Rows per page (default: 50)")
     parser_restore_list.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser_restore_list.set_defaults(func=cmd_restore_list)
+
+    # reupload-videos
+    parser_rv = subparsers.add_parser(
+        "reupload-videos",
+        help="Delete old .MOV video messages from Telegram and re-upload as inline-playable MP4",
+    )
+    parser_rv.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview which videos would be re-uploaded without making any changes",
+    )
+    parser_rv.add_argument(
+        "-y", "--yes", action="store_true",
+        help="Skip confirmation prompt and proceed immediately",
+    )
+    parser_rv.set_defaults(func=cmd_reupload_videos)
 
     # web dashboard
     parser_web = subparsers.add_parser("web", help="Run the local dashboard, scheduler, and sync service")
