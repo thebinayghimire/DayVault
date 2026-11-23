@@ -46,6 +46,7 @@ from dayvault.tracker import UploadTracker
 from dayvault.uploader import (
     _auto_orient_preview_image,
     _convert_heic_to_jpeg,
+    _convert_mov_to_mp4,
     _prepare_photo_preview,
     _extract_telegram_media_metadata,
     _format_size,
@@ -664,7 +665,10 @@ class ICloudZeroStorageUploader:
 
         if self.upload_mode == "preview":
             if item.is_video:
-                method = "send_file(force_document=False, supports_streaming=True) # inline playable video"
+                if item.extension.upper() in ("MOV", "QT"):
+                    method = "AVFoundation MOV->MP4 transcode -> send_file(force_document=False, supports_streaming=True) # inline playable video"
+                else:
+                    method = "send_file(force_document=False, supports_streaming=True) # inline playable video"
             elif item.extension in ("HEIC", "HEIF"):
                 method = "sips convert to JPEG preview -> send_file(force_document=False) # inline photo"
             else:
@@ -893,6 +897,20 @@ class ICloudZeroStorageUploader:
                         converted = True
                     else:
                         preview_converted_path = None
+            elif self.upload_mode == "preview" and item.is_video:
+                _emit_progress(
+                    progress_callback,
+                    "converting",
+                    filename=item.filename,
+                )
+                preview_converted_path = await asyncio.to_thread(
+                    _convert_mov_to_mp4, transient_path, self.staging_dir
+                )
+                if preview_converted_path != transient_path:
+                    upload_target = preview_converted_path
+                    converted = True
+                else:
+                    preview_converted_path = None
             _check_cancel(cancel)
 
             final_caption: Optional[str] = None

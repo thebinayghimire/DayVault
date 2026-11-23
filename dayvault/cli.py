@@ -416,21 +416,28 @@ def _resolve_upload_target(tracker, target: str) -> int:
 
 def cmd_reupload_videos(args):
     """
-    Delete old .MOV video messages from Telegram Saved Messages and re-upload
-    them as inline-playable H.264 MP4s via AVFoundation transcoding.
+    Download old .MOV video messages from Telegram Saved Messages, transcode them
+    to inline-playable H.264 MP4s via AVFoundation, upload the new MP4s, and
+    delete the old unplayable .MOV messages.
 
-    Steps per video:
-      1. Query the tracker for all successful video uploads whose format is MOV.
-      2. Show a preview table (dry-run) unless --yes is supplied.
-      3. With confirmation: delete the old Telegram message, re-upload via the
-         normal UploadSession pipeline (which now transcodes MOV→MP4), and
-         update the tracker with the new message ID.
+    Safe workflow per video:
+      1. Download the existing .MOV media from Telegram Saved Messages into a transient file.
+      2. Transcode .MOV -> .MP4 using hardware-accelerated macOS AVFoundation.
+      3. Upload the .MP4 to Telegram Saved Messages with supports_streaming=True
+         and DocumentAttributeVideo so Telegram plays it inline with thumbnails.
+      4. Verify the new message was delivered successfully.
+      5. Delete the old .MOV message from Telegram Saved Messages.
+      6. Update the tracker database with the new message ID and MP4 format.
+      7. Immediately wipe transient files (Zero Mac Storage).
     """
-    from dayvault.coordinator import DayVaultEngine
-    from dayvault.events import EventBus
-    from dayvault.photos import ApplePhotosManager
-    from dayvault.tracker import SUCCESS_STATUSES, UploadTracker
-    from dayvault.uploader import STAGING_DIR, UploadSession
+    from dayvault.tracker import SUCCESS_STATUSES, UploadTracker, _utc_now
+    from dayvault.uploader import (
+        STAGING_DIR,
+        _convert_mov_to_mp4,
+        _extract_telegram_media_metadata,
+        _format_size,
+        get_video_display_dimensions_and_duration,
+    )
 
     tracker = UploadTracker()
 
@@ -456,7 +463,7 @@ def cmd_reupload_videos(args):
 
     # ── 2. Preview table ────────────────────────────────────────────────────
     print(f"\n{'─'*72}")
-    print(f"  Found {len(candidates)} old .MOV upload(s) to re-upload as MP4")
+    print(f"  Found {len(candidates)} old .MOV upload(s) to re-upload as playable MP4")
     print(f"{'─'*72}")
     print(f"  {'#':<4}  {'Filename':<36}  {'Date':<19}  {'Msg ID'}")
     print(f"  {'─'*4}  {'─'*36}  {'─'*19}  {'─'*10}")
@@ -472,77 +479,136 @@ def cmd_reupload_videos(args):
 
     if not args.yes:
         answer = input(
-            f"Delete {len(candidates)} old Telegram message(s) and re-upload as MP4? [y/N]: "
+            f"Transcode {len(candidates)} video(s) to MP4 and replace old messages in Telegram? [y/N]: "
         ).strip().lower()
         if answer not in ("y", "yes"):
             print("Aborted — nothing was changed.")
             tracker.close()
             return
 
-    # ── 3. Process each video ───────────────────────────────────────────────
+    # ── 3. Process each video safely ─────────────────────────────────────────
     async def _run():
         api_id = get_stored_api_id()
         api_hash = get_stored_api_hash()
         if not api_id or not api_hash:
             raise SystemExit("Telegram credentials not found — run `dayvault auth` first.")
 
+        from telethon.tl.types import DocumentAttributeVideo
         from dayvault.client import DayVaultTelegramClient
         client = DayVaultTelegramClient(allow_media_upload=True)
         await client.connect()
 
         ok = failed = 0
+        STAGING_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            mgr = ApplePhotosManager()
             for idx, row in enumerate(candidates, 1):
                 filename = row["original_filename"]
                 old_msg_id = row["telegram_message_id"]
-                uuid = row["uuid"]
-                print(f"\n[{idx}/{len(candidates)}] Processing {filename} …")
+                row_id = row["id"]
+                print(f"\n[{idx}/{len(candidates)}] Processing {filename} (Msg ID: {old_msg_id}) …")
 
-                # Look up the asset in Apple Photos by UUID
+                # Step A: Fetch existing message from Telegram
                 try:
-                    photo_infos = mgr.db.photos(uuid=uuid)
-                    if not photo_infos:
-                        print(f"  ⚠️  Asset UUID {uuid} not found in Apple Photos — skipping.")
+                    msg = await client.client.get_messages("me", ids=old_msg_id)
+                    if not msg or not msg.media:
+                        print(f"  ⚠️  Telegram message ID {old_msg_id} has no media — skipping.")
                         failed += 1
                         continue
-                    photo_info = photo_infos[0]
                 except Exception as exc:
-                    print(f"  ⚠️  Could not look up asset in Apple Photos: {exc} — skipping.")
+                    print(f"  ⚠️  Could not fetch Telegram message {old_msg_id}: {exc} — skipping.")
                     failed += 1
                     continue
 
-                # Delete the old Telegram message
+                # Step B: Download media to transient file
+                temp_mov = STAGING_DIR / f"reup_{old_msg_id}_{filename}"
+                temp_mp4 = None
                 try:
-                    await client.client.delete_messages("me", [old_msg_id], revoke=True)
-                    print(f"  🗑  Deleted old Telegram message ID {old_msg_id}")
-                except Exception as exc:
-                    print(f"  ⚠️  Could not delete message {old_msg_id}: {exc} — skipping re-upload.")
-                    failed += 1
-                    continue
+                    print(f"  ⬇️  Downloading existing MOV from Telegram …")
+                    downloaded = await client.client.download_media(msg, file=str(temp_mov))
+                    if not downloaded or not Path(downloaded).exists():
+                        print(f"  ⚠️  Download failed for message {old_msg_id} — skipping.")
+                        failed += 1
+                        continue
+                    downloaded_path = Path(downloaded)
 
-                # Re-upload via UploadSession (MOV→MP4 transcode happens inside)
-                try:
-                    session = UploadSession(
-                        photo_info=photo_info,
-                        tracker=tracker,
-                        staging_dir=STAGING_DIR,
-                        keep_temp=False,
-                        upload_mode="preview",
+                    # Step C: Transcode MOV -> MP4 via AVFoundation
+                    print(f"  🎬  Transcoding to H.264 MP4 (streaming optimized) …")
+                    temp_mp4 = await asyncio.to_thread(_convert_mov_to_mp4, downloaded_path, STAGING_DIR)
+                    if not temp_mp4.exists():
+                        print(f"  ❌  Transcoding failed for {filename} — skipping.")
+                        failed += 1
+                        continue
+
+                    # Step D: Extract accurate display dimensions & duration
+                    w, h, duration = get_video_display_dimensions_and_duration(temp_mp4)
+
+                    # Step E: Upload the playable MP4 to Telegram Saved Messages
+                    caption = msg.message or f"📸 DayVault (preview)\nFile: {Path(filename).stem}.MP4"
+                    print(f"  ⬆️  Uploading {temp_mp4.name} ({w}x{h}, {duration}s) to Saved Messages …")
+                    new_msg = await client.client.send_file(
+                        "me",
+                        str(temp_mp4),
+                        caption=caption,
+                        force_document=False,
+                        supports_streaming=True,
+                        attributes=[
+                            DocumentAttributeVideo(
+                                duration=duration,
+                                w=w,
+                                h=h,
+                                supports_streaming=True,
+                            )
+                        ],
                     )
-                    session.export_original()
-                    delivery = await session.upload_to_telegram(client)
-                    new_msg_id = delivery["telegram_message_id"]
-                    print(f"  ✅  Re-uploaded as MP4 — new Telegram message ID {new_msg_id}")
+
+                    if not new_msg or not new_msg.id:
+                        raise RuntimeError("Upload did not return a valid message")
+
+                    new_msg_id = new_msg.id
+                    print(f"  ✅  Delivered new playable video (Message ID: {new_msg_id})")
+
+                    # Step F: Safe deletion of old .MOV message only AFTER new is confirmed
+                    try:
+                        await client.client.delete_messages("me", [old_msg_id], revoke=True)
+                        print(f"  🗑  Deleted old unplayable message ID {old_msg_id}")
+                    except Exception as del_exc:
+                        logger.warning("Could not delete old message %s: %s", old_msg_id, del_exc)
+
+                    # Step G: Update tracker record
+                    tg_file_id, tg_file_size, _ = _extract_telegram_media_metadata(new_msg)
+                    with tracker._lock:
+                        tracker.conn.execute(
+                            """UPDATE uploads SET
+                                telegram_message_id = ?,
+                                telegram_file_id = ?,
+                                telegram_file_size = ?,
+                                format = 'MP4',
+                                uploaded_at = ?,
+                                notes = COALESCE(notes || '; ', '') || 'Re-uploaded as inline playable MP4'
+                            WHERE id = ?""",
+                            (new_msg_id, tg_file_id, tg_file_size or os.path.getsize(temp_mp4), _utc_now(), row_id),
+                        )
+                        tracker.conn.commit()
+
                     ok += 1
+
                 except Exception as exc:
-                    print(f"  ❌  Re-upload failed: {exc}")
+                    print(f"  ❌  Failed processing {filename}: {exc}")
                     failed += 1
+
+                finally:
+                    # Step H: Clean up transient files immediately (Zero Mac Storage)
+                    try:
+                        if temp_mov.exists():
+                            temp_mov.unlink(missing_ok=True)
+                        if temp_mp4 and temp_mp4.exists() and temp_mp4 != temp_mov:
+                            temp_mp4.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
                 # Respect Telegram rate limits
                 if idx < len(candidates):
-                    import asyncio as _aio
-                    await _aio.sleep(2)
+                    await asyncio.sleep(2)
 
         finally:
             await client.disconnect()
