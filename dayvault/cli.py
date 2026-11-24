@@ -752,8 +752,152 @@ def cmd_restore_list(args):
     print(f"\n{total} restore(s) recorded.")
 
 
+def _cmd_web_demo(args):
+    """Run the dashboard against the isolated gallery demo data set."""
+    from dayvault.demo import (
+        DemoCoordinator,
+        DemoEngine,
+        DemoLayout,
+        DemoScheduler,
+        generate_demo,
+    )
+    from dayvault.events import EventBus
+    from dayvault.notifications import Notifier
+    from dayvault.settings import SettingsStore
+    from dayvault.system_monitor import SystemMonitor
+    from dayvault.tracker import UploadTracker
+    from dayvault.web_server import InstanceLockError, WebApp, WebServer
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+    layout = DemoLayout.build().ensure()
+    if not layout.db_path.exists():
+        print("Building demo gallery (5,000 synthetic assets)...", file=sys.stderr)
+        generate_demo()
+    os.environ["DAYVAULT_THUMBS_PATH"] = str(layout.thumbs_path)
+
+    tracker = UploadTracker(db_path=layout.db_path)
+    settings_store = SettingsStore(path=layout.settings_path)
+    events = EventBus()
+    monitor = SystemMonitor()
+    notifier = Notifier()
+    engine = DemoEngine(tracker)
+    coordinator = DemoCoordinator(tracker)
+    scheduler = DemoScheduler()
+
+    app = WebApp(
+        tracker=tracker,
+        settings=settings_store,
+        events=events,
+        coordinator=coordinator,
+        scheduler=scheduler,
+        monitor=monitor,
+        notifier=notifier,
+        staging_dir=layout.staging_dir,
+        restore=None,
+        watcher=None,
+        demo=True,
+        demo_dir=layout.media_dir,
+    )
+    web = WebServer(
+        app,
+        host="127.0.0.1",
+        port=args.port,
+        lock_path=layout.lock_path,
+    )
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        app.loop = loop
+        stop_event = asyncio.Event()
+
+        def request_stop(*_args):
+            loop.call_soon_threadsafe(stop_event.set)
+
+        for signal_name in ("SIGINT", "SIGTERM"):
+            signum = getattr(signal, signal_name, None)
+            if signum is None:
+                continue
+            try:
+                loop.add_signal_handler(signum, request_stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        try:
+            host, port = web.start()
+        except InstanceLockError as exc:
+            print(f"DayVault demo is already running: {exc}", file=sys.stderr)
+            tracker.close()
+            raise SystemExit(1)
+
+        print(f"DayVault gallery demo: http://{host}:{port}", file=sys.stderr)
+        print("Demo data only — no Photos library or Telegram account is used.", file=sys.stderr)
+        try:
+            await stop_event.wait()
+        finally:
+            web.stop()
+            await engine.close()
+            tracker.close()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        web.stop()
+
+
+def cmd_gallery_demo(args):
+    """Create the isolated synthetic gallery used by ``web --demo``."""
+    from dayvault.demo import DemoLayout, demo_stats, generate_demo
+    from dayvault.metadata import reset_thumb_store
+
+    root = getattr(args, "root", None)
+    layout = DemoLayout.build(root).ensure()
+    if getattr(args, "reset", False):
+        force = True
+    else:
+        force = bool(getattr(args, "force", False))
+
+    stats = generate_demo(
+        count=getattr(args, "count", 5000),
+        seed=getattr(args, "seed", 20261124),
+        root=root,
+        force=force,
+        progress=lambda item: print(
+            f"\r  Writing demo assets: {item['written']:,}/{item['total']:,}",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        ),
+    )
+    if stats.get("created"):
+        print(file=sys.stderr)
+    reset_thumb_store()
+
+    if getattr(args, "json", False):
+        print(json.dumps(stats, indent=2, sort_keys=True))
+        return
+
+    print("DayVault gallery demo")
+    print(f"  Root:    {stats['root']}")
+    print(f"  Assets:  {stats['count']:,}")
+    print(f"  Thumbs:  {stats['thumb_count']:,}")
+    print(f"  Size:    {_format_size(stats.get('size_bytes', 0))}")
+    if not stats.get("created"):
+        print("  Status:  existing demo reused (use --force to rebuild)")
+    print("\nOpen it with: dayvault web --demo")
+
+
 def cmd_web(args):
     """Run the local dashboard, scheduler, and background sync coordinator."""
+    if getattr(args, "demo", False):
+        return _cmd_web_demo(args)
+
     from dayvault.coordinator import DayVaultEngine, SyncCoordinator
     from dayvault.events import EventBus
     from dayvault.notifications import Notifier
@@ -1087,7 +1231,20 @@ def main():
     parser_web.add_argument("--port", type=int, default=8080, help="Loopback HTTP port (default: 8080)")
     parser_web.add_argument("--daemon", action="store_true", help="Run as a launchd-managed service (no fork)")
     parser_web.add_argument("--no-scheduler", action="store_true", help="Start the dashboard without automatic scheduling")
+    parser_web.add_argument("--demo", action="store_true", help="Serve the isolated synthetic gallery demo (no Telegram or Photos access)")
     parser_web.set_defaults(func=cmd_web)
+
+    # gallery demo data
+    parser_gallery_demo = subparsers.add_parser(
+        "gallery-demo", help="Build the isolated synthetic gallery used by `web --demo`"
+    )
+    parser_gallery_demo.add_argument("--count", type=int, default=5000, help="Number of synthetic assets (default: 5000)")
+    parser_gallery_demo.add_argument("--seed", type=int, default=20261124, help="Deterministic random seed")
+    parser_gallery_demo.add_argument("--force", action="store_true", help="Rebuild an existing demo data set")
+    parser_gallery_demo.add_argument("--reset", action="store_true", help="Alias for --force")
+    parser_gallery_demo.add_argument("--root", help="Override the demo root (default: ~/.dayvault/demo)")
+    parser_gallery_demo.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser_gallery_demo.set_defaults(func=cmd_gallery_demo)
 
     # launchd management
     parser_install = subparsers.add_parser("install-daemon", help="Install and load the DayVault LaunchAgent")

@@ -334,23 +334,33 @@ class ThumbStore:
                 _chmod(target, 0o600)
 
     def put(self, asset_id: int, result: ThumbResult) -> None:
+        self.put_many([(asset_id, result)])
+
+    def put_many(self, items) -> None:
+        """Store many thumbnails in one transaction (demo/backfill)."""
+        rows = [
+            (
+                int(asset_id),
+                result.data,
+                result.mime,
+                int(result.width),
+                int(result.height),
+                result.etag,
+                _utc_now(),
+            )
+            for asset_id, result in items
+        ]
+        if not rows:
+            return
         with self._lock:
-            self.conn.execute(
+            self.conn.executemany(
                 """INSERT INTO thumbs (asset_id, data, mime, width, height, etag, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(asset_id) DO UPDATE SET
                      data=excluded.data, mime=excluded.mime, width=excluded.width,
                      height=excluded.height, etag=excluded.etag,
                      created_at=excluded.created_at""",
-                (
-                    int(asset_id),
-                    result.data,
-                    result.mime,
-                    int(result.width),
-                    int(result.height),
-                    result.etag,
-                    _utc_now(),
-                ),
+                rows,
             )
             self.conn.commit()
         self._harden()

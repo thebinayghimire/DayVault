@@ -176,6 +176,8 @@ class WebApp:
         loop: Optional[asyncio.AbstractEventLoop] = None,
         static_dir: Optional[str | Path] = None,
         version: str = __version__,
+        demo: bool = False,
+        demo_dir: Optional[str | Path] = None,
     ):
         self.tracker = tracker
         self.settings = settings
@@ -190,6 +192,8 @@ class WebApp:
         self.loop = loop
         self.static_dir = Path(static_dir or STATIC_DIR)
         self.version = version
+        self.demo = bool(demo)
+        self.demo_dir = Path(demo_dir) if demo_dir else None
         self.started_at = time.time()
 
         self._system_lock = threading.Lock()
