@@ -1637,7 +1637,9 @@
 
     // Global Keyboard Shortcuts ('/' for search, 'Escape' for modals/drawers)
     document.addEventListener('keydown', (e) => {
-      if (e.key === '/' && document.activeElement.tagName !== 'INPUT') {
+      const galleryView = document.getElementById('galleryView');
+      const galleryOpen = galleryView && !galleryView.hidden;
+      if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && !galleryOpen) {
         e.preventDefault();
         dom.ledgerSearchInput.focus();
       } else if (e.key === 'Escape') {

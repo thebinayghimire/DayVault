@@ -80,6 +80,14 @@ STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/static/motion-navigation.js": ("motion-navigation.js", "text/javascript; charset=utf-8"),
     "/motion-feedback.js": ("motion-feedback.js", "text/javascript; charset=utf-8"),
     "/static/motion-feedback.js": ("motion-feedback.js", "text/javascript; charset=utf-8"),
+    "/gallery.css": ("gallery.css", "text/css; charset=utf-8"),
+    "/static/gallery.css": ("gallery.css", "text/css; charset=utf-8"),
+    "/gallery-timeline.js": ("gallery-timeline.js", "text/javascript; charset=utf-8"),
+    "/static/gallery-timeline.js": ("gallery-timeline.js", "text/javascript; charset=utf-8"),
+    "/gallery-lightbox.js": ("gallery-lightbox.js", "text/javascript; charset=utf-8"),
+    "/static/gallery-lightbox.js": ("gallery-lightbox.js", "text/javascript; charset=utf-8"),
+    "/gallery.js": ("gallery.js", "text/javascript; charset=utf-8"),
+    "/static/gallery.js": ("gallery.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
@@ -181,6 +189,7 @@ class WebApp:
         version: str = __version__,
         demo: bool = False,
         demo_dir: Optional[str | Path] = None,
+        demo_cache_dir: Optional[str | Path] = None,
         thumbs=None,
         preview_cache=None,
     ):
@@ -199,6 +208,7 @@ class WebApp:
         self.version = version
         self.demo = bool(demo)
         self.demo_dir = Path(demo_dir) if demo_dir else None
+        self.demo_cache_dir = Path(demo_cache_dir) if demo_cache_dir else None
         self._thumbs = thumbs
         self._preview_cache = preview_cache
         self._gallery = GalleryRepository(tracker)
@@ -246,7 +256,20 @@ class WebApp:
     def preview_cache(self) -> PreviewCache:
         if self._preview_cache is None:
             cache_mb = int(self.settings.get().get("gallery_cache_mb", 500) or 500)
-            self._preview_cache = PreviewCache(cap_bytes=cache_mb * 1024 * 1024)
+            root = None
+            if self.demo and self.demo_cache_dir is not None:
+                root = self.demo_cache_dir
+            elif self.demo and self.demo_dir is not None:
+                root = self.demo_dir.parent / "cache"
+            if root is not None:
+                root.mkdir(parents=True, exist_ok=True)
+                self._preview_cache = PreviewCache(
+                    root=root, cap_bytes=cache_mb * 1024 * 1024
+                )
+            else:
+                self._preview_cache = PreviewCache(
+                    cap_bytes=cache_mb * 1024 * 1024
+                )
         return self._preview_cache
 
     def system_snapshot(self) -> Dict[str, Any]:
@@ -1245,6 +1268,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             {
                 "ok": True,
                 "assets": total,
+                "demo": bool(self.app.demo),
                 **stats,
                 "thumbs": thumbs,
                 "previews": previews,

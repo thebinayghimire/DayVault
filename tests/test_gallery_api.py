@@ -67,6 +67,7 @@ def gallery_env(tmp_path, monkeypatch):
         static_dir=Path(__file__).resolve().parents[1] / "dayvault" / "static",
         demo=True,
         demo_dir=layout.media_dir,
+        demo_cache_dir=layout.cache_dir,
         thumbs=thumbs,
         preview_cache=cache,
     )
@@ -345,3 +346,71 @@ def test_security_headers_allow_only_local_media(gallery_env):
     assert "img-src 'self' data: blob:" in csp
     assert "media-src 'self' blob:" in csp
     assert "default-src 'self'" in csp
+
+
+def test_demo_preview_cache_stays_inside_demo_root(tmp_path, monkeypatch):
+    """Demo-mode preview cache must not touch the real ~/.dayvault/cache."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DAYVAULT_DEMO_ROOT", str(tmp_path / "demo-root"))
+    root = tmp_path / "demo-data-2"
+    generate_demo(6, seed=5, root=root)
+    layout = DemoLayout.build(root)
+    tracker = UploadTracker(db_path=layout.db_path)
+    settings = SettingsStore(path=tmp_path / "settings.json")
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        app = WebApp(
+            tracker=tracker,
+            settings=settings,
+            events=EventBus(history_size=4),
+            coordinator=DemoCoordinator(tracker),
+            scheduler=DemoScheduler(),
+            monitor=FakeMonitor(),
+            staging_dir=layout.staging_dir,
+            loop=loop,
+            static_dir=Path(__file__).resolve().parents[1] / "dayvault" / "static",
+            demo=True,
+            demo_dir=layout.media_dir,
+        )
+        cache = app.preview_cache()
+        path = cache.stats()["path"]
+        assert str(root) in path
+        assert str(tmp_path / "home") not in path
+        assert cache.stats()["cap_bytes"] > 0
+    finally:
+        tracker.close()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=3)
+        loop.close()
+
+
+def test_gallery_static_assets_are_served(gallery_env):
+    port = gallery_env["port"]
+    for path, content_type in (
+        ("/static/gallery.css", "text/css"),
+        ("/static/gallery.js", "text/javascript"),
+        ("/static/gallery-lightbox.js", "text/javascript"),
+        ("/static/gallery-timeline.js", "text/javascript"),
+        ("/gallery.css", "text/css"),
+    ):
+        response, _, headers, raw = request(port, "GET", path, parse_json=False)
+        assert response.status == 200
+        assert headers["Content-Type"].startswith(content_type)
+        assert raw
+
+
+def test_index_html_refers_gallery_assets(gallery_env):
+    port = gallery_env["port"]
+    response, _, headers, raw = request(port, "GET", "/", parse_json=False)
+    assert response.status == 200
+    page = raw.decode("utf-8")
+    assert "galleryView" in page
+    assert 'id="galleryTimeline"' in page
+    assert 'id="galleryLightbox"' in page
+    assert '/static/gallery.css' in page
+    assert '/static/gallery.js' in page
+    assert '/static/gallery-lightbox.js' in page
+    assert '/static/gallery-timeline.js' in page
+    assert 'data-view-target="gallery"' in page

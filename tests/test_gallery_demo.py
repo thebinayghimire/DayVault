@@ -138,6 +138,14 @@ def test_cmd_gallery_demo_json(demo_root, capsys):
     assert payload["created"] is True
 
 
+def test_cli_regression_os_imported_for_demo_web():
+    """`dayvault web --demo` needs a module-level ``os`` import."""
+    import dayvault.cli as cli
+
+    assert hasattr(cli, "os")
+    assert cli.os.environ  # usable at runtime
+
+
 def test_demo_does_not_touch_real_ledger(demo_root, tmp_path, monkeypatch):
     real_home = tmp_path / "home"
     real_home.mkdir()

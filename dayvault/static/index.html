@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/motion-tokens.css" />
   <link rel="stylesheet" href="/static/motion-components.css" />
   <link rel="stylesheet" href="/static/motion-responsive.css" />
+  <link rel="stylesheet" href="/static/gallery.css" />
 </head>
 <body data-system-state="idle">
   <!-- Ambient OS Lighting Layer (Responds to idle | syncing | paused | error) -->
@@ -43,6 +44,11 @@
           <span class="brand-tag">ZERO-STORAGE ENGINE</span>
         </div>
       </div>
+
+      <nav class="view-switch" id="viewSwitch" aria-label="Primary views">
+        <button type="button" class="view-switch__btn is-active" data-view-target="dashboard" aria-pressed="true">Dashboard</button>
+        <button type="button" class="view-switch__btn" data-view-target="gallery" aria-pressed="false">Gallery</button>
+      </nav>
 
       <div class="header-status-cluster" role="region" aria-label="System connection and sync state">
         <!-- SSE Stream Connection Pill -->
@@ -783,6 +789,199 @@
     </section>
   </main>
 
+  <!-- GALLERY: date-organized, SQLite-first photo browser -->
+  <section class="gallery-shell" id="galleryView" hidden aria-labelledby="galleryHeading">
+    <header class="gallery-topbar">
+      <div class="gallery-heading">
+        <span class="gallery-eyebrow">LOCAL LEDGER · TELEGRAM ON DEMAND</span>
+        <h1 class="gallery-title" id="galleryHeading">Gallery</h1>
+        <p class="gallery-subtitle" id="gallerySubtitle">Loading your capture timeline…</p>
+      </div>
+
+      <div class="gallery-search-wrap">
+        <label class="visually-hidden" for="gallerySearchInput">Search the gallery</label>
+        <div class="gallery-search">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="8.75" cy="8.75" r="5.25" />
+            <path stroke-linecap="round" d="M12.6 12.6L16.5 16.5" />
+          </svg>
+          <input
+            type="search"
+            id="gallerySearchInput"
+            class="gallery-search__input"
+            placeholder="Search people, places, labels, filenames…"
+            autocomplete="off"
+            spellcheck="false"
+            aria-controls="gallerySuggestions"
+            aria-expanded="false"
+            aria-autocomplete="list"
+          />
+          <span class="gallery-search__spinner" id="gallerySearchSpinner" hidden aria-hidden="true"></span>
+          <button type="button" class="icon-btn icon-btn--sm" id="gallerySearchClearBtn" hidden aria-label="Clear gallery search">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path stroke-linecap="round" d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </div>
+        <div class="gallery-suggestions" id="gallerySuggestions" role="listbox" hidden></div>
+        <div class="gallery-chips" id="galleryActiveChips" aria-label="Active gallery filters"></div>
+      </div>
+
+      <div class="gallery-actions">
+        <span class="gallery-demo-badge" id="galleryDemoBadge" hidden>Demo data</span>
+        <button type="button" class="btn btn--ghost btn--sm" id="galleryPlacesBtn" aria-pressed="false">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 16s5.25-4.4 5.25-8.25a5.25 5.25 0 10-10.5 0C3.75 11.6 9 16 9 16z" />
+            <circle cx="9" cy="7.75" r="1.85" />
+          </svg>
+          <span>Places</span>
+        </button>
+        <button type="button" class="btn btn--ghost btn--sm" id="gallerySelectBtn" aria-pressed="false">Select</button>
+        <button type="button" class="btn btn--ghost btn--sm" id="galleryRestoreSelectedBtn" hidden>
+          Restore selected <span class="gallery-selection-count" id="gallerySelectionCount">0</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="gallery-layout">
+      <aside class="gallery-sidebar" aria-label="Gallery filters">
+        <section class="gallery-side-section">
+          <h2 class="gallery-side-title">Show</h2>
+          <div class="gallery-filter-group" id="galleryFilterGroup" role="group" aria-label="Filter by media type">
+            <button type="button" class="gallery-filter is-active" data-gallery-kind="" aria-pressed="true">All</button>
+            <button type="button" class="gallery-filter" data-gallery-kind="favorite" aria-pressed="false">Favorites</button>
+            <button type="button" class="gallery-filter" data-gallery-kind="photo" aria-pressed="false">Photos</button>
+            <button type="button" class="gallery-filter" data-gallery-kind="video" aria-pressed="false">Videos</button>
+            <button type="button" class="gallery-filter" data-gallery-kind="live" aria-pressed="false">Live</button>
+          </div>
+        </section>
+
+        <section class="gallery-side-section">
+          <div class="gallery-side-head">
+            <h2 class="gallery-side-title">People &amp; labels</h2>
+          </div>
+          <div class="gallery-tag-cloud" id="galleryTagCloud" aria-label="People, labels and albums"></div>
+        </section>
+
+        <section class="gallery-side-section">
+          <div class="gallery-side-head">
+            <h2 class="gallery-side-title">Places</h2>
+            <button type="button" class="gallery-text-btn" id="galleryAllPlacesBtn">View all</button>
+          </div>
+          <div class="gallery-place-list" id="galleryPlaceList"></div>
+        </section>
+
+        <section class="gallery-side-section gallery-side-section--calendar">
+          <div class="gallery-side-head">
+            <h2 class="gallery-side-title">Capture heatmap</h2>
+            <select class="gallery-year-select" id="galleryHeatmapYear" aria-label="Heatmap year"></select>
+          </div>
+          <div class="gallery-heatmap" id="galleryHeatmap" role="img" aria-label="Calendar heatmap of capture activity"></div>
+          <div class="gallery-heatmap-legend" aria-hidden="true">
+            <span>Less</span><i data-level="1"></i><i data-level="2"></i><i data-level="3"></i><i data-level="4"></i><span>More</span>
+          </div>
+        </section>
+      </aside>
+
+      <div class="gallery-main">
+        <div class="gallery-main-top">
+          <div class="gallery-status-line" id="galleryStatusLine" aria-live="polite">Preparing timeline…</div>
+          <nav class="gallery-scrubber" id="galleryScrubber" aria-label="Jump to a year or month"></nav>
+        </div>
+
+        <div class="gallery-timeline" id="galleryTimeline" aria-live="polite"></div>
+        <div class="gallery-empty" id="galleryEmpty" hidden>
+          <div class="gallery-empty__orb" aria-hidden="true"></div>
+          <h2 id="galleryEmptyTitle">No memories here yet</h2>
+          <p id="galleryEmptySub">Try another search or run `dayvault backfill-metadata` to index older uploads.</p>
+          <button type="button" class="btn btn--ghost btn--sm" id="galleryResetBtn">Reset filters</button>
+        </div>
+
+        <div class="gallery-places-view" id="galleryPlacesView" hidden>
+          <div class="gallery-places-head">
+            <button type="button" class="btn btn--ghost btn--sm" id="galleryPlacesBackBtn">Back to timeline</button>
+            <h2>Places</h2>
+          </div>
+          <div class="gallery-places-grid" id="galleryPlacesGrid"></div>
+        </div>
+
+        <div class="gallery-sentinel" id="gallerySentinel" aria-hidden="true"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- GALLERY LIGHTBOX -->
+  <div class="gallery-lightbox" id="galleryLightbox" role="dialog" aria-modal="true" aria-labelledby="galleryLbTitle" hidden>
+    <div class="gallery-lightbox__backdrop" data-lightbox-close="true"></div>
+    <div class="gallery-lightbox__chrome">
+      <header class="gallery-lightbox__header">
+        <div class="gallery-lightbox__identity">
+          <span class="gallery-lightbox__counter" id="galleryLbCounter">1 / 1</span>
+          <h2 class="gallery-lightbox__title" id="galleryLbTitle">Asset</h2>
+          <span class="gallery-lightbox__date" id="galleryLbDate"></span>
+        </div>
+        <div class="gallery-lightbox__tools">
+          <button type="button" class="icon-btn" id="galleryLbInfoBtn" aria-pressed="false" aria-label="Toggle metadata panel" title="Info (I)">
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <circle cx="9" cy="9" r="6.25" />
+              <path stroke-linecap="round" d="M9 8.1V12M9 5.9v.2" />
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="galleryLbCloseBtn" aria-label="Close lightbox" title="Close (Esc)">
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path stroke-linecap="round" d="M4.5 4.5l9 9M13.5 4.5l-9 9" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="gallery-lightbox__body">
+        <button type="button" class="gallery-lightbox__nav gallery-lightbox__nav--prev" id="galleryLbPrev" aria-label="Previous asset">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M14.5 5.5L8 12l6.5 6.5" /></svg>
+        </button>
+        <div class="gallery-lightbox__stage" id="galleryLbStage">
+          <div class="gallery-lightbox__placeholder" id="galleryLbPlaceholder" aria-hidden="true"></div>
+          <img id="galleryLbImage" alt="" draggable="false" hidden />
+          <video id="galleryLbVideo" controls playsinline hidden></video>
+          <div class="gallery-lightbox__spinner" id="galleryLbSpinner" hidden aria-label="Loading preview"></div>
+          <div class="gallery-lightbox__error" id="galleryLbError" hidden></div>
+        </div>
+        <button type="button" class="gallery-lightbox__nav gallery-lightbox__nav--next" id="galleryLbNext" aria-label="Next asset">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9.5 5.5L16 12l-6.5 6.5" /></svg>
+        </button>
+
+        <aside class="gallery-info" id="galleryLbInfo" aria-label="Asset metadata">
+          <div class="gallery-info__scroll">
+            <div class="gallery-info__head">
+              <span class="gallery-info__eyebrow">CAPTURE DETAILS</span>
+              <h3 id="galleryInfoTitle">—</h3>
+              <p id="galleryInfoDate">—</p>
+            </div>
+            <dl class="gallery-info__grid" id="galleryInfoGrid"></dl>
+            <div class="gallery-info__section" id="galleryInfoPlaceSection" hidden>
+              <h4>Place</h4>
+              <p id="galleryInfoPlace">—</p>
+              <a id="galleryInfoMapLink" class="gallery-info__map" href="#" target="_blank" rel="noopener noreferrer">Open in Maps ↗</a>
+            </div>
+            <div class="gallery-info__section" id="galleryInfoTagsSection" hidden>
+              <h4>People, labels &amp; albums</h4>
+              <div class="gallery-info__tags" id="galleryInfoTags"></div>
+            </div>
+            <div class="gallery-info__section">
+              <h4>Actions</h4>
+              <div class="gallery-info__actions">
+                <a class="btn btn--ghost btn--sm" id="galleryInfoDownload" href="#" download>Download original</a>
+                <button type="button" class="btn btn--ghost btn--sm" id="galleryInfoRestore">Restore</button>
+                <button type="button" class="btn btn--ghost btn--sm" id="galleryInfoMotion" hidden>Play motion</button>
+              </div>
+              <p class="gallery-info__note" id="galleryInfoNote"></p>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
   <!-- 6. MEDIA RECORD INSPECTOR DRAWER -->
   <div class="drawer-backdrop" id="recordDrawerBackdrop" hidden aria-hidden="true"></div>
   <aside
@@ -1229,5 +1428,8 @@
   <script src="/static/motion-navigation.js" defer></script>
   <script src="/static/motion-feedback.js" defer></script>
   <script src="/static/app.js" defer></script>
+  <script src="/static/gallery-timeline.js" defer></script>
+  <script src="/static/gallery-lightbox.js" defer></script>
+  <script src="/static/gallery.js" defer></script>
 </body>
 </html>

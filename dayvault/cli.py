@@ -9,6 +9,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -802,6 +803,7 @@ def _cmd_web_demo(args):
         watcher=None,
         demo=True,
         demo_dir=layout.media_dir,
+        demo_cache_dir=layout.cache_dir,
     )
     web = WebServer(
         app,
