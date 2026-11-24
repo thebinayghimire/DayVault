@@ -1167,6 +1167,35 @@ class UploadTracker:
             "fts5_available": bool(getattr(self, "fts5_available", False)),
         }
 
+    def gallery_backfill_pending(self, *, redownload: bool = False) -> int:
+        """Count ledger rows still missing gallery metadata."""
+        params: List[Any] = list(SUCCESS_STATUSES)
+        stale_clause = ""
+        if redownload:
+            from dayvault.metadata import META_VERSION
+
+            stale_clause = "OR (m.asset_id IS NOT NULL AND m.meta_version < ?)"
+            params.append(META_VERSION)
+        with self._lock:
+            row = self.conn.execute(
+                f"""
+                SELECT COUNT(*) AS count FROM uploads u
+                LEFT JOIN asset_meta m ON m.asset_id = u.id
+                WHERE u.status IN ({", ".join("?" for _ in SUCCESS_STATUSES)})
+                  AND (m.asset_id IS NULL {stale_clause})
+                """,
+                tuple(params),
+            ).fetchone()
+        return int(row["count"] or 0)
+
+    def gallery_last_backfill_at(self) -> Optional[str]:
+        """Most recent metadata write time, used by ``dayvault status``."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT MAX(updated_at) AS at FROM asset_meta"
+            ).fetchone()
+        return row["at"] or None
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------

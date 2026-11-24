@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from dayvault import __version__
+from dayvault.backfill import BackfillBusyError, BackfillRunner
 from dayvault.events import EventBus, format_heartbeat, format_retry
 from dayvault.fetch import (
     FetchError,
@@ -220,6 +221,7 @@ class WebApp:
         self._thumbs = thumbs
         self._preview_cache = preview_cache
         self._media_fetcher = None
+        self._backfill = None
         self._gallery = GalleryRepository(tracker)
         self.started_at = time.time()
 
@@ -306,6 +308,49 @@ class WebApp:
             except Exception:
                 pass
             self._media_fetcher = None
+
+    def backfill_runner(self) -> Optional[BackfillRunner]:
+        """Lazily build the metadata backfill runner (None in demo)."""
+        if self.demo:
+            return None
+        if self._backfill is None:
+            self._backfill = BackfillRunner(
+                self.tracker,
+                monitor=self.monitor,
+                events=self.events,
+                is_busy=self._sync_active,
+            )
+        return self._backfill
+
+    def _sync_active(self) -> bool:
+        coordinator = self.coordinator
+        if coordinator is None:
+            return False
+        try:
+            if callable(getattr(coordinator, "is_running", None)):
+                return bool(coordinator.is_running())
+            snapshot = coordinator.snapshot()
+            return bool(snapshot.get("active"))
+        except Exception:
+            return False
+
+    def start_backfill(self, limit: int = 200, redownload: bool = False) -> Dict[str, Any]:
+        """Schedule a backfill pass on the app loop and return its snapshot."""
+        runner = self.backfill_runner()
+        if runner is None:
+            raise RequestError(503, "Backfill is not available in this mode.")
+        if runner.snapshot().get("active"):
+            raise RequestError(409, "A backfill is already running.")
+        runner.limit = max(1, min(int(limit), 10_000))
+        runner.redownload = bool(redownload)
+        loop = self.loop
+
+        async def _run() -> None:
+            await asyncio.to_thread(runner.run)
+
+        future = asyncio.run_coroutine_threadsafe(_run(), loop)
+        future.add_done_callback(lambda _future: _future.result())
+        return runner.snapshot()
 
     def system_snapshot(self) -> Dict[str, Any]:
         now = time.monotonic()
@@ -1006,11 +1051,17 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/gallery/stats":
                 self._gallery_stats()
                 return
+            if path == "/api/gallery/backfill":
+                self._gallery_backfill_state()
+                return
             raise RequestError(404, "Not found.")
 
         if method == "POST":
             if app.demo:
                 raise RequestError(403, "Demo mode is read-only.")
+            if path == "/api/gallery/backfill":
+                self._gallery_backfill_start()
+                return
             if path.startswith("/api/gallery/assets/") and path.endswith("/fetch"):
                 self._gallery_fetch(path)
                 return
@@ -1459,6 +1510,12 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                     1 for state in states.values() if state.get("state") in ("error", "flood")
                 ),
             }
+        runner = self.app.backfill_runner()
+        backfill = runner.snapshot() if runner is not None else None
+        if backfill is not None and not self.app.demo:
+            backfill["pending"] = self.app.tracker.gallery_backfill_pending(
+                redownload=bool(backfill.get("redownload"))
+            )
         self.send_json(
             200,
             {
@@ -1469,8 +1526,35 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 "thumbs": thumbs,
                 "previews": previews,
                 "fetches": fetch_stats,
+                "backfill": backfill,
             },
         )
+
+    def _gallery_backfill_state(self) -> None:
+        runner = self.app.backfill_runner()
+        if runner is None:
+            raise RequestError(503, "Backfill is not available in this mode.")
+        snapshot = runner.snapshot()
+        snapshot["pending"] = self.app.tracker.gallery_backfill_pending(
+            redownload=bool(snapshot.get("redownload"))
+        )
+        self.send_json(200, {"ok": True, "backfill": snapshot})
+
+    def _gallery_backfill_start(self) -> None:
+        query = self._query()
+        limit = self._int_param(query, "limit", 200, 1, 10_000)
+        redownload = (query.get("redownload", [""])[0] or "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        try:
+            snapshot = self.app.start_backfill(limit=limit, redownload=redownload)
+        except RequestError as exc:
+            raise exc
+        except BackfillBusyError as exc:
+            raise RequestError(409, str(exc)) from exc
+        self.send_json(202, {"ok": True, "backfill": snapshot})
 
     def _gallery_restore(self, path: str) -> None:
         app = self.app

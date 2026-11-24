@@ -100,6 +100,47 @@ def cmd_status(args):
         print(f"    - {f['name']}: {f['mode']} (secure: {f['secure']})")
     print(f"\nOverall Security Check:  {'PASSED' if perm_audit['overall_secure'] else 'ATTENTION NEEDED'}")
     print("=" * 50)
+    print("\nGallery (rebuildable, SQLite-first):")
+    try:
+        from dayvault.preview import PreviewCache
+        from dayvault.thumbs import ThumbStore, thumbs_path
+        from dayvault.tracker import UploadTracker
+
+        store = ThumbStore(thumbs_path())
+        try:
+            tstats = store.stats()
+            print(f"  Thumbnails:            {tstats.get('count', 0):,} files")
+            print(f"  Thumb DB:              {_format_size(tstats.get('size_bytes', 0))}")
+        finally:
+            store.close()
+        cache = PreviewCache()
+        cstats = cache.stats()
+        cap_mb = int(cstats.get("cap_bytes", 0) or 0) // (1024 * 1024)
+        print(f"  Preview cache:         {_format_size(cstats.get('size_bytes', 0))} "
+              f"({cstats.get('count', 0):,} files, cap {cap_mb} MB)")
+        print(f"  Cache path:            {cstats.get('path')}")
+        try:
+            tracker = UploadTracker()
+            try:
+                mstats = tracker.gallery_metadata_stats()
+                pending = tracker.gallery_backfill_pending()
+                last = tracker.gallery_last_backfill_at()
+                print(f"  Indexed assets:        {mstats.get('metadata_count', 0):,} "
+                      f"(FTS5: {'yes' if mstats.get('fts5_available') else 'fallback'})")
+                print(f"  Backfill pending:      {pending:,}")
+                if last:
+                    print(f"  Last metadata write:   {str(last)[:19]}")
+            finally:
+                tracker.close()
+        except Exception as exc:
+            from dayvault.security import sanitize_error as _se
+
+            print(f"  Ledger stats:          unavailable ({_se(exc, 120)})")
+    except Exception as exc:
+        from dayvault.security import sanitize_error as _se
+
+        print(f"  Gallery stats:         unavailable ({_se(exc, 120)})")
+    print("=" * 50)
 
 
 def cmd_clear_credentials(args):
@@ -774,6 +815,9 @@ def _cmd_web_demo(args):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    from dayvault.security import install_gallery_log_filter
+
+    install_gallery_log_filter()
 
     layout = DemoLayout.build().ensure()
     if not layout.db_path.exists():
@@ -895,6 +939,82 @@ def cmd_gallery_demo(args):
     print("\nOpen it with: dayvault web --demo")
 
 
+def cmd_backfill_metadata(args):
+    """Backfill gallery metadata + thumbnails for older uploads."""
+    from dayvault.backfill import BackfillRunner
+    from dayvault.metadata import reset_thumb_store
+    from dayvault.system_monitor import SystemMonitor
+    from dayvault.tracker import UploadTracker
+
+    limit = int(getattr(args, "limit", 200) or 200)
+    redownload = bool(getattr(args, "redownload", False))
+    json_output = bool(getattr(args, "json", False))
+    tracker = UploadTracker()
+    try:
+        runner = BackfillRunner(
+            tracker,
+            monitor=SystemMonitor(),
+            limit=limit,
+            redownload=redownload,
+        )
+        if not json_output:
+
+            def _progress(snapshot):
+                print(
+                    f"\r  Backfill progress: {snapshot.get('done', 0)} done, "
+                    f"{snapshot.get('skipped', 0)} skipped, "
+                    f"{snapshot.get('failed', 0)} failed "
+                    f"(of {snapshot.get('total', 0)})",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            runner._progress = _progress
+
+        try:
+            snapshot = runner.run()
+        except KeyboardInterrupt:
+            runner.request_cancel()
+            snapshot = runner.snapshot()
+            print(file=sys.stderr)
+            print("Backfill cancelled by user.", file=sys.stderr)
+        finally:
+            reset_thumb_store()
+
+        if json_output:
+            print(json.dumps(snapshot, indent=2, sort_keys=True))
+            return
+
+        print(file=sys.stderr)
+        print("DayVault gallery metadata backfill")
+        print(f"  Scanned:   {snapshot.get('total', 0):,} candidate(s)")
+        print(f"  Completed: {snapshot.get('done', 0):,}")
+        print(f"  Skipped:   {snapshot.get('skipped', 0):,} (source not local yet)")
+        print(f"  Failed:    {snapshot.get('failed', 0):,}")
+        if snapshot.get("last_error"):
+            print(f"  Note:      {snapshot['last_error']}")
+        remaining = tracker.gallery_backfill_pending(redownload=redownload)
+        print(f"  Remaining: {remaining:,} (run again to resume)")
+    finally:
+        tracker.close()
+
+
+def cmd_cache_clear(args):
+    """Wipe rebuildable gallery caches (thumbs.db + preview/media LRU cache)."""
+    from dayvault.preview import clear_all_caches
+
+    result = clear_all_caches()
+    thumbs = result.get("thumbs") or {}
+    previews = result.get("previews") or {}
+    print("DayVault gallery cache clear")
+    print(f"  Thumbnails:  removed {thumbs.get('removed', 0):,} "
+          f"({_format_size(thumbs.get('freed_bytes', 0))})")
+    print(f"  Previews:    removed {previews.get('removed', 0):,} "
+          f"({_format_size(previews.get('freed_bytes', 0))})")
+    print("  All gallery caches are rebuildable from the source media.")
+
+
 def cmd_web(args):
     """Run the local dashboard, scheduler, and background sync coordinator."""
     if getattr(args, "demo", False):
@@ -916,6 +1036,9 @@ def cmd_web(args):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    from dayvault.security import install_gallery_log_filter
+
+    install_gallery_log_filter()
 
     tracker = UploadTracker()
     settings_store = SettingsStore()
@@ -1248,6 +1371,22 @@ def main():
     parser_gallery_demo.add_argument("--root", help="Override the demo root (default: ~/.dayvault/demo)")
     parser_gallery_demo.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser_gallery_demo.set_defaults(func=cmd_gallery_demo)
+
+    # gallery metadata backfill
+    parser_backfill = subparsers.add_parser(
+        "backfill-metadata",
+        help="Backfill gallery metadata + thumbnails for older uploads (resumable)",
+    )
+    parser_backfill.add_argument("--limit", type=int, default=200, help="Max assets per run (default: 200)")
+    parser_backfill.add_argument("--redownload", action="store_true", help="Re-extract rows with a stale meta_version")
+    parser_backfill.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser_backfill.set_defaults(func=cmd_backfill_metadata)
+
+    # gallery cache maintenance
+    parser_cache = subparsers.add_parser(
+        "cache-clear", help="Wipe rebuildable gallery caches (thumbs.db + preview cache)"
+    )
+    parser_cache.set_defaults(func=cmd_cache_clear)
 
     # launchd management
     parser_install = subparsers.add_parser("install-daemon", help="Install and load the DayVault LaunchAgent")
