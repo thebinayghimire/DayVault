@@ -53,7 +53,7 @@ DayVault acts as an **intelligent, zero-storage conveyor belt**:
 │ FRONTEND MOTION UI     │ Vanilla HTML5, CSS3 Tokens, ES6+ (No npm/CDN) │
 │ DAEMON & SCHEDULING    │ macOS launchd LaunchAgent, catch-up scheduler  │
 │ SYSTEM TELEMETRY       │ macOS pmset (power/battery/LPM), psutil       │
-│ TESTING FRAMEWORK      │ pytest, pytest-asyncio, unittest.mock (224/224)│
+│ TESTING FRAMEWORK      │ pytest, pytest-asyncio, unittest.mock (303/303)│
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -147,6 +147,14 @@ flowchart TD
   * On restore, downloads both assets and runs `makelive.make_live_photo()` to re-inject the Apple Content Identifier UUID, restoring interactive motion and sound in macOS and iOS.
 * **Dashboard Badging:** Shows red `LIVE` badges in the ledger table and adds a real-time reactive watcher status card in the telemetry sidebar.
 
+### Phase 6: Date-Organized Gallery (SQLite-First Photo Browser)
+* **SQLite-Only Browsing (`dayvault/gallery.py`, `dayvault/metadata.py`, `dayvault/thumbs.py`):** The timeline, heatmap, day-grouped grid, places, suggestions, and detail views read only the local SQLite ledger (`asset_meta` / `asset_tags` / FTS5) and `~/.dayvault/thumbs.db` (~300 px WebP/JPEG). Keyset pagination on `(taken_at_utc, asset_id)` — never `OFFSET`.
+* **On-Demand Telegram Streaming (`dayvault/fetch.py`):** The only gallery path that touches the network. `MediaFetcher` downloads preview/motion/original bytes into `<cache>/media/` (mode `0600`) with a 3-download semaphore, single flight per asset, FloodWait surfacing, and Live Photo companion fetches. Served back with Range support; originals are never re-downloaded for repeated views.
+* **LRU Preview Cache (`dayvault/preview.py`):** HEIC/RAW/TIFF → 2048 px JPEG via `sips`/ImageIO into `~/.dayvault/cache/` (default 500 MB, setting-configurable, purged to cap, mode `0700`). Both persistent stores are rebuildable and reported by `dayvault status`.
+* **Metadata Backfill (`dayvault/backfill.py`):** `dayvault backfill-metadata [--limit N] [--redownload]` is resumable and idempotent, respects busy-check / battery / network / cancellation guards, tracks `meta_version`, and streams progress over SSE. `dayvault cache-clear` wipes the rebuildable stores.
+* **Frontend (`gallery.css`, `gallery.js`, `gallery-lightbox.js`, `gallery-timeline.js`):** Sticky day sections, year/month scrubber, heatmap, debounced search with suggestion chips, places view, multi-select bulk restore, and a lightbox with keyboard/swipe/zoom and an EXIF info panel. Dark-first/light theme, reduced-motion support, and lazy loading via IntersectionObserver. Read-only except restore, with a `403` demo guard.
+* **Demo Isolation (`dayvault/demo.py`):** `gallery-demo` + `web --demo` generate and serve 5,000 synthetic assets under `~/.dayvault/demo/` with their own DB, thumbs, media, settings, staging, and cache — no real ledger or Telegram access.
+
 ---
 
 ## 6. Repository Layout & Module Guide
@@ -157,22 +165,29 @@ DayVault/
 │   ├── __init__.py               # Package metadata and public exports
 │   ├── __main__.py               # python -m dayvault entrypoint
 │   ├── auth.py                   # Telegram authentication & Saved Messages ping
+│   ├── backfill.py               # Resumable metadata/thumbnail backfill runner
 │   ├── cli.py                    # Command-line interface parser and commands
 │   ├── client.py                 # Telethon wrapper with MediaUploadBlockedError guard
 │   ├── coordinator.py            # SyncCoordinator (session lock, retries, guards)
 │   ├── daemon.py                 # macOS LaunchAgent plist manager
+│   ├── demo.py                   # Isolated synthetic gallery (gallery-demo, web --demo)
 │   ├── events.py                 # Bounded thread-safe EventBus with SSE support
+│   ├── fetch.py                  # On-demand Telegram MediaFetcher (3-concurrent, single-flight)
+│   ├── gallery.py                # GalleryRepository (SQLite-only read queries, keyset pagination)
 │   ├── icloud.py                 # Direct iCloud CloudKit streaming engine
 │   ├── keychain.py               # macOS Keychain integration under service 'DayVault'
+│   ├── metadata.py               # Metadata extraction, timezone grouping, asset_meta ingest
 │   ├── notifications.py          # Native macOS osascript notification dispatcher
 │   ├── photos.py                 # Read-only Apple Photos library discovery (osxphotos)
+│   ├── preview.py                # LRU PreviewCache (2048px HEIC→JPEG, cap/purge/clear)
 │   ├── restore.py                # RestoreService with atomic hardlinks & SHA-256 verify
 │   ├── sample_media.py           # Synthetic video & asset generation for testing
 │   ├── scheduler.py              # Autonomous scheduler loop with catch-up
-│   ├── security.py               # Masking, sanitization, loopback host validation
+│   ├── security.py               # Masking, sanitization, location redaction, host checks
 │   ├── session_manager.py        # Strict 0700/0600 directory & file permission auditor
 │   ├── settings.py               # Persistent atomic settings (~/.dayvault/settings.json)
 │   ├── system_monitor.py         # macOS pmset power, network, disk, and cleanup monitor
+│   ├── thumbs.py                 # ThumbStore (~300px WebP/JPEG, ~/.dayvault/thumbs.db)
 │   ├── tracker.py                # SQLite ledger (~/.dayvault/dayvault.db, WAL enabled)
 │   ├── uploader.py               # UploadSession, AVFoundation MOV->MP4, Batch albums
 │   ├── watcher.py                # macOS kqueue reactive WAL listener with debounce
@@ -182,6 +197,10 @@ DayVault/
 │       ├── style.css             # Design tokens, dot-matrix, responsive layout
 │       ├── app.js                # SSE client, REST API controller, table renderer
 │       ├── favicon.svg           # Vector icon
+│       ├── gallery.css           # Gallery grid, heatmap, lightbox, places styles
+│       ├── gallery.js            # Gallery controller: filters, search, selection, restore
+│       ├── gallery-timeline.js   # Day grouping, heatmap, lazy image loader, helpers
+│       ├── gallery-lightbox.js   # Lightbox: keyboard/swipe/zoom, info panel, fetch UI
 │       ├── motion-tokens.css     # Spring timing, durations, easing curves
 │       ├── motion-components.css # Drawer, modal, badge, and skeleton transitions
 │       ├── motion-responsive.css # Touch, hover, and prefers-reduced-motion queries
@@ -190,12 +209,17 @@ DayVault/
 │       ├── motion-scroll.js      # IntersectionObserver reveal triggers
 │       ├── motion-navigation.js  # Accessible drawer and modal transitions
 │       └── motion-feedback.js    # Staggered table reveals and status toast alerts
-├── tests/                        # Comprehensive Automated Test Suite (224 tests)
+├── tests/                        # Comprehensive Automated Test Suite (303 tests)
 │   ├── test_auth_flow.py         # Telegram auth and connection verification tests
 │   ├── test_client_security.py   # Upload guard and permission tests
 │   ├── test_coordinator.py       # Sync orchestration, retry, and guard tests
 │   ├── test_daemon.py            # Launchctl plist generation and status tests
 │   ├── test_events.py            # SSE bus, replay buffer, and formatting tests
+│   ├── test_gallery_api.py       # Gallery REST endpoints, keyset pagination, CSP tests
+│   ├── test_gallery_backfill.py  # Backfill runner, guards, log redaction tests
+│   ├── test_gallery_demo.py      # Demo dataset generation and isolation tests
+│   ├── test_gallery_fetch.py     # MediaFetcher, FloodWait, 202 fetch + Range tests
+│   ├── test_gallery_metadata.py  # Metadata extraction, timezone, thumbs, schema tests
 │   ├── test_icloud.py            # iCloud connection and media discovery tests
 │   ├── test_icloud_cleanup.py    # Zero-storage transient file cleanup guarantees
 │   ├── test_keychain.py          # Keychain read/write/masking tests
@@ -227,6 +251,10 @@ All DayVault application data resides in a private directory inside the user's h
 ├── dayvault.db-wal           # SQLite Write-Ahead Log
 ├── dayvault.db-shm           # SQLite Shared Memory
 ├── settings.json             # Atomic configuration store (mode 0600)
+├── thumbs.db                 # Gallery thumbnail store (rebuildable, mode 0600)
+├── cache/                    # Gallery LRU preview + media cache (mode 0700)
+│   ├── *.jpg                 # Generated 2048px previews
+│   └── media/                # On-demand Telegram downloads (mode 0600)
 ├── web.lock                  # flock single-instance lock file
 ├── logs/                     # Daemon execution logs (when running under launchd)
 │   ├── web.out.log
@@ -236,6 +264,11 @@ All DayVault application data resides in a private directory inside the user's h
 │   └── icloud/               # Mode 0700 pyicloud cookies and session tokens
 └── staging/                  # Mode 0700 transient buffer (guaranteed 0 MB when idle)
 ```
+
+`thumbs.db` and `cache/` are the only new persistent media stores. Both are
+disposable and rebuildable (`dayvault backfill-metadata` regenerates
+thumbnails, `dayvault cache-clear` wipes them) and both are reported by
+`dayvault status`. Demo mode keeps its own copies under `~/.dayvault/demo/`.
 
 ---
 
@@ -262,6 +295,12 @@ dayvault icloud-discover
 # 6. Run the local web dashboard + scheduler + reactive watcher
 dayvault web [--port 8080] [--no-scheduler]
 
+# 6b. Gallery: build the synthetic demo dataset, serve it, index, or wipe caches
+dayvault gallery-demo [--count 5000] [--force]
+dayvault web --demo [--port 8080]
+dayvault backfill-metadata [--limit 200] [--redownload] [--json]
+dayvault cache-clear
+
 # 7. Install/Manage the macOS LaunchAgent background daemon
 dayvault install-daemon [--port 8080]
 dayvault daemon-status
@@ -285,7 +324,7 @@ All network calls (Telegram MTProto, iCloud CloudKit, macOS Keychain, and Launch
 $ .venv/bin/pytest tests/ -v
 ============================= test session starts ==============================
 platform darwin -- Python 3.15.2, pytest-9.2.0 -- DayVault
-224 passed in 14.13s (100% test pass rate)
+303 passed in 23.86s (100% test pass rate)
 ```
 
 ---

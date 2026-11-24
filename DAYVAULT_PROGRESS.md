@@ -2,7 +2,7 @@
 
 **Git Branch:** `main`  
 **Version:** `0.4.0`  
-**Test Suite:** `224/224` passing (`.venv/bin/pytest tests/ -q`)
+**Test Suite:** `303/303` passing (`.venv/bin/pytest tests/ -q`)
 
 ---
 
@@ -24,6 +24,7 @@
 | **Phase 3: launchd Autostart** | **Complete** | `dayvault.daemon` generates a least-privilege LaunchAgent (`com.dayvault.web`), writes it atomically with mode `0600`, and never includes secrets. Installed and loaded on explicit user command. |
 | **Phase 4: Restore & Export** | **Complete** | `dayvault.restore` restores successful backups from Telegram with SHA-256 verification, conflict-safe names, atomic hard-link finalization, `0700`/`0600` permissions, one-at-a-time execution, a `restores` ledger, dashboard actions/history, and `restore` / `restore-list` CLI commands. |
 | **Phase 5: Apple Deep Hooks — Real-Time WAL Replication & Live Photos** | **Complete** | Kernel-level macOS `kqueue` reactive WAL listener (`Photos.sqlite-wal`) with sliding window debounce. Full Apple Live Photo twin support (`makelive.make_live_photo`), dual-asset Telegram streaming, bit-exact and preview restore with Live Photo metadata re-binding, AVFoundation Media Engine acceleration, and Nothing OS x Apple dashboard LIVE telemetry. |
+| **Phase 6: Date-Organized Gallery** | **Complete** | SQLite-first photo browser (`metadata.py`, `thumbs.py`, `gallery.py`, `preview.py`, `fetch.py`, `backfill.py`, `demo.py`) with timeline/heatmap/places/search/lightbox, on-demand Telegram streaming into an LRU cache, demo isolation, `backfill-metadata`, `cache-clear`, and gallery status reporting. M1–M6; see `docs/GALLERY_DECISIONS.md`. |
 
 ---
 
@@ -54,8 +55,15 @@
 - [`dayvault/notifications.py`](dayvault/notifications.py) — Argument-based `osascript` notifications with sanitized text.
 - [`dayvault/daemon.py`](dayvault/daemon.py) — LaunchAgent plist generation, atomic install/uninstall, and `launchctl` status parsing.
 - [`dayvault/watcher.py`](dayvault/watcher.py) — Kernel-level macOS `kqueue` reactive WAL listener (`Photos.sqlite-wal`) with sliding window debounce.
-- [`dayvault/static/`](dayvault/static/) — Vanilla `index.html`, `style.css`, `app.js`, and `favicon.svg`; no CDN, npm, or build step.
-- [`dayvault/cli.py`](dayvault/cli.py) — CLI entrypoint `dayvault` with subcommands: `auth`, `test`, `audit`, `set-credentials`, `status`, `clear-credentials`, `photos-discover`, `photos-export-test`, `icloud-auth`, `icloud-discover`, `icloud-stream`, `web`, `install-daemon`, `uninstall-daemon`, `daemon-status`, `restore`, `restore-list`.
+- [`dayvault/metadata.py`](dayvault/metadata.py) — Gallery metadata extraction (osxphotos → EXIF/ImageIO → pyicloud → AVFoundation), timezone-aware capture grouping, `asset_meta`/`asset_tags`/FTS5 ingest, thumbnail generation.
+- [`dayvault/thumbs.py`](dayvault/thumbs.py) — `ThumbStore` (~/.dayvault/thumbs.db, ~300 px WebP/JPEG), placeholder generation, `thumbs_path()`.
+- [`dayvault/gallery.py`](dayvault/gallery.py) — `GalleryRepository`: read-only SQLite queries for timeline/heatmap/assets/detail/places/suggest with keyset pagination.
+- [`dayvault/preview.py`](dayvault/preview.py) — LRU `PreviewCache` (`~/.dayvault/cache/`, configurable cap, mode 0700), 2048 px HEIC→JPEG conversion, recursive purge/stats/clear.
+- [`dayvault/fetch.py`](dayvault/fetch.py) — `MediaFetcher`: bounded (3-concurrent), single-flight on-demand Telegram downloads into `<cache>/media/` with FloodWait surfacing and Live Photo companion fetches.
+- [`dayvault/backfill.py`](dayvault/backfill.py) — `BackfillRunner`: resumable/idempotent metadata + thumbnail backfill with power/network/cancel guards and SSE progress.
+- [`dayvault/demo.py`](dayvault/demo.py) — Isolated synthetic gallery (`gallery-demo`, `web --demo`) with its own DB, thumbs, media, settings, staging, and cache.
+- [`dayvault/static/`](dayvault/static/) — Vanilla `index.html`, `style.css`, `app.js`, `favicon.svg`, plus gallery assets (`gallery.css`, `gallery.js`, `gallery-timeline.js`, `gallery-lightbox.js`); no CDN, npm, or build step.
+- [`dayvault/cli.py`](dayvault/cli.py) — CLI entrypoint `dayvault` with subcommands: `auth`, `test`, `audit`, `set-credentials`, `status`, `clear-credentials`, `photos-discover`, `photos-export-test`, `icloud-auth`, `icloud-discover`, `icloud-stream`, `web`, `gallery-demo`, `backfill-metadata`, `cache-clear`, `install-daemon`, `uninstall-daemon`, `daemon-status`, `restore`, `restore-list`.
 
 ### Automated Tests (`tests/`)
 
@@ -79,6 +87,11 @@ All tests use mocks for Keychain/network/system operations so real credentials a
 - `tests/test_security.py`
 - `tests/test_tracker_extended.py`
 - `tests/test_restore.py`
+- `tests/test_gallery_metadata.py`
+- `tests/test_gallery_demo.py`
+- `tests/test_gallery_api.py`
+- `tests/test_gallery_fetch.py`
+- `tests/test_gallery_backfill.py`
 
 ### Environment Dependencies
 Configured in [`pyproject.toml`](pyproject.toml) and [`requirements.txt`](requirements.txt):
@@ -140,6 +153,16 @@ dayvault uninstall-daemon
 
 # Scan Apple Photos library counts/formats
 dayvault photos-discover
+
+# Gallery: build the synthetic demo dataset and serve it
+dayvault gallery-demo [--count 5000]
+dayvault web --demo
+
+# Gallery: index metadata + thumbnails for older uploads (resumable)
+dayvault backfill-metadata [--limit 200] [--redownload] [--json]
+
+# Gallery: wipe rebuildable caches (thumbs.db + preview/media LRU cache)
+dayvault cache-clear
 
 # Restore a backup and inspect the restore ledger
 dayvault restore <ledger-id-or-asset-uuid>

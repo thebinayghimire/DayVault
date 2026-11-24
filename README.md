@@ -184,6 +184,65 @@ dayvault restore-list [--page 1] [--limit 50] [--json]
 
 ---
 
+## Date-Organized Gallery
+
+The dashboard includes a **Gallery** view that organizes every uploaded asset by
+capture date — timeline grid, heatmap, year/month scrubber, search, places, and
+a full-screen lightbox with EXIF details.
+
+Browsing is **SQLite-first**: the timeline, metadata, tags, places, and
+thumbnails all come from local databases and never touch the network. Telegram
+is contacted only on demand — when you open a preview, play a Live Photo motion
+clip, or download an original whose bytes aren't on disk yet. Downloads land in
+a bounded, mode-`0700` LRU cache (`~/.dayvault/cache/`, default 500 MB, cap
+configurable via `gallery_cache_mb` in Settings) and are served back with byte
+Range support, so repeated views never re-download.
+
+### Index older uploads
+
+Uploads that predate the gallery can be indexed in bulk (metadata + thumbnails),
+resumable and idempotent — run it again to finish any remaining work:
+
+```bash
+dayvault backfill-metadata [--limit 200] [--redownload] [--json]
+```
+
+It refuses to run while a sync is active, pauses on low battery or offline
+network, and can be stopped between assets. `--redownload` re-extracts rows
+whose extraction is outdated.
+
+### Rebuildable caches
+
+The only persistent media stores are `~/.dayvault/thumbs.db` (~300 px
+thumbnails) and `~/.dayvault/cache/` (previews + on-demand downloads). Both are
+disposable and rebuildable. `dayvault status` reports their size, and this
+wipes them:
+
+```bash
+dayvault cache-clear
+```
+
+### Try it without touching your real data
+
+```bash
+dayvault gallery-demo [--count 5000]   # build synthetic demo assets
+dayvault web --demo                    # serve the demo dashboard
+```
+
+Demo mode is fully isolated under `~/.dayvault/demo/` (own database, media,
+settings, and cache), is read-only — no Telegram fetch or restore — and never
+touches your real ledger or credentials.
+
+### Privacy posture
+
+- Gallery pages and the lightbox never send your photos anywhere: `img-src
+  'self' data: blob:` / `media-src 'self' blob:` under the existing strict CSP.
+- Logs are scrubbed of GPS coordinates, addresses, and place names at INFO+.
+- Restore (the only write path) reuses the existing verified `RestoreService`;
+  every other gallery action is read-only.
+
+---
+
 ## Running Automated Tests
 ```bash
 pytest tests/
