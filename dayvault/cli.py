@@ -992,6 +992,7 @@ def cmd_web(args):
         notifier=notifier,
         staging_dir=staging_dir,
         restore=restore_service,
+        engine=engine,
         watcher=wal_watcher,
     )
     web = WebServer(

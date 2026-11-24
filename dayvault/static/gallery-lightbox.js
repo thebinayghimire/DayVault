@@ -47,6 +47,8 @@
       this.dragging = null;
       this.lock = false;        // prevent nav during transition
       this.currentUrl = '';
+      this.fetchState = null;   // queued | fetching | flood | success | error
+      this.fetchTick = 0;
 
       this.bind();
     }
@@ -78,6 +80,41 @@
       this.updateNavButtons();
     }
 
+    setMediaState(state) {
+      this.fetchState = state ? state.state : null;
+      const item = this.currentItem();
+      const busy = state && ['queued', 'fetching', 'flood'].includes(state.state);
+      if (busy) {
+        this.spinner.hidden = false;
+        this.error.hidden = true;
+        const pct = state.percent;
+        this.spinner.setAttribute(
+          'aria-label',
+          pct != null ? `Fetching from Telegram ${pct}%` : 'Fetching from Telegram'
+        );
+        return;
+      }
+      this.spinner.hidden = true;
+      if (this.fetchState === 'success') {
+        this.error.hidden = true;
+        // Re-request the preview now that the original bytes are cached.
+        if (this.image.hidden) {
+          const url = item ? (item.preview_url || item.thumb_url || '') : '';
+          if (url) {
+            this.image.src = `${url}${url.indexOf('?') >= 0 ? '&' : '?'}t=${this.fetchTick++}`;
+            this.image.hidden = false;
+          }
+        } else {
+          const url = this.image.getAttribute('src');
+          if (url) this.image.src = `${url}${url.indexOf('?') >= 0 ? '&' : '?'}t=${this.fetchTick++}`;
+        }
+        this.setRestoreState('', 'idle');
+      } else if (this.fetchState === 'error') {
+        this.error.textContent = (state && state.error) || 'Could not fetch this asset from Telegram.';
+        this.error.hidden = false;
+      }
+    }
+
     showInfo() {
       this.root.setAttribute('data-info', this.root.getAttribute('data-info') === 'true' ? 'false' : 'true');
       if (this.root.getAttribute('data-info') === 'true' && this.current === null && this.hooks.onNeedDetail) {
@@ -88,6 +125,7 @@
     setDetail(detail) {
       if (!detail) return;
       this.current = detail;
+      if (detail.media_state) this.fetchState = detail.media_state.state;
       this.renderInfo();
       this.updateNavButtons();
     }
@@ -172,8 +210,7 @@
         this.image.onerror = () => {
           this.image.classList.remove('is-loaded');
           this.spinner.hidden = true;
-          this.error.textContent = 'This preview is not available until the original is fetched from Telegram.';
-          this.error.hidden = false;
+          this.buildErrorMessage(item);
         };
       }
       this.current = null;
@@ -193,6 +230,28 @@
       this.currentUrl = '';
       if (this.image) { this.image.onload = null; this.image.onerror = null; }
       if (this.video) { this.video.pause(); this.video.removeAttribute('src'); this.video.load(); }
+    }
+
+    buildErrorMessage(item) {
+      const canFetch = Boolean(
+        item && item.telegram_fetchable && typeof this.hooks.onFetch === 'function'
+      );
+      const text = canFetch
+        ? 'This file is stored on Telegram. Fetch it on demand to preview.'
+        : 'This preview is not available locally yet.';
+      this.error.textContent = '';
+      const label = document.createElement('span');
+      label.textContent = text;
+      this.error.appendChild(label);
+      if (canFetch) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn--ghost btn--sm gallery-lb-fetch-btn';
+        button.textContent = 'Fetch from Telegram';
+        button.addEventListener('click', () => this.hooks.onFetch(item));
+        this.error.appendChild(button);
+      }
+      this.error.hidden = false;
     }
 
     syncCounter() {

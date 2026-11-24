@@ -762,7 +762,16 @@
   color: #ffd7d4;
   font-size: 12.5px;
   text-align: center;
+  display: grid;
+  gap: 12px;
+  justify-items: center;
 }
+.gallery-lb-fetch-btn {
+  color: #fff !important;
+  border-color: rgba(255,255,255,.28) !important;
+}
+.gallery-lb-fetch-btn:hover { background: rgba(255,255,255,.1) !important; }
+.gallery-lb-fetch-btn[disabled] { opacity: .5; cursor: default; }
 .gallery-lightbox__nav {
   align-self: center;
   justify-self: center;

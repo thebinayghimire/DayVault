@@ -226,17 +226,26 @@ class PreviewCache:
             self.purge()
             return target
 
+    @staticmethod
+    def _iter_files(root: Path):
+        """Yield every final cache file (recursively), skipping transient parts."""
+        try:
+            for path in root.rglob("*"):
+                if not path.is_file():
+                    continue
+                if path.name.startswith("."):
+                    continue
+                yield path
+        except OSError:
+            return
+
     def purge(self) -> Dict[str, Any]:
         removed = 0
         freed = 0
         try:
-            files = [
-                path
-                for path in self.root.iterdir()
-                if path.is_file() and not path.name.startswith(".")
-            ]
+            files = list(self._iter_files(self.root))
         except OSError:
-            return {"removed": 0, "freed_bytes": 0, "size_bytes": 0}
+            files = []
         total = sum(path.stat().st_size for path in files if path.exists())
         if total > self.cap_bytes:
             files.sort(key=lambda path: path.stat().st_mtime)
@@ -257,10 +266,9 @@ class PreviewCache:
         total = 0
         count = 0
         try:
-            for path in self.root.iterdir():
-                if path.is_file():
-                    total += path.stat().st_size
-                    count += 1
+            for path in self._iter_files(self.root):
+                total += path.stat().st_size
+                count += 1
         except OSError:
             pass
         return {
@@ -277,16 +285,15 @@ class PreviewCache:
         freed = 0
         with self._lock:
             try:
-                entries = list(self.root.iterdir())
+                entries = [p for p in self.root.rglob("*") if p.is_file()]
             except OSError:
                 entries = []
             for path in entries:
                 try:
-                    if path.is_file():
-                        size = path.stat().st_size
-                        path.unlink()
-                        removed += 1
-                        freed += size
+                    size = path.stat().st_size
+                    path.unlink()
+                    removed += 1
+                    freed += size
                 except OSError:
                     continue
         return {"before": before, "removed": removed, "freed_bytes": freed}

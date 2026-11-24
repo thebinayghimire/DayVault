@@ -612,6 +612,7 @@
       },
       onNeedMore: () => { if (!state.done && !state.loading) loadTimeline(false); },
       onNeedDetail: (item) => { if (item) fetchDetail(item.id); },
+      onFetch: (item) => { void fetchFromTelegram(item.id); },
       onClose: () => {},
     });
   }
@@ -622,6 +623,31 @@
       LIGHTBOX.setDetail(payload.item);
     } catch {
       /* detail is best-effort */
+    }
+  }
+
+  async function fetchFromTelegram(assetId) {
+    if (document.body.dataset.demo === 'true') return;
+    LIGHTBOX.setMediaState({ state: 'queued', percent: 0, error: null });
+    try {
+      await api(`/api/gallery/assets/${assetId}/fetch`, { method: 'POST' });
+    } catch (error) {
+      LIGHTBOX.setMediaState({ state: 'error', error: error.message });
+      return;
+    }
+    const deadline = Date.now() + 10 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      try {
+        const detail = await api(`/api/gallery/assets/${assetId}`);
+        const media = detail.item && detail.item.media_state;
+        if (media) {
+          LIGHTBOX.setMediaState(media);
+          if (media.state === 'success' || media.state === 'error') return;
+        }
+      } catch {
+        /* transient failure while polling */
+      }
     }
   }
 

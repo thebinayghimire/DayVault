@@ -38,6 +38,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from dayvault import __version__
 from dayvault.events import EventBus, format_heartbeat, format_retry
+from dayvault.fetch import (
+    FetchError,
+    FetchNotFoundError,
+    FetchUnavailableError,
+    MediaFetcher,
+)
 from dayvault.gallery import GalleryRepository
 from dayvault.preview import PreviewCache
 from dayvault.restore import (
@@ -183,6 +189,7 @@ class WebApp:
         notifier=None,
         staging_dir: str | Path,
         restore=None,
+        engine=None,
         watcher=None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         static_dir: Optional[str | Path] = None,
@@ -202,6 +209,7 @@ class WebApp:
         self.notifier = notifier
         self.staging_dir = Path(staging_dir)
         self.restore = restore
+        self.engine = engine
         self.watcher = watcher
         self.loop = loop
         self.static_dir = Path(static_dir or STATIC_DIR)
@@ -211,6 +219,7 @@ class WebApp:
         self.demo_cache_dir = Path(demo_cache_dir) if demo_cache_dir else None
         self._thumbs = thumbs
         self._preview_cache = preview_cache
+        self._media_fetcher = None
         self._gallery = GalleryRepository(tracker)
         self.started_at = time.time()
 
@@ -271,6 +280,32 @@ class WebApp:
                     cap_bytes=cache_mb * 1024 * 1024
                 )
         return self._preview_cache
+
+    def media_fetcher(self) -> Optional[MediaFetcher]:
+        """Lazily build the on-demand Telegram media fetcher (None in demo)."""
+        if self.demo:
+            return None
+        if self._media_fetcher is None:
+            if self.engine is None:
+                return None
+            cache_mb = int(self.settings.get().get("gallery_cache_mb", 500) or 500)
+            root = self.preview_cache().root
+            self._media_fetcher = MediaFetcher(
+                engine=self.engine,
+                tracker=self.tracker,
+                events=self.events,
+                cache_root=root,
+                loop=self.loop,
+            )
+        return self._media_fetcher
+
+    def close_media_fetcher(self) -> None:
+        if self._media_fetcher is not None:
+            try:
+                self._media_fetcher.close()
+            except Exception:
+                pass
+            self._media_fetcher = None
 
     def system_snapshot(self) -> Dict[str, Any]:
         now = time.monotonic()
@@ -976,6 +1011,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         if method == "POST":
             if app.demo:
                 raise RequestError(403, "Demo mode is read-only.")
+            if path.startswith("/api/gallery/assets/") and path.endswith("/fetch"):
+                self._gallery_fetch(path)
+                return
             if path.startswith("/api/gallery/assets/") and path.endswith("/restore"):
                 self._gallery_restore(path)
                 return
@@ -1132,7 +1170,113 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             _safe_restore_row(row)
             for row in self.app.tracker.get_restores_for_upload(asset_id)
         ]
-        self.send_json(200, {"ok": True, "item": asset, "asset": asset, "restores": restores})
+        self._merge_media_state(asset, asset_id)
+        self.send_json(
+            200,
+            {"ok": True, "item": asset, "asset": asset, "restores": restores},
+        )
+
+    def _merge_media_state(
+        self,
+        asset: Dict[str, Any],
+        asset_id: int,
+    ) -> Dict[str, Any]:
+        """Attach fetchable flags + live fetcher state to an asset dict."""
+        row = self.app.tracker.get_upload(asset_id)
+        fetchable = bool(row and row.get("telegram_message_id"))
+        fetcher = self.app.media_fetcher()
+        asset["telegram_fetchable"] = bool(fetchable and fetcher is not None)
+        state = fetcher.state(asset_id) if (fetcher is not None and row) else None
+        if not state:
+            asset["media_state"] = {
+                "asset_id": asset_id,
+                "state": "idle",
+                "stage": None,
+                "percent": None,
+                "bytes_transferred": 0,
+                "total_bytes": 0,
+                "size_bytes": asset.get("size_bytes"),
+                "retry_after": None,
+                "error": None,
+            }
+            return asset
+        safe_state = {
+            "asset_id": state.get("asset_id"),
+            "state": state.get("state"),
+            "stage": state.get("stage"),
+            "percent": state.get("percent"),
+            "bytes_transferred": state.get("bytes_transferred"),
+            "total_bytes": state.get("total_bytes"),
+            "size_bytes": state.get("size_bytes"),
+            "retry_after": state.get("retry_after"),
+            "error": state.get("error"),
+        }
+        asset["media_state"] = safe_state
+        return asset
+
+    def _ensure_fetch(
+        self, asset_id: int, row: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Start the on-demand fetch for an asset and return its state."""
+        fetcher = self.app.media_fetcher()
+        if fetcher is None:
+            return None
+        if row is None:
+            row = self.app.tracker.get_upload(asset_id)
+        if not row or not row.get("telegram_message_id"):
+            return None
+        if fetcher.is_cached(asset_id, row):
+            state = fetcher.state(asset_id)
+            return state or {
+                "asset_id": asset_id,
+                "state": "success",
+                "stage": "done",
+                "percent": 100.0,
+                "size_bytes": 0,
+                "retry_after": None,
+                "error": None,
+            }
+        try:
+            return fetcher.start(asset_id)
+        except FetchError:
+            return None
+
+    def _send_fetching(self, state: Dict[str, Any]) -> None:
+        self.send_response(202)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Retry-After", "2")
+        body = json.dumps({"ok": True, "status": "fetching", **state}).encode("utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._apply_security_headers()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _gallery_fetch(self, path: str) -> None:
+        raw_id = path[len("/api/gallery/assets/") : -len("/fetch")].strip("/")
+        if not raw_id or "/" in raw_id:
+            raise RequestError(404, "Asset not found.")
+        try:
+            asset_id = int(raw_id)
+        except ValueError:
+            raise RequestError(404, "Asset not found.") from None
+        fetcher = self.app.media_fetcher()
+        if fetcher is None:
+            raise RequestError(
+                503, "On-demand Telegram fetching is not available in this mode."
+            )
+        row = self.app.tracker.get_upload(asset_id)
+        state = self._ensure_fetch(asset_id, row)
+        if state is None:
+            raise RequestError(404, "Asset not found or has no Telegram media.")
+        if state.get("state") == "success":
+            state["path"] = None  # never leak local paths to the browser
+            self.send_json(200, {"ok": True, "status": "ready", "item": {"id": asset_id, "media_state": state}})
+            return
+        state.pop("path", None)
+        self._send_fetching(state)
 
     def _gallery_thumb(self, asset_id: int) -> None:
         row = self.app.thumb_store().get(asset_id)
@@ -1186,7 +1330,16 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if source is None:
-            raise RequestError(503, "Preview is not available locally yet.")
+            fetcher = self.app.media_fetcher()
+            if fetcher is not None and row.get("telegram_message_id"):
+                state = self._ensure_fetch(asset_id, row)
+                if fetcher.is_cached(asset_id, row):
+                    source = fetcher.path_for(asset_id, row)
+                elif state is not None and state.get("state") != "success":
+                    self._send_fetching(state)
+                    return
+            if source is None:
+                raise RequestError(503, "Preview is not available locally yet.")
         cache = self.app.preview_cache()
         preview = cache.ensure(asset_id, source)
         if preview is None:
@@ -1220,6 +1373,17 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
 
     def _gallery_original(self, asset_id: int) -> None:
         row, source = self._media_path(asset_id)
+        fetched = False
+        if source is None:
+            fetcher = self.app.media_fetcher()
+            if fetcher is not None and row.get("telegram_message_id"):
+                state = self._ensure_fetch(asset_id, row)
+                if fetcher.is_cached(asset_id, row):
+                    source = fetcher.path_for(asset_id, row)
+                    fetched = True
+                elif state is not None and state.get("state") != "success":
+                    self._send_fetching(state)
+                    return
         if source is None:
             raise RequestError(503, "Original is not available locally.")
         query = self._query()
@@ -1241,6 +1405,24 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         row = self.app.tracker.get_upload(asset_id)
         if not row:
             raise RequestError(404, "Asset not found.")
+        fetcher = self.app.media_fetcher()
+        if fetcher is not None and row.get("is_live_photo"):
+            companion = fetcher.companion_path_for(asset_id, row)
+            if companion.exists() and companion.stat().st_size > 0:
+                self._serve_local_file(
+                    companion,
+                    self._content_type_for(companion),
+                    cache_control="private, max-age=3600",
+                    filename=sanitize_filename(
+                        row.get("companion_filename") or companion.name
+                    ),
+                )
+                return
+            if row.get("companion_telegram_message_id"):
+                state = self._ensure_fetch(asset_id, row)
+                if state is not None and state.get("state") != "success":
+                    self._send_fetching(state)
+                    return
         raise RequestError(503, "Motion video is not available locally.")
 
     def _gallery_places(self) -> None:
@@ -1263,6 +1445,20 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             total = int(
                 self.app.tracker.conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0]
             )
+        fetcher = self.app.media_fetcher()
+        fetch_stats = None
+        if fetcher is not None:
+            states = fetcher.all_states()
+            fetch_stats = {
+                "tracked": len(states),
+                "active": sum(
+                    1 for state in states.values() if state.get("state") in ("queued", "fetching")
+                ),
+                "success": sum(1 for state in states.values() if state.get("state") == "success"),
+                "errors": sum(
+                    1 for state in states.values() if state.get("state") in ("error", "flood")
+                ),
+            }
         self.send_json(
             200,
             {
@@ -1272,6 +1468,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 **stats,
                 "thumbs": thumbs,
                 "previews": previews,
+                "fetches": fetch_stats,
             },
         )
 
