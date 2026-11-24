@@ -38,12 +38,14 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from dayvault import __version__
 from dayvault.events import EventBus, format_heartbeat, format_retry
+from dayvault.gallery import GalleryRepository
+from dayvault.preview import PreviewCache
 from dayvault.restore import (
     RestoreBusyError,
     RestoreNotFoundError,
     RestoreUnavailableError,
 )
-from dayvault.security import is_loopback_host, sanitize_error, sanitize_text
+from dayvault.security import is_loopback_host, sanitize_error, sanitize_filename, sanitize_text
 from dayvault.settings import SettingsError, SettingsStore, SettingsValidationError
 from dayvault.tracker import UploadTracker
 
@@ -87,7 +89,8 @@ UPLOAD_SORTS = {"newest", "oldest"}
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+        "media-src 'self' blob:; "
         "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; "
         "form-action 'none'; frame-ancestors 'none'"
     ),
@@ -178,6 +181,8 @@ class WebApp:
         version: str = __version__,
         demo: bool = False,
         demo_dir: Optional[str | Path] = None,
+        thumbs=None,
+        preview_cache=None,
     ):
         self.tracker = tracker
         self.settings = settings
@@ -194,6 +199,9 @@ class WebApp:
         self.version = version
         self.demo = bool(demo)
         self.demo_dir = Path(demo_dir) if demo_dir else None
+        self._thumbs = thumbs
+        self._preview_cache = preview_cache
+        self._gallery = GalleryRepository(tracker)
         self.started_at = time.time()
 
         self._system_lock = threading.Lock()
@@ -222,6 +230,24 @@ class WebApp:
         except TimeoutError as exc:
             future.cancel()
             raise RequestError(504, "The operation timed out.") from exc
+
+    # -- gallery helpers ----------------------------------------------
+    @property
+    def gallery(self) -> GalleryRepository:
+        return self._gallery
+
+    def thumb_store(self):
+        if self._thumbs is None:
+            from dayvault.metadata import get_thumb_store
+
+            self._thumbs = get_thumb_store()
+        return self._thumbs
+
+    def preview_cache(self) -> PreviewCache:
+        if self._preview_cache is None:
+            cache_mb = int(self.settings.get().get("gallery_cache_mb", 500) or 500)
+            self._preview_cache = PreviewCache(cap_bytes=cache_mb * 1024 * 1024)
+        return self._preview_cache
 
     def system_snapshot(self) -> Dict[str, Any]:
         now = time.monotonic()
@@ -529,6 +555,109 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def send_binary(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        cache_control: str = "private, max-age=3600",
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self._apply_security_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def send_not_modified(self, etag: str, cache_control: str) -> None:
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        self._apply_security_headers()
+        self.end_headers()
+
+    def _serve_local_file(
+        self,
+        path: Path,
+        content_type: str,
+        *,
+        cache_control: str = "private, max-age=3600",
+        filename: Optional[str] = None,
+        download: bool = False,
+    ) -> None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            raise RequestError(404, "Media file not found.") from None
+        etag = f'"{int(path.stat().st_mtime)}-{size}"'
+        range_header = (self.headers.get("Range") or "").strip()
+        start, end = 0, size - 1
+        partial = False
+        if range_header.startswith("bytes=") and size > 0:
+            raw = range_header[len("bytes=") :].split(",", 1)[0].strip()
+            try:
+                if raw.startswith("-"):
+                    suffix = int(raw[1:])
+                    if suffix <= 0:
+                        raise ValueError
+                    start = max(0, size - suffix)
+                else:
+                    first, _, last = raw.partition("-")
+                    start = int(first)
+                    end = int(last) if last else size - 1
+                if start < 0 or end < start or start >= size:
+                    raise ValueError
+                end = min(end, size - 1)
+                partial = True
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self._apply_security_headers()
+                self.end_headers()
+                return
+
+        length = max(0, end - start + 1) if size else 0
+        status = 206 if partial else 200
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if filename:
+            disposition = "attachment" if download else "inline"
+            self.send_header(
+                "Content-Disposition", f'{disposition}; filename="{filename}"'
+            )
+        self._apply_security_headers()
+        self.end_headers()
+        if self.command == "HEAD" or not length:
+            return
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     # -- validation ----------------------------------------------------
     def _validate_host(self) -> None:
         host = self.headers.get("Host")
@@ -798,9 +927,35 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/inventory":
                 self.send_json(200, {"ok": True, "inventory": app.inventory()})
                 return
+            if path == "/api/gallery/timeline":
+                self._gallery_timeline()
+                return
+            if path == "/api/gallery/heatmap":
+                self._gallery_heatmap()
+                return
+            if path == "/api/gallery/assets":
+                self._gallery_assets()
+                return
+            if path.startswith("/api/gallery/assets/"):
+                self._gallery_asset_route(path)
+                return
+            if path == "/api/gallery/places":
+                self._gallery_places()
+                return
+            if path == "/api/gallery/suggest":
+                self._gallery_suggest()
+                return
+            if path == "/api/gallery/stats":
+                self._gallery_stats()
+                return
             raise RequestError(404, "Not found.")
 
         if method == "POST":
+            if app.demo:
+                raise RequestError(403, "Demo mode is read-only.")
+            if path.startswith("/api/gallery/assets/") and path.endswith("/restore"):
+                self._gallery_restore(path)
+                return
             if path.startswith("/api/uploads/") and path.endswith("/restore"):
                 self._start_restore(path)
                 return
@@ -843,6 +998,286 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             return
 
         raise RequestError(405, "Method not allowed.")
+
+    # -- gallery endpoints --------------------------------------------
+    def _gallery_filters(self) -> Dict[str, Any]:
+        query = self._query()
+
+        def one(name: str, default: str = "") -> str:
+            return (query.get(name, [default])[0] or "").strip()
+
+        filters: Dict[str, Any] = {
+            "kind": one("kind"),
+            "sort": (one("sort", "newest") or "newest").lower(),
+            "cursor": one("cursor"),
+            "place": one("place"),
+            "city": one("city"),
+            "country": one("country"),
+            "person": one("person"),
+            "label": one("label"),
+            "album": one("album"),
+            "q": one("q")[:200],
+            "favorite": one("favorite").lower() in ("1", "true", "yes"),
+            "has_gps": one("has_gps").lower() in ("1", "true", "yes"),
+            "limit": self._int_param(query, "limit", 80, 1, 200),
+        }
+        for name, minimum, maximum in (("year", 1970, 2200), ("month", 1, 12)):
+            raw = one(name)
+            if raw:
+                try:
+                    value = int(raw)
+                except ValueError:
+                    raise RequestError(400, f"{name} must be an integer.") from None
+                if value < minimum or value > maximum:
+                    raise RequestError(400, f"{name} is out of range.")
+                filters[name] = value
+        day = one("day")
+        if day:
+            try:
+                _dt.date.fromisoformat(day)
+            except ValueError:
+                raise RequestError(400, "day must be YYYY-MM-DD.") from None
+            filters["day"] = day
+        return filters
+
+    def _gallery_timeline(self) -> None:
+        filters = self._gallery_filters()
+        for key in ("sort", "cursor", "limit", "day"):
+            filters.pop(key, None)
+        payload = self.app.gallery.timeline(filters)
+        self.send_json(200, {"ok": True, **payload})
+
+    def _gallery_heatmap(self) -> None:
+        query = self._query()
+        year_raw = (query.get("year", [""])[0] or "").strip()
+        year = None
+        if year_raw:
+            try:
+                year = int(year_raw)
+            except ValueError:
+                raise RequestError(400, "year must be an integer.") from None
+            if year < 1970 or year > 2200:
+                raise RequestError(400, "year is out of range.")
+        self.send_json(200, {"ok": True, **self.app.gallery.heatmap(year)})
+
+    def _gallery_assets(self) -> None:
+        filters = self._gallery_filters()
+        try:
+            items, total, next_cursor = self.app.gallery.list_assets(filters)
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from None
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "items": items,
+                "assets": items,
+                "total": total,
+                "limit": filters.get("limit", 80),
+                "next_cursor": next_cursor,
+            },
+        )
+
+    def _gallery_asset_route(self, path: str) -> None:
+        suffix = path[len("/api/gallery/assets/") :].strip("/")
+        parts = suffix.split("/")
+        if not parts or not parts[0].isdigit():
+            raise RequestError(404, "Asset not found.")
+        asset_id = int(parts[0])
+        if len(parts) == 1:
+            self._gallery_asset_detail(asset_id)
+        elif len(parts) == 2:
+            action = parts[1]
+            if action == "thumb":
+                self._gallery_thumb(asset_id)
+            elif action == "preview":
+                self._gallery_preview(asset_id)
+            elif action == "original":
+                self._gallery_original(asset_id)
+            elif action == "motion":
+                self._gallery_motion(asset_id)
+            else:
+                raise RequestError(404, "Not found.")
+        else:
+            raise RequestError(404, "Not found.")
+
+    def _gallery_asset_detail(self, asset_id: int) -> None:
+        asset = self.app.gallery.get_asset(asset_id)
+        if not asset:
+            raise RequestError(404, "Asset not found.")
+        restores = [
+            _safe_restore_row(row)
+            for row in self.app.tracker.get_restores_for_upload(asset_id)
+        ]
+        self.send_json(200, {"ok": True, "item": asset, "asset": asset, "restores": restores})
+
+    def _gallery_thumb(self, asset_id: int) -> None:
+        row = self.app.thumb_store().get(asset_id)
+        if not row:
+            raise RequestError(404, "Thumbnail not generated yet.")
+        etag = f'"{row.get("etag") or asset_id}"'
+        cache_control = "private, max-age=31536000, immutable"
+        if (self.headers.get("If-None-Match") or "").strip() == etag:
+            self.send_not_modified(etag, cache_control)
+            return
+        self.send_binary(
+            200,
+            row["data"],
+            row.get("mime") or "image/webp",
+            cache_control=cache_control,
+            extra_headers={"ETag": etag},
+        )
+
+    def _media_path(self, asset_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[Path]]:
+        row = self.app.tracker.get_upload(asset_id)
+        if not row:
+            raise RequestError(404, "Asset not found.")
+        exported = row.get("exported_path")
+        if not exported or exported == "icloud_stream_transient":
+            return row, None
+        path = Path(str(exported)).expanduser()
+        if not path.is_absolute() or not path.exists():
+            return row, None
+        resolved = path.resolve()
+        if self.app.demo:
+            demo_dir = self.app.demo_dir
+            if demo_dir is None:
+                return row, None
+            demo_root = demo_dir.resolve()
+            if demo_root != resolved and demo_root not in resolved.parents:
+                return row, None
+        return row, resolved
+
+    def _gallery_preview(self, asset_id: int) -> None:
+        row, source = self._media_path(asset_id)
+        kind = (row.get("media_type") or "").lower()
+        if kind == "video":
+            thumb = self.app.thumb_store().get(asset_id)
+            if not thumb:
+                raise RequestError(404, "Video poster not generated yet.")
+            self.send_binary(
+                200,
+                thumb["data"],
+                thumb.get("mime") or "image/webp",
+                cache_control="private, max-age=86400",
+            )
+            return
+        if source is None:
+            raise RequestError(503, "Preview is not available locally yet.")
+        cache = self.app.preview_cache()
+        preview = cache.ensure(asset_id, source)
+        if preview is None:
+            raise RequestError(415, "Preview could not be generated for this format.")
+        self._serve_local_file(
+            preview,
+            "image/jpeg",
+            cache_control="private, max-age=86400",
+            filename=f"preview-{asset_id}.jpg",
+        )
+
+    @staticmethod
+    def _content_type_for(path: Path) -> str:
+        suffix = path.suffix.lower()
+        return {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".heic": "image/heic",
+            ".heif": "image/heif",
+            ".tif": "image/tiff",
+            ".tiff": "image/tiff",
+            ".mov": "video/quicktime",
+            ".mp4": "video/mp4",
+            ".m4v": "video/x-m4v",
+            ".avi": "video/x-msvideo",
+            ".mkv": "video/x-matroska",
+        }.get(suffix, "application/octet-stream")
+
+    def _gallery_original(self, asset_id: int) -> None:
+        row, source = self._media_path(asset_id)
+        if source is None:
+            raise RequestError(503, "Original is not available locally.")
+        query = self._query()
+        download = (query.get("download", [""])[0] or "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        filename = sanitize_filename(row.get("original_filename") or source.name)
+        self._serve_local_file(
+            source,
+            self._content_type_for(source),
+            cache_control="private, max-age=3600",
+            filename=filename,
+            download=download,
+        )
+
+    def _gallery_motion(self, asset_id: int) -> None:
+        row = self.app.tracker.get_upload(asset_id)
+        if not row:
+            raise RequestError(404, "Asset not found.")
+        raise RequestError(503, "Motion video is not available locally.")
+
+    def _gallery_places(self) -> None:
+        filters = self._gallery_filters()
+        limit = self._int_param(self._query(), "limit", 300, 1, 1000)
+        base = {k: v for k, v in filters.items() if k in ("year", "month")}
+        self.send_json(200, {"ok": True, "places": self.app.gallery.places(limit)})
+
+    def _gallery_suggest(self) -> None:
+        query = self._query()
+        text = (query.get("q", [""])[0] or "").strip()[:120]
+        limit = self._int_param(query, "limit", 16, 1, 16)
+        self.send_json(200, {"ok": True, **self.app.gallery.suggest(text, limit)})
+
+    def _gallery_stats(self) -> None:
+        stats = self.app.tracker.gallery_metadata_stats()
+        thumbs = self.app.thumb_store().stats()
+        previews = self.app.preview_cache().stats()
+        with self.app.tracker._lock:
+            total = int(
+                self.app.tracker.conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0]
+            )
+        self.send_json(
+            200,
+            {
+                "ok": True,
+                "assets": total,
+                **stats,
+                "thumbs": thumbs,
+                "previews": previews,
+            },
+        )
+
+    def _gallery_restore(self, path: str) -> None:
+        app = self.app
+        if app.restore is None:
+            raise RequestError(503, "Restore is not available in this mode.")
+        raw_id = path[len("/api/gallery/assets/") : -len("/restore")].strip("/")
+        if not raw_id or "/" in raw_id:
+            raise RequestError(404, "Asset not found.")
+        try:
+            asset_id = int(raw_id)
+        except ValueError:
+            raise RequestError(404, "Asset not found.") from None
+        try:
+            snapshot = app.run_coro(app.restore.start(asset_id), timeout=5.0)
+        except RestoreNotFoundError as exc:
+            raise RequestError(404, str(exc)) from exc
+        except RestoreUnavailableError as exc:
+            raise RequestError(409, str(exc)) from exc
+        except RestoreBusyError as exc:
+            raise RequestError(409, str(exc)) from exc
+        except Exception as exc:
+            if exc.__class__.__name__ == "TelegramAuthRequired":
+                raise RequestError(
+                    409,
+                    "Telegram authentication is required. Run `dayvault auth`.",
+                ) from exc
+            raise
+        self.send_json(202, {"ok": True, "restore": snapshot})
 
     # -- endpoint implementations -------------------------------------
     def _get_uploads(self) -> None:

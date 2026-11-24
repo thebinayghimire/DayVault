@@ -71,6 +71,7 @@ DEFAULTS: Dict[str, Any] = {
     "max_retries": 3,
     "retry_delay_seconds": 30,
     "storage_safety_margin_mb": 500,
+    "gallery_cache_mb": 500,
     "verify_after_upload": False,
     # UI aliases & controls
     "sync_interval_minutes": 15,
@@ -161,6 +162,8 @@ def validate_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             cleaned[key] = _require_int(key, value, 5, 3600)
         elif key == "storage_safety_margin_mb":
             cleaned[key] = _require_int(key, value, 100, 10_000)
+        elif key == "gallery_cache_mb":
+            cleaned[key] = _require_int(key, value, 10, 10_000)
         elif key in ("sync_interval_minutes", "batch_size", "min_battery_percent", "max_concurrent_uploads"):
             cleaned[key] = _require_int(key, value, 0, 100_000)
         elif key == "media_scope":
