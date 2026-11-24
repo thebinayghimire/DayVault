@@ -985,6 +985,22 @@ class ICloudZeroStorageUploader:
                 companion_filesize=item.companion_size,
             )
 
+            # Gallery bookkeeping runs inside the staging window. It is
+            # best-effort by design and can never affect upload success or the
+            # guaranteed purge in ``finally`` below.
+            try:
+                from dayvault.metadata import extract_and_store
+
+                await asyncio.to_thread(
+                    extract_and_store,
+                    self.tracker,
+                    row_id,
+                    transient_path,
+                    item=item,
+                )
+            except Exception:
+                pass
+
             _emit_progress(
                 progress_callback,
                 "uploading",

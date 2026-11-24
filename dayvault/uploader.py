@@ -676,6 +676,19 @@ class UploadSession:
             companion_filesize=comp_size,
             companion_sha256=comp_sha,
         )
+        # Gallery bookkeeping is strictly best-effort: a missing metadata field
+        # or thumbnail must never block the upload or its staging cleanup.
+        try:
+            from dayvault.metadata import extract_and_store
+
+            extract_and_store(
+                self.tracker,
+                self.row_id,
+                self.exported_path,
+                photo_info=self.photo_info,
+            )
+        except Exception:
+            pass
         return self.row_id
 
     def record_delivery(self, msg, converted: bool) -> Dict[str, Any]:

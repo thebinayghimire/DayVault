@@ -21,7 +21,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from dayvault.security import sanitize_error
+from dayvault.security import sanitize_error, sanitize_text
 
 logger = logging.getLogger("dayvault.tracker")
 
@@ -113,6 +113,91 @@ CREATE TABLE IF NOT EXISTS restores (
 );
 """
 
+CREATE_ASSET_META_TABLE = """
+CREATE TABLE IF NOT EXISTS asset_meta (
+    asset_id       INTEGER PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+    taken_at_utc   INTEGER NOT NULL,
+    tz_offset_min  INTEGER,
+    lat            REAL,
+    lon            REAL,
+    place_name     TEXT,
+    street         TEXT,
+    city           TEXT,
+    region         TEXT,
+    country        TEXT,
+    camera         TEXT,
+    lens           TEXT,
+    iso            INTEGER,
+    aperture       REAL,
+    shutter        TEXT,
+    focal_mm       REAL,
+    width          INTEGER,
+    height         INTEGER,
+    duration_s     REAL,
+    is_favorite    INTEGER NOT NULL DEFAULT 0,
+    kind           TEXT,
+    caption        TEXT,
+    placeholder    BLOB,
+    meta_source    TEXT,
+    meta_version   INTEGER NOT NULL DEFAULT 1,
+    updated_at     TEXT
+);
+"""
+
+CREATE_ASSET_TAGS_TABLE = """
+CREATE TABLE IF NOT EXISTS asset_tags (
+    asset_id  INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+    kind      TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (asset_id, kind, value)
+);
+"""
+
+CREATE_GALLERY_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_meta_taken ON asset_meta(taken_at_utc DESC, asset_id DESC);
+CREATE INDEX IF NOT EXISTS idx_meta_place ON asset_meta(country, region, city);
+CREATE INDEX IF NOT EXISTS idx_meta_kind ON asset_meta(kind);
+CREATE INDEX IF NOT EXISTS idx_meta_favorite ON asset_meta(is_favorite);
+CREATE INDEX IF NOT EXISTS idx_tags_kind_value ON asset_tags(kind, value);
+"""
+
+CREATE_FTS_TABLE = """
+CREATE VIRTUAL TABLE IF NOT EXISTS asset_fts USING fts5(
+    place,
+    people,
+    labels,
+    caption,
+    filename
+);
+"""
+
+META_FIELDS = (
+    "taken_at_utc",
+    "tz_offset_min",
+    "lat",
+    "lon",
+    "place_name",
+    "street",
+    "city",
+    "region",
+    "country",
+    "camera",
+    "lens",
+    "iso",
+    "aperture",
+    "shutter",
+    "focal_mm",
+    "width",
+    "height",
+    "duration_s",
+    "is_favorite",
+    "kind",
+    "caption",
+    "placeholder",
+    "meta_source",
+    "meta_version",
+)
+
 CREATE_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_uploads_uuid ON uploads(uuid);
 CREATE INDEX IF NOT EXISTS idx_uploads_status ON uploads(status);
@@ -194,12 +279,25 @@ class UploadTracker:
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.execute("PRAGMA busy_timeout=60000")
             self.conn.executescript(
-                CREATE_UPLOADS_TABLE + CREATE_SYNC_SESSIONS_TABLE + CREATE_RESTORES_TABLE
+                CREATE_UPLOADS_TABLE
+                + CREATE_SYNC_SESSIONS_TABLE
+                + CREATE_RESTORES_TABLE
+                + CREATE_ASSET_META_TABLE
+                + CREATE_ASSET_TAGS_TABLE
             )
             self._migrate_schema()
-            self.conn.executescript(CREATE_INDEXES)
+            self.conn.executescript(CREATE_INDEXES + CREATE_GALLERY_INDEXES)
+            self.fts5_available = self._create_fts()
             self.conn.commit()
         self._harden_permissions()
+
+    def _create_fts(self) -> bool:
+        try:
+            self.conn.executescript(CREATE_FTS_TABLE)
+            return True
+        except sqlite3.OperationalError:
+            logger.warning("SQLite FTS5 is unavailable; gallery search falls back to LIKE.")
+            return False
 
     # ------------------------------------------------------------------
     # Schema / permissions
@@ -957,6 +1055,117 @@ class UploadTracker:
                 (limit, offset),
             ).fetchall()
         return [dict(row) for row in rows], total
+
+    # ------------------------------------------------------------------
+    # Gallery metadata
+    # ------------------------------------------------------------------
+    def save_asset_metadata(self, asset_id: int, data: Dict[str, Any]) -> None:
+        """Insert or update one ``asset_meta`` row (idempotent)."""
+        if not data:
+            return
+        values: Dict[str, Any] = {}
+        for key in META_FIELDS:
+            if key in data:
+                values[key] = data[key]
+        if "taken_at_utc" not in values or values["taken_at_utc"] is None:
+            values["taken_at_utc"] = int(datetime.datetime.now().timestamp())
+        values.setdefault("meta_version", 1)
+        values.setdefault("is_favorite", 0)
+        values["is_favorite"] = 1 if values.get("is_favorite") else 0
+        values["updated_at"] = _utc_now()
+
+        columns = list(values.keys())
+        placeholders = ", ".join("?" for _ in columns)
+        assignments = ", ".join(f"{column}=excluded.{column}" for column in columns)
+        sql = (
+            f"INSERT INTO asset_meta (asset_id, {', '.join(columns)}) "
+            f"VALUES (?, {placeholders}) "
+            f"ON CONFLICT(asset_id) DO UPDATE SET {assignments}"
+        )
+        with self._lock:
+            self.conn.execute(sql, (int(asset_id), *[values[c] for c in columns]))
+            self.conn.commit()
+
+    def save_asset_tags(self, asset_id: int, tags: Sequence[Tuple[str, str]]) -> None:
+        """Replace the label/person/album tags for one asset."""
+        allowed = {"label", "person", "album"}
+        cleaned: List[Tuple[int, str, str]] = []
+        seen = set()
+        for kind, value in tags:
+            kind = str(kind or "").lower()
+            text = sanitize_text(value, 200)
+            if kind not in allowed or not text:
+                continue
+            key = (kind, text)
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append((int(asset_id), kind, text))
+        with self._lock:
+            self.conn.execute("DELETE FROM asset_tags WHERE asset_id = ?", (int(asset_id),))
+            if cleaned:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, kind, value) VALUES (?, ?, ?)",
+                    cleaned,
+                )
+            self.conn.commit()
+
+    def index_asset_search(
+        self,
+        asset_id: int,
+        *,
+        place: str = "",
+        people: str = "",
+        labels: str = "",
+        caption: str = "",
+        filename: str = "",
+    ) -> None:
+        """Update the FTS document for one asset (no-op without FTS5)."""
+        if not getattr(self, "fts5_available", False):
+            return
+        with self._lock:
+            self.conn.execute("DELETE FROM asset_fts WHERE rowid = ?", (int(asset_id),))
+            self.conn.execute(
+                """INSERT INTO asset_fts (rowid, place, people, labels, caption, filename)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    int(asset_id),
+                    sanitize_text(place, 400),
+                    sanitize_text(people, 400),
+                    sanitize_text(labels, 400),
+                    sanitize_text(caption, 400),
+                    sanitize_text(filename, 300),
+                ),
+            )
+            self.conn.commit()
+
+    def get_asset_meta(self, asset_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM asset_meta WHERE asset_id = ?", (int(asset_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_asset_tags(self, asset_id: int) -> List[Dict[str, str]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT kind, value FROM asset_tags WHERE asset_id = ? ORDER BY kind, value",
+                (int(asset_id),),
+            ).fetchall()
+        return [{"kind": row["kind"], "value": row["value"]} for row in rows]
+
+    def gallery_metadata_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            try:
+                count = int(
+                    self.conn.execute("SELECT COUNT(*) FROM asset_meta").fetchone()[0]
+                )
+            except sqlite3.Error:
+                count = 0
+        return {
+            "metadata_count": count,
+            "fts5_available": bool(getattr(self, "fts5_available", False)),
+        }
 
     # ------------------------------------------------------------------
     # Lifecycle
