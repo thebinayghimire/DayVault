@@ -1,8 +1,8 @@
 # DayVault — Project Architecture & Progress
 
 **Git Branch:** `main`  
-**Version:** `0.3.0`  
-**Test Suite:** `204/204` passing (`.venv/bin/pytest tests/ -q`)
+**Version:** `0.4.0`  
+**Test Suite:** `224/224` passing (`.venv/bin/pytest tests/ -q`)
 
 ---
 
@@ -23,6 +23,7 @@
 | **Phase 3: Local Web Dashboard** | **Complete** | `dayvault.web_server` serves a loopback-only, dependency-free dashboard with full REST API, SSE live updates, security headers, Host/Origin validation, and a 1 MB JSON body cap. |
 | **Phase 3: launchd Autostart** | **Complete** | `dayvault.daemon` generates a least-privilege LaunchAgent (`com.dayvault.web`), writes it atomically with mode `0600`, and never includes secrets. Installed and loaded on explicit user command. |
 | **Phase 4: Restore & Export** | **Complete** | `dayvault.restore` restores successful backups from Telegram with SHA-256 verification, conflict-safe names, atomic hard-link finalization, `0700`/`0600` permissions, one-at-a-time execution, a `restores` ledger, dashboard actions/history, and `restore` / `restore-list` CLI commands. |
+| **Phase 5: Apple Deep Hooks — Real-Time WAL Replication & Live Photos** | **Complete** | Kernel-level macOS `kqueue` reactive WAL listener (`Photos.sqlite-wal`) with sliding window debounce. Full Apple Live Photo twin support (`makelive.make_live_photo`), dual-asset Telegram streaming, bit-exact and preview restore with Live Photo metadata re-binding, AVFoundation Media Engine acceleration, and Nothing OS x Apple dashboard LIVE telemetry. |
 
 ---
 
@@ -52,6 +53,7 @@
 - [`dayvault/security.py`](dayvault/security.py) — Sanitizers, secret/phone redaction, filename safety, account masking, and loopback host checks.
 - [`dayvault/notifications.py`](dayvault/notifications.py) — Argument-based `osascript` notifications with sanitized text.
 - [`dayvault/daemon.py`](dayvault/daemon.py) — LaunchAgent plist generation, atomic install/uninstall, and `launchctl` status parsing.
+- [`dayvault/watcher.py`](dayvault/watcher.py) — Kernel-level macOS `kqueue` reactive WAL listener (`Photos.sqlite-wal`) with sliding window debounce.
 - [`dayvault/static/`](dayvault/static/) — Vanilla `index.html`, `style.css`, `app.js`, and `favicon.svg`; no CDN, npm, or build step.
 - [`dayvault/cli.py`](dayvault/cli.py) — CLI entrypoint `dayvault` with subcommands: `auth`, `test`, `audit`, `set-credentials`, `status`, `clear-credentials`, `photos-discover`, `photos-export-test`, `icloud-auth`, `icloud-discover`, `icloud-stream`, `web`, `install-daemon`, `uninstall-daemon`, `daemon-status`, `restore`, `restore-list`.
 
@@ -62,6 +64,7 @@ All tests use mocks for Keychain/network/system operations so real credentials a
 - `tests/test_client_security.py`
 - `tests/test_keychain.py`
 - `tests/test_photos_discovery.py`
+- `tests/test_watcher.py`
 - `tests/test_session_manager.py`
 - `tests/test_uploader_and_tracker.py`
 - `tests/test_icloud.py`

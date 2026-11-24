@@ -374,6 +374,7 @@ class RestoreService:
                 verify_required=verify_required,
                 conflict_renamed=tentative_renamed,
                 started_at=started_at,
+                is_live_photo=bool(row.get("is_live_photo")),
             )
             db_row_created = True
 
@@ -496,6 +497,47 @@ class RestoreService:
             except OSError:
                 logger.warning("Could not remove restore temp file %s", temp_path)
 
+            final_companion_path: Optional[Path] = None
+            if row.get("is_live_photo") and row.get("companion_telegram_message_id"):
+                comp_msg_id = int(row["companion_telegram_message_id"])
+                try:
+                    comp_message = await client.get_messages("me", ids=comp_msg_id)
+                    if isinstance(comp_message, list):
+                        comp_message = comp_message[0] if comp_message else None
+                    if comp_message and getattr(comp_message, "media", None):
+                        comp_ext = Path(row.get("companion_filename") or "motion.mov").suffix or ".MOV"
+                        comp_target_name = f"{final_path.stem}{comp_ext}"
+                        companion_temp_path = root / f".dayvault-restore-{restore_id}-companion.part"
+                        if companion_temp_path.exists():
+                            companion_temp_path.unlink()
+                        await client.download_media(comp_message, file=str(companion_temp_path))
+                        if companion_temp_path.exists() and companion_temp_path.stat().st_size > 0:
+                            os.chmod(companion_temp_path, 0o600)
+                            comp_size = companion_temp_path.stat().st_size
+                            final_companion_path, _ = _link_unique(root, comp_target_name, companion_temp_path)
+                            size_bytes += comp_size
+                            try:
+                                companion_temp_path.unlink()
+                            except OSError:
+                                pass
+
+                            try:
+                                import makelive
+                                makelive.make_live_photo(
+                                    str(final_path),
+                                    str(final_companion_path),
+                                    asset_id=row.get("live_photo_id"),
+                                )
+                                logger.info(
+                                    "Successfully rebound Live Photo pairing: %s <-> %s",
+                                    final_path.name,
+                                    final_companion_path.name,
+                                )
+                            except Exception as make_err:
+                                logger.debug("Could not rebind Live Photo metadata: %s", make_err)
+                except Exception as comp_err:
+                    logger.warning("Could not restore Live Photo companion video: %s", comp_err)
+
             self.tracker.update_restore_destination(
                 restore_id, str(final_path), renamed, filename=final_path.name
             )
@@ -523,6 +565,7 @@ class RestoreService:
                 integrity_match=integrity_match,
                 notes=notes,
                 completed_at=completed_at,
+                companion_restored_path=str(final_companion_path) if final_companion_path else None,
             )
             self._set_state(
                 active=False,
@@ -547,6 +590,8 @@ class RestoreService:
                     "integrity_match": integrity_match,
                     "verified": bool(integrity_match),
                     "preview": not verify_required,
+                    "is_live_photo": bool(row.get("is_live_photo")),
+                    "companion_path": str(final_companion_path) if final_companion_path else None,
                 },
                 level="success",
             )
@@ -562,6 +607,8 @@ class RestoreService:
                 "verified": bool(integrity_match),
                 "preview": not verify_required,
                 "conflict_renamed": renamed,
+                "is_live_photo": bool(row.get("is_live_photo")),
+                "companion_path": str(final_companion_path) if final_companion_path else None,
             }
 
         except asyncio.CancelledError:

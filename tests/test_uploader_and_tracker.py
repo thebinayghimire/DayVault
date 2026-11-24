@@ -7,7 +7,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
-from telethon.tl.types import MessageMediaPhoto, PhotoSize
+from telethon.tl.types import (
+    DocumentAttributeVideo,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    PhotoSize,
+)
 
 from dayvault.tracker import UploadTracker
 from dayvault.uploader import UploadSession, BatchUploadSession
@@ -280,3 +285,100 @@ def test_video_display_dimensions_orientation(tmp_path):
         assert w == 320
         assert h == 240
         assert duration >= 1
+
+
+@pytest.mark.asyncio
+async def test_upload_session_live_photo_twin_upload_mocked(tmp_path):
+    from PIL import Image
+
+    staging = tmp_path / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    staged_heic = staging / "IMG_7777.HEIC"
+    img = Image.new("RGB", (100, 100), color="blue")
+    img.save(staged_heic, "JPEG")
+
+    staged_mov = staging / "IMG_7777.MOV"
+    staged_mov.write_bytes(b"MOCK-QUICKTIME-VIDEO-BYTES-7777")
+
+    mock_photo = MagicMock()
+    mock_photo.uuid = "LIVE-PHOTO-UUID-7777"
+    mock_photo.original_filename = "IMG_7777.HEIC"
+    mock_photo.ismovie = False
+    mock_photo.isphoto = True
+    mock_photo.live_photo = True
+    mock_photo.path = str(staged_heic)
+    mock_photo.path_live_photo = str(staged_mov)
+    mock_photo.date = datetime.datetime(2026, 11, 24, 11, 0, 0)
+
+    # Mock msg 1 (photo)
+    mock_photo_size = MagicMock(spec=PhotoSize)
+    mock_photo_size.size = 2000
+    mock_tg_photo = MagicMock()
+    mock_tg_photo.id = 111222
+    mock_tg_photo.sizes = [mock_photo_size]
+    mock_media_photo = MagicMock(spec=MessageMediaPhoto)
+    mock_media_photo.photo = mock_tg_photo
+    mock_msg_photo = MagicMock()
+    mock_msg_photo.id = 88001
+    mock_msg_photo.media = mock_media_photo
+
+    # Mock msg 2 (video companion)
+    mock_doc = MagicMock()
+    mock_doc.id = 333444
+    mock_doc.size = 50000
+    mock_doc.attributes = [DocumentAttributeVideo(duration=3, w=1920, h=1080, supports_streaming=True)]
+    mock_media_doc = MagicMock(spec=MessageMediaDocument)
+    mock_media_doc.document = mock_doc
+    mock_msg_video = MagicMock()
+    mock_msg_video.id = 88002
+    mock_msg_video.media = mock_media_doc
+
+    mock_client = MagicMock()
+    mock_client.client = AsyncMock()
+    mock_client.client.send_file.side_effect = [mock_msg_photo, mock_msg_video]
+
+    tracker = UploadTracker(db_path=tmp_path / "live_db.sqlite")
+
+    with patch("dayvault.uploader.ApplePhotosManager") as mock_mgr_cls:
+        from dayvault.photos import compute_sha256
+        mock_mgr_cls.return_value.export_original_asset.return_value = {
+            "uuid": mock_photo.uuid,
+            "original_filename": mock_photo.original_filename,
+            "media_type": "photo",
+            "source_path": str(staged_heic),
+            "exported_path": str(staged_heic),
+            "filesize_bytes": staged_heic.stat().st_size,
+            "source_sha256": compute_sha256(staged_heic),
+            "exported_sha256": compute_sha256(staged_heic),
+            "checksum_verified": True,
+            "original_quality_preserved": True,
+            "creation_date": mock_photo.date.isoformat(),
+            "is_live_photo": True,
+            "live_photo_id": "MOCK-CONTENT-ID-7777",
+            "companion_source_path": str(staged_mov),
+            "companion_exported_path": str(staged_mov),
+            "companion_filesize_bytes": staged_mov.stat().st_size,
+            "companion_sha256": compute_sha256(staged_mov),
+        }
+
+        session = UploadSession(
+            photo_info=mock_photo,
+            tracker=tracker,
+            staging_dir=staging,
+            upload_mode="document",
+        )
+        session.export_original()
+        delivery = await session.upload_to_telegram(mock_client)
+
+        assert delivery["telegram_message_id"] == 88001
+        assert delivery["companion_telegram_message_id"] == 88002
+
+        row = tracker.get_upload(session.row_id)
+        assert row["is_live_photo"] == 1
+        assert row["live_photo_id"] == "MOCK-CONTENT-ID-7777"
+        assert row["telegram_message_id"] == 88001
+        assert row["companion_telegram_message_id"] == 88002
+        assert row["status"] == "uploaded"
+
+    tracker.close()
+

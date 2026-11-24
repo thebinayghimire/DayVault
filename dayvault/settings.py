@@ -51,6 +51,8 @@ DEFAULTS: Dict[str, Any] = {
     "schedule": "hourly",
     "realtime_interval_seconds": 60,
     "continuous_interval_minutes": 15,
+    "fsevents_enabled": True,
+    "fsevents_debounce_seconds": 5,
     # Upload
     "upload_mode": "preview",
     "media_type": "all",

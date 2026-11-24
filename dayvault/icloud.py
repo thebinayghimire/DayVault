@@ -86,6 +86,9 @@ class ICloudMediaItem:
     item_type: str  # 'movie' or 'image'
     is_video: bool
     asset: Any
+    is_live_photo: bool = False
+    companion_filename: Optional[str] = None
+    companion_size: Optional[int] = None
 
     @property
     def extension(self) -> str:
@@ -318,6 +321,18 @@ class ICloudPhotosManager:
             if media_type == "videos" and not is_video:
                 continue
 
+            is_live = bool(getattr(asset, "is_live_photo", False))
+            companion_filename = None
+            companion_size = None
+            if is_live and not is_video:
+                companion_filename = Path(filename).stem + ".MOV"
+                try:
+                    resources = getattr(asset, "resources", {})
+                    if resources and "original_video" in resources:
+                        companion_size = getattr(resources["original_video"], "size", None)
+                except Exception:
+                    pass
+
             item = ICloudMediaItem(
                 id=getattr(asset, "id", str(uuid.uuid4())),
                 filename=filename,
@@ -326,6 +341,9 @@ class ICloudPhotosManager:
                 item_type="movie" if is_video else "image",
                 is_video=is_video,
                 asset=asset,
+                is_live_photo=is_live,
+                companion_filename=companion_filename,
+                companion_size=companion_size,
             )
             setattr(item, "_discovered_at", time.time())
             items.append(item)
@@ -478,6 +496,7 @@ def stream_icloud_asset_to_file(
     chunk_size: int = 1024 * 1024,
     progress_callback: Optional[ProgressCallback] = None,
     should_cancel: Optional[CancelCheck] = None,
+    version: Optional[str] = None,
 ) -> str:
     """
     Stream an iCloud asset directly into dest_path and compute its SHA-256 hash.
@@ -503,7 +522,8 @@ def stream_icloud_asset_to_file(
         percent=0.0 if total else None,
     )
 
-    version = getattr(item, "_download_version", "original")
+    if version is None:
+        version = getattr(item, "_download_version", "original")
 
     # Proactively refresh token if asset was discovered >10m ago to prevent 410 Gone delays
     discovered_at = getattr(item, "_discovered_at", 0)
@@ -839,6 +859,13 @@ class ICloudZeroStorageUploader:
         transient_path = self.staging_dir / transient_name
         preview_converted_path: Optional[Path] = None
 
+        transient_companion_path: Optional[Path] = None
+        companion_converted_path: Optional[Path] = None
+        companion_thumb_path: Optional[Path] = None
+        companion_msg: Any = None
+        companion_sha256 = ""
+        live_photo_id: Optional[str] = None
+
         row_id: Optional[int] = None
         msg: Any = None
         source_sha256 = ""
@@ -927,6 +954,13 @@ class ICloudZeroStorageUploader:
                     f"Orig SHA-256: {source_sha256[:16]}..."
                 )
 
+            if item.is_live_photo and transient_path.exists():
+                try:
+                    import makelive
+                    live_photo_id = makelive.live_id(transient_path)
+                except Exception:
+                    pass
+
             row_id = self.tracker.record_upload(
                 uuid=item.id,
                 original_filename=item.filename,
@@ -941,9 +975,14 @@ class ICloudZeroStorageUploader:
                 notes=(
                     "Streamed directly from iCloud (Zero Mac Storage)"
                     + ("; HEIC converted to JPEG preview" if converted else "")
+                    + ("; Live Photo twin" if item.is_live_photo else "")
                 ),
                 sync_session_id=sync_session_id,
                 attempt_count=max(1, int(attempt_number)),
+                is_live_photo=item.is_live_photo,
+                live_photo_id=live_photo_id,
+                companion_filename=item.companion_filename,
+                companion_filesize=item.companion_size,
             )
 
             _emit_progress(
@@ -1025,6 +1064,64 @@ class ICloudZeroStorageUploader:
                 telegram_file_size=tg_file_size,
             )
             logger.info("Uploaded successfully to Telegram (Message ID: %s).", msg.id)
+
+            # If Live Photo, stream & upload companion motion video from iCloud
+            if item.is_live_photo:
+                try:
+                    transient_comp_name = f"transient_{uuid.uuid4().hex[:12]}_{item.companion_filename or 'motion.mov'}"
+                    transient_companion_path = self.staging_dir / transient_comp_name
+                    _emit_progress(progress_callback, "downloading", filename=item.companion_filename or "motion.mov")
+                    companion_sha256 = await asyncio.to_thread(
+                        stream_icloud_asset_to_file,
+                        item,
+                        transient_companion_path,
+                        1024 * 1024,
+                        progress_callback,
+                        cancel,
+                        "original_video",
+                    )
+                    comp_upload_target = transient_companion_path
+                    if self.upload_mode == "preview":
+                        companion_converted_path = await asyncio.to_thread(
+                            _convert_mov_to_mp4, transient_companion_path, self.staging_dir
+                        )
+                        if companion_converted_path != transient_companion_path:
+                            comp_upload_target = companion_converted_path
+                        w, h, duration = get_video_display_dimensions_and_duration(comp_upload_target)
+                        comp_attr = [
+                            DocumentAttributeVideo(duration=duration, w=w, h=h, supports_streaming=True)
+                        ]
+                        companion_thumb_path = generate_video_thumbnail(comp_upload_target, self.staging_dir)
+                        companion_msg = await client.client.send_file(
+                            "me",
+                            comp_upload_target,
+                            caption=f"🎬 Live Photo Motion Video\nOriginal: {item.companion_filename}\nID: {live_photo_id or 'N/A'}",
+                            force_document=False,
+                            supports_streaming=True,
+                            attributes=comp_attr,
+                            thumb=str(companion_thumb_path) if companion_thumb_path else None,
+                        )
+                    else:
+                        companion_msg = await client.client.send_file(
+                            "me",
+                            comp_upload_target,
+                            caption=f"🎬 Live Photo Motion Video: {item.companion_filename}",
+                            force_document=True,
+                            attributes=[DocumentAttributeFilename(item.companion_filename or "motion.mov")],
+                        )
+
+                    comp_file_id, comp_file_size, _ = _extract_telegram_media_metadata(companion_msg)
+                    self.tracker.update_live_photo_delivery(
+                        row_id=row_id,
+                        telegram_message_id=msg.id,
+                        companion_telegram_message_id=companion_msg.id,
+                        telegram_file_id=tg_file_id,
+                        telegram_file_size=tg_file_size,
+                        companion_telegram_file_id=comp_file_id,
+                    )
+                    logger.info("Live Photo companion uploaded successfully (Message ID: %s).", companion_msg.id)
+                except Exception as comp_err:
+                    logger.warning("Live Photo companion upload failed (still image safe in Telegram): %s", comp_err)
 
             _emit_progress(
                 progress_callback,
@@ -1108,8 +1205,14 @@ class ICloudZeroStorageUploader:
 
         finally:
             # ZERO MAC STORAGE GUARANTEE: wipe transient file and converted preview,
-            # then verify the deletion actually succeeded.
-            cleanup = self._cleanup_paths([transient_path, preview_converted_path])
+            # along with any Live Photo companion transient files, then verify deletion.
+            cleanup = self._cleanup_paths([
+                transient_path,
+                preview_converted_path,
+                transient_companion_path,
+                companion_converted_path,
+                companion_thumb_path,
+            ])
             if row_id is not None:
                 try:
                     self.tracker.record_cleanup(

@@ -99,3 +99,47 @@ def test_generate_sample_mp4_video(tmp_path):
     result_path = generate_sample_mp4_video(vid_path, width=160, height=120, num_frames=5)
     assert result_path.exists()
     assert result_path.stat().st_size > 0
+
+
+def test_export_original_live_photo_pair(tmp_path):
+    lib_dir = tmp_path / "Mock.photoslibrary"
+    lib_dir.mkdir()
+    orig_dir = lib_dir / "originals"
+    orig_dir.mkdir()
+
+    src_heic = orig_dir / "IMG_9999.HEIC"
+    src_heic.write_bytes(b"STILL-IMAGE-PAYLOAD-9999")
+    src_mov = orig_dir / "IMG_9999.MOV"
+    src_mov.write_bytes(b"MOTION-VIDEO-PAYLOAD-9999")
+
+    export_dir = tmp_path / "export"
+
+    mock_photo = MagicMock()
+    mock_photo.uuid = "MOCK-LIVE-UUID-9999"
+    mock_photo.original_filename = "IMG_9999.HEIC"
+    mock_photo.ismovie = False
+    mock_photo.isphoto = True
+    mock_photo.live_photo = True
+    mock_photo.path = str(src_heic)
+    mock_photo.path_live_photo = str(src_mov)
+    mock_photo.date = datetime.datetime(2026, 11, 24, 10, 0, 0)
+    mock_photo.original_filesize = src_heic.stat().st_size
+
+    def fake_export(dest, edited=False, overwrite=True):
+        target = Path(dest) / "IMG_9999.HEIC"
+        target.write_bytes(src_heic.read_bytes())
+        return [str(target)]
+
+    mock_photo.export = fake_export
+
+    with patch("osxphotos.PhotosDB"):
+        mgr = ApplePhotosManager(library_path=lib_dir)
+        res = mgr.export_original_asset(mock_photo, export_dir, verify_checksum=True)
+
+        assert res["is_live_photo"] is True
+        assert res["checksum_verified"] is True
+        assert res["companion_exported_path"] is not None
+        assert Path(res["companion_exported_path"]).exists()
+        assert res["companion_filesize_bytes"] == src_mov.stat().st_size
+        assert res["companion_sha256"] == compute_sha256(src_mov)
+

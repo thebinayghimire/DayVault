@@ -45,6 +45,8 @@ class FakeTelegram:
     async def get_messages(self, entity, ids=None):
         if self.error:
             raise self.error
+        if isinstance(self.message, dict):
+            return self.message.get(ids)
         return self.message
 
     async def download_media(self, message, file=None, progress_callback=None):
@@ -52,9 +54,13 @@ class FakeTelegram:
             raise self.error
         self.downloads += 1
         path = Path(file)
-        path.write_bytes(self.content)
+        if isinstance(self.content, dict):
+            payload = self.content.get(getattr(message, "id", None), b"live-data")
+        else:
+            payload = self.content
+        path.write_bytes(payload)
         if progress_callback:
-            progress_callback(len(self.content), len(self.content))
+            progress_callback(len(payload), len(payload))
         return str(path)
 
 
@@ -379,3 +385,59 @@ async def test_disk_space_guard_blocks_restore(tmp_path, tracker):
     with pytest.raises(RestoreError, match="disk space"):
         await service.restore_now(row_id)
     assert tracker.list_restores()[1] == 0
+
+
+@pytest.mark.asyncio
+async def test_live_photo_restore_downloads_both_and_rebinds(tmp_path, tracker):
+    still_msg = document_message(filename="IMG_9999.HEIC")
+    still_msg.id = 555
+    companion_msg = document_message(filename="IMG_9999.MOV", mime_type="video/quicktime")
+    companion_msg.id = 556
+
+    fake_tg = FakeTelegram(
+        message={555: still_msg, 556: companion_msg},
+        content={555: b"STILL-PIXELS-9999", 556: b"MOTION-VIDEO-9999"},
+    )
+
+    row_id = tracker.record_upload(
+        uuid="live-restore-1",
+        original_filename="IMG_9999.HEIC",
+        media_type="photo",
+        format="HEIC",
+        capture_date="2026-11-24T12:00:00",
+        original_filesize=len(b"STILL-PIXELS-9999"),
+        source_sha256=hashlib.sha256(b"STILL-PIXELS-9999").hexdigest(),
+        telegram_message_id=555,
+        status="verified",
+        upload_mode="document",
+        is_live_photo=True,
+        live_photo_id="APPLE-LIVE-UUID-RESTORE-TEST",
+        companion_filename="IMG_9999.MOV",
+        companion_filesize=len(b"MOTION-VIDEO-9999"),
+        companion_sha256=hashlib.sha256(b"MOTION-VIDEO-9999").hexdigest(),
+        companion_telegram_message_id=556,
+    )
+
+    dest_folder = tmp_path / "Recovered"
+    service, events = make_service(tmp_path, tracker, fake_tg)
+
+    result = await service.restore_now(row_id, dest_dir=dest_folder)
+    assert result["ok"] is True
+    assert result["is_live_photo"] is True
+    assert result["companion_path"] is not None
+
+    still_file = Path(result["destination_path"])
+    comp_file = Path(result["companion_path"])
+
+    assert still_file.exists()
+    assert comp_file.exists()
+    assert still_file.name == "IMG_9999.HEIC"
+    assert comp_file.name == "IMG_9999.MOV"
+    assert fake_tg.downloads == 2
+
+    # Check restore ledger entry
+    restore_row = tracker.get_restore(result["restore_id"])
+    assert restore_row["status"] == "completed"
+    assert restore_row["is_live_photo"] == 1
+    assert restore_row["companion_restored_path"] == str(comp_file)
+

@@ -55,8 +55,22 @@ def test_schema_contains_new_columns(tracker):
         "sync_session_id",
         "cleanup_verified",
         "cleanup_timestamp",
+        "is_live_photo",
+        "live_photo_id",
+        "companion_filename",
+        "companion_filesize",
+        "companion_sha256",
+        "companion_telegram_message_id",
+        "companion_telegram_file_id",
     ):
         assert name in columns
+
+    restore_columns = {
+        row[1] for row in tracker.conn.execute("PRAGMA table_info(restores)").fetchall()
+    }
+    for name in ("is_live_photo", "companion_restored_path"):
+        assert name in restore_columns
+
     tables = {
         row[0]
         for row in tracker.conn.execute(
@@ -304,3 +318,82 @@ def test_concurrent_writes_are_serialized(tracker):
 
     assert len(tracker.get_all_uploads()) == 40
     assert tracker.connection_ok() is True
+
+
+def test_live_photo_twin_lifecycle(tracker):
+    # Standard item
+    add(tracker, "std-1", status="uploaded")
+
+    # Live photo item
+    live_row_id = tracker.record_upload(
+        uuid="live-uuid-1",
+        original_filename="IMG_1001.HEIC",
+        media_type="photo",
+        format="HEIC",
+        capture_date="2026-11-24T10:00:00Z",
+        original_filesize=2_500_000,
+        source_sha256="still-sha-256",
+        is_live_photo=True,
+        live_photo_id="APPLE-LIVE-UUID-999",
+        companion_filename="IMG_1001.MOV",
+        companion_filesize=15_000_000,
+        companion_sha256="motion-sha-256",
+    )
+
+    row = tracker.get_upload(live_row_id)
+    assert row["is_live_photo"] == 1
+    assert row["live_photo_id"] == "APPLE-LIVE-UUID-999"
+    assert row["companion_filename"] == "IMG_1001.MOV"
+    assert row["companion_filesize"] == 15_000_000
+    assert row["companion_sha256"] == "motion-sha-256"
+    assert row["status"] == "pending"
+
+    # Simulate Telegram dual delivery
+    tracker.update_live_photo_delivery(
+        row_id=live_row_id,
+        telegram_message_id=5001,
+        companion_telegram_message_id=5002,
+        telegram_file_id="still-file-id",
+        telegram_file_size=2_400_000,
+        companion_telegram_file_id="motion-file-id",
+    )
+
+    updated = tracker.get_upload(live_row_id)
+    assert updated["status"] == "uploaded"
+    assert updated["telegram_message_id"] == 5001
+    assert updated["companion_telegram_message_id"] == 5002
+    assert updated["telegram_file_id"] == "still-file-id"
+    assert updated["companion_telegram_file_id"] == "motion-file-id"
+    assert updated["uploaded_at"] is not None
+
+    # Filter test: live filter
+    live_items, total = tracker.list_uploads(filter_name="live")
+    assert total == 1
+    assert live_items[0]["uuid"] == "live-uuid-1"
+
+    # Restore ledger tracking with live photo
+    restore_id = "rest_live_1"
+    tracker.create_restore(
+        restore_id=restore_id,
+        upload_id=live_row_id,
+        uuid="live-uuid-1",
+        filename="IMG_1001.HEIC",
+        destination_path="/tmp/IMG_1001.HEIC",
+        is_live_photo=True,
+    )
+    r_initial = tracker.get_restore(restore_id)
+    assert r_initial["is_live_photo"] == 1
+    assert r_initial["status"] == "pending"
+
+    tracker.finish_restore(
+        restore_id=restore_id,
+        status="completed",
+        companion_restored_path="/tmp/IMG_1001.MOV",
+        bytes_transferred=17_500_000,
+        integrity_match=True,
+    )
+    r_final = tracker.get_restore(restore_id)
+    assert r_final["status"] == "completed"
+    assert r_final["companion_restored_path"] == "/tmp/IMG_1001.MOV"
+    assert r_final["integrity_match"] == 1
+

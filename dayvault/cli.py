@@ -820,6 +820,22 @@ def cmd_web(args):
         settings=settings_store,
         restore_dir=DEFAULT_RESTORE_DIR,
     )
+
+    from dayvault.watcher import PhotosWALWatcher
+
+    def on_wal_change(trigger="fsevents"):
+        if settings_store.get().get("auto_sync_enabled", False):
+            if app.loop and app.loop.is_running() and not coordinator.is_running():
+                asyncio.run_coroutine_threadsafe(
+                    coordinator.request_start(trigger="fsevents"),
+                    app.loop,
+                )
+
+    wal_watcher = PhotosWALWatcher(
+        callback=on_wal_change,
+        debounce_seconds=float(settings_store.get().get("fsevents_debounce_seconds", 5.0)),
+    )
+
     app = WebApp(
         tracker=tracker,
         settings=settings_store,
@@ -830,6 +846,7 @@ def cmd_web(args):
         notifier=notifier,
         staging_dir=staging_dir,
         restore=restore_service,
+        watcher=wal_watcher,
     )
     web = WebServer(
         app,
@@ -868,6 +885,9 @@ def cmd_web(args):
         else:
             events.publish("scheduler_disabled", {"message": "Scheduler disabled by CLI flag."})
 
+        if settings_store.get().get("fsevents_enabled", True):
+            wal_watcher.start()
+
         print(f"DayVault dashboard: http://{host}:{port}", file=sys.stderr)
         if args.daemon:
             print("Running under launchd (no fork).", file=sys.stderr)
@@ -877,6 +897,7 @@ def cmd_web(args):
         try:
             await stop_event.wait()
         finally:
+            wal_watcher.stop()
             web.stop()
             try:
                 await scheduler.stop()

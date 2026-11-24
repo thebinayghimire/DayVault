@@ -172,6 +172,7 @@ class WebApp:
         notifier=None,
         staging_dir: str | Path,
         restore=None,
+        watcher=None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         static_dir: Optional[str | Path] = None,
         version: str = __version__,
@@ -185,6 +186,7 @@ class WebApp:
         self.notifier = notifier
         self.staging_dir = Path(staging_dir)
         self.restore = restore
+        self.watcher = watcher
         self.loop = loop
         self.static_dir = Path(static_dir or STATIC_DIR)
         self.version = version
@@ -382,6 +384,7 @@ def _status_payload(app: WebApp) -> Dict[str, Any]:
         "last_session": last_session,
         "inventory": app.inventory(),
         "restore": app.restore.snapshot() if app.restore is not None else None,
+        "watcher": app.watcher.status() if getattr(app, "watcher", None) is not None else None,
     }
 
 
@@ -692,6 +695,14 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                         "staging": {
                             "bytes": staging.get("size_bytes", 0),
                             "clean": staging.get("state") == "clean",
+                        },
+                        "watcher": {
+                            "running": bool((status.get("watcher") or {}).get("running", False)),
+                            "detail": (
+                                "kqueue reactive kernel listener active (0% CPU)"
+                                if (status.get("watcher") or {}).get("running")
+                                else "Watcher idle"
+                            ),
                         },
                     },
                 )

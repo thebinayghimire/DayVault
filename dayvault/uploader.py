@@ -650,6 +650,15 @@ class UploadSession:
             raise FileNotFoundError(f"Exported file not found: {self.exported_path}")
         is_video = bool(self.photo_info.ismovie)
         ext = Path(self.photo_info.original_filename).suffix.upper().lstrip(".")
+
+        exp = getattr(self, "export_result", {}) if isinstance(getattr(self, "export_result", {}), dict) else {}
+        is_live = bool(exp.get("is_live_photo", False))
+        comp_path = exp.get("companion_exported_path") if is_live else None
+        comp_name = Path(comp_path).name if comp_path else None
+        comp_size = exp.get("companion_filesize_bytes") if is_live else None
+        comp_sha = exp.get("companion_sha256") if is_live else None
+        live_id = exp.get("live_photo_id") if is_live else None
+
         self.row_id = self.tracker.record_upload(
             uuid=self.photo_info.uuid,
             original_filename=self.photo_info.original_filename,
@@ -661,6 +670,11 @@ class UploadSession:
             exported_path=self.exported_path,
             upload_mode=self.upload_mode,
             status="pending",
+            is_live_photo=is_live,
+            live_photo_id=live_id,
+            companion_filename=comp_name,
+            companion_filesize=comp_size,
+            companion_sha256=comp_sha,
         )
         return self.row_id
 
@@ -750,7 +764,72 @@ class UploadSession:
                     except OSError:
                         pass
 
-        return self.record_delivery(msg, converted)
+        delivery_info = self.record_delivery(msg, converted)
+
+        # Upload Live Photo companion video if present
+        exp = getattr(self, "export_result", {}) if isinstance(getattr(self, "export_result", {}), dict) else {}
+        is_live = bool(exp.get("is_live_photo", False))
+        comp_path = exp.get("companion_exported_path")
+        if is_live and comp_path and os.path.exists(comp_path):
+            comp_name = Path(comp_path).name
+            live_id = exp.get("live_photo_id")
+            comp_upload_target = comp_path
+            comp_converted = False
+            comp_thumb = None
+
+            if self.upload_mode == "preview":
+                mp4_path = _convert_mov_to_mp4(Path(comp_path), self.staging_dir)
+                if mp4_path != Path(comp_path):
+                    comp_upload_target = str(mp4_path)
+                    comp_converted = True
+                w, h, duration = get_video_display_dimensions_and_duration(comp_upload_target)
+                comp_attr = [
+                    DocumentAttributeVideo(duration=duration, w=w, h=h, supports_streaming=True)
+                ]
+                comp_thumb = generate_video_thumbnail(comp_upload_target, self.staging_dir)
+                try:
+                    comp_msg = await client.client.send_file(
+                        "me",
+                        comp_upload_target,
+                        caption=f"🎬 Live Photo Motion Video\nOriginal: {comp_name}\nID: {live_id or 'N/A'}",
+                        force_document=False,
+                        supports_streaming=True,
+                        attributes=comp_attr,
+                        thumb=str(comp_thumb) if comp_thumb else None,
+                    )
+                finally:
+                    if comp_thumb and comp_thumb.exists():
+                        try:
+                            comp_thumb.unlink()
+                        except OSError:
+                            pass
+                    if comp_converted and Path(comp_upload_target).exists() and Path(comp_upload_target) != Path(comp_path):
+                        try:
+                            Path(comp_upload_target).unlink()
+                        except OSError:
+                            pass
+            else:
+                comp_msg = await client.client.send_file(
+                    "me",
+                    comp_upload_target,
+                    caption=f"🎬 Live Photo Motion Video: {comp_name}",
+                    force_document=True,
+                    attributes=[DocumentAttributeFilename(comp_name)],
+                )
+
+            comp_file_id, comp_file_size, _ = _extract_telegram_media_metadata(comp_msg)
+            self.tracker.update_live_photo_delivery(
+                row_id=self.row_id,
+                telegram_message_id=msg.id,
+                companion_telegram_message_id=comp_msg.id,
+                telegram_file_id=delivery_info.get("telegram_file_id"),
+                telegram_file_size=delivery_info.get("telegram_file_size"),
+                companion_telegram_file_id=comp_file_id,
+            )
+            delivery_info["companion_telegram_message_id"] = comp_msg.id
+            delivery_info["companion_telegram_file_id"] = comp_file_id
+
+        return delivery_info
 
     async def verify_integrity(
         self,

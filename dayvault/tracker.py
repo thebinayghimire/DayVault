@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS uploads (
     sync_session_id       TEXT,
     cleanup_verified      INTEGER,
     cleanup_timestamp     TEXT,
+    is_live_photo         INTEGER NOT NULL DEFAULT 0,
+    live_photo_id         TEXT,           -- Apple Live Photo Content Identifier UUID
+    companion_filename    TEXT,           -- companion .mov filename
+    companion_filesize    INTEGER,        -- companion .mov size
+    companion_sha256      TEXT,           -- SHA-256 of companion .mov
+    companion_telegram_message_id INTEGER,
+    companion_telegram_file_id TEXT,
     notes                 TEXT,
     UNIQUE(uuid, telegram_message_id)
 );
@@ -97,6 +104,8 @@ CREATE TABLE IF NOT EXISTS restores (
     verify_required       INTEGER NOT NULL DEFAULT 0,
     integrity_match       INTEGER,
     conflict_renamed      INTEGER NOT NULL DEFAULT 0,
+    is_live_photo         INTEGER NOT NULL DEFAULT 0,
+    companion_restored_path TEXT,
     error                 TEXT,
     notes                 TEXT,
     started_at            TEXT NOT NULL,
@@ -110,6 +119,8 @@ CREATE INDEX IF NOT EXISTS idx_uploads_status ON uploads(status);
 CREATE INDEX IF NOT EXISTS idx_uploads_media_type ON uploads(media_type);
 CREATE INDEX IF NOT EXISTS idx_uploads_uploaded_at ON uploads(uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_uploads_sync_session ON uploads(sync_session_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_live_photo ON uploads(is_live_photo);
+CREATE INDEX IF NOT EXISTS idx_uploads_live_photo_id ON uploads(live_photo_id);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_started ON sync_sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_status ON sync_sessions(status);
 CREATE INDEX IF NOT EXISTS idx_restores_upload ON restores(upload_id);
@@ -125,6 +136,18 @@ _MIGRATION_COLUMNS = {
     "sync_session_id": "TEXT",
     "cleanup_verified": "INTEGER",
     "cleanup_timestamp": "TEXT",
+    "is_live_photo": "INTEGER NOT NULL DEFAULT 0",
+    "live_photo_id": "TEXT",
+    "companion_filename": "TEXT",
+    "companion_filesize": "INTEGER",
+    "companion_sha256": "TEXT",
+    "companion_telegram_message_id": "INTEGER",
+    "companion_telegram_file_id": "TEXT",
+}
+
+_RESTORES_MIGRATION_COLUMNS = {
+    "is_live_photo": "INTEGER NOT NULL DEFAULT 0",
+    "companion_restored_path": "TEXT",
 }
 
 _UPLOAD_FILTERS = {
@@ -133,6 +156,7 @@ _UPLOAD_FILTERS = {
     "photos": "media_type = 'photo'",
     "video": "media_type = 'video'",
     "videos": "media_type = 'video'",
+    "live": "is_live_photo = 1",
     "uploaded": "status IN ('uploaded', 'verified', 'verified_preview')",
     "failed": "status IN ('failed', 'interrupted')",
     "verified": "status = 'verified'",
@@ -196,6 +220,19 @@ class UploadTracker:
                     if name not in current:
                         raise
 
+        restore_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(restores)").fetchall()}
+        for name, definition in _RESTORES_MIGRATION_COLUMNS.items():
+            if name not in restore_cols:
+                try:
+                    self.conn.execute(f"ALTER TABLE restores ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError:
+                    current = {
+                        row[1]
+                        for row in self.conn.execute("PRAGMA table_info(restores)").fetchall()
+                    }
+                    if name not in current:
+                        raise
+
     def _harden_permissions(self) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):
             path = Path(str(self.db_path) + suffix)
@@ -234,6 +271,13 @@ class UploadTracker:
         notes: Optional[str] = None,
         sync_session_id: Optional[str] = None,
         attempt_count: int = 1,
+        is_live_photo: bool = False,
+        live_photo_id: Optional[str] = None,
+        companion_filename: Optional[str] = None,
+        companion_filesize: Optional[int] = None,
+        companion_sha256: Optional[str] = None,
+        companion_telegram_message_id: Optional[int] = None,
+        companion_telegram_file_id: Optional[str] = None,
     ) -> int:
         """Insert a new upload record and return its row ID."""
         now = _utc_now()
@@ -243,8 +287,11 @@ class UploadTracker:
                     uuid, original_filename, media_type, format, upload_mode, capture_date,
                     original_filesize, source_sha256, exported_path,
                     telegram_message_id, telegram_file_id, telegram_file_size,
-                    upload_timestamp, status, notes, sync_session_id, attempt_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    upload_timestamp, status, notes, sync_session_id, attempt_count,
+                    is_live_photo, live_photo_id, companion_filename,
+                    companion_filesize, companion_sha256,
+                    companion_telegram_message_id, companion_telegram_file_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     uuid,
                     original_filename,
@@ -263,6 +310,13 @@ class UploadTracker:
                     notes,
                     sync_session_id,
                     max(1, int(attempt_count)),
+                    1 if is_live_photo else 0,
+                    live_photo_id,
+                    companion_filename,
+                    companion_filesize,
+                    companion_sha256,
+                    companion_telegram_message_id,
+                    companion_telegram_file_id,
                 ),
             )
             self.conn.commit()
@@ -288,6 +342,41 @@ class UploadTracker:
                     last_error = NULL
                 WHERE id = ?""",
                 (telegram_message_id, telegram_file_id, telegram_file_size, now, row_id),
+            )
+            self.conn.commit()
+
+    def update_live_photo_delivery(
+        self,
+        row_id: int,
+        telegram_message_id: int,
+        companion_telegram_message_id: int,
+        telegram_file_id: Optional[str] = None,
+        telegram_file_size: Optional[int] = None,
+        companion_telegram_file_id: Optional[str] = None,
+    ) -> None:
+        """Update a Live Photo record after both still and companion delivery."""
+        now = _utc_now()
+        with self._lock:
+            self.conn.execute(
+                """UPDATE uploads SET
+                    telegram_message_id = ?,
+                    companion_telegram_message_id = ?,
+                    telegram_file_id = ?,
+                    telegram_file_size = ?,
+                    companion_telegram_file_id = ?,
+                    uploaded_at = ?,
+                    status = 'uploaded',
+                    last_error = NULL
+                WHERE id = ?""",
+                (
+                    telegram_message_id,
+                    companion_telegram_message_id,
+                    telegram_file_id,
+                    telegram_file_size,
+                    companion_telegram_file_id,
+                    now,
+                    row_id,
+                ),
             )
             self.conn.commit()
 
@@ -713,13 +802,16 @@ class UploadTracker:
         verify_required: bool = False,
         conflict_renamed: bool = False,
         started_at: Optional[str] = None,
+        is_live_photo: bool = False,
+        companion_restored_path: Optional[str] = None,
     ) -> None:
         with self._lock:
             self.conn.execute(
                 """INSERT INTO restores
                     (id, upload_id, uuid, filename, destination_path, expected_sha256,
-                     status, verify_required, conflict_renamed, started_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+                     status, verify_required, conflict_renamed, is_live_photo,
+                     companion_restored_path, started_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)""",
                 (
                     restore_id,
                     int(upload_id),
@@ -729,6 +821,8 @@ class UploadTracker:
                     expected_sha256,
                     int(bool(verify_required)),
                     int(bool(conflict_renamed)),
+                    1 if is_live_photo else 0,
+                    companion_restored_path,
                     started_at or _utc_now(),
                 ),
             )
@@ -786,25 +880,46 @@ class UploadTracker:
         error: Optional[str] = None,
         notes: Optional[str] = None,
         completed_at: Optional[str] = None,
+        companion_restored_path: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         completed = completed_at or _utc_now()
         with self._lock:
-            self.conn.execute(
-                """UPDATE restores SET
-                    actual_sha256 = ?, bytes_transferred = ?, status = ?,
-                    integrity_match = ?, error = ?, notes = ?, completed_at = ?
-                WHERE id = ?""",
-                (
-                    actual_sha256,
-                    int(bytes_transferred or 0),
-                    status,
-                    None if integrity_match is None else int(bool(integrity_match)),
-                    sanitize_error_text(error) if error else None,
-                    notes,
-                    completed,
-                    restore_id,
-                ),
-            )
+            if companion_restored_path is not None:
+                self.conn.execute(
+                    """UPDATE restores SET
+                        actual_sha256 = ?, bytes_transferred = ?, status = ?,
+                        integrity_match = ?, error = ?, notes = ?, completed_at = ?,
+                        companion_restored_path = ?
+                    WHERE id = ?""",
+                    (
+                        actual_sha256,
+                        int(bytes_transferred or 0),
+                        status,
+                        None if integrity_match is None else int(bool(integrity_match)),
+                        sanitize_error_text(error) if error else None,
+                        notes,
+                        completed,
+                        companion_restored_path,
+                        restore_id,
+                    ),
+                )
+            else:
+                self.conn.execute(
+                    """UPDATE restores SET
+                        actual_sha256 = ?, bytes_transferred = ?, status = ?,
+                        integrity_match = ?, error = ?, notes = ?, completed_at = ?
+                    WHERE id = ?""",
+                    (
+                        actual_sha256,
+                        int(bytes_transferred or 0),
+                        status,
+                        None if integrity_match is None else int(bool(integrity_match)),
+                        sanitize_error_text(error) if error else None,
+                        notes,
+                        completed,
+                        restore_id,
+                    ),
+                )
             self.conn.commit()
         return self.get_restore(restore_id)
 

@@ -921,6 +921,7 @@
         <td>
           <div class="ledger-file-cell">
             <span class="ledger-file-cell__name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
+            ${rec.is_live_photo ? '<span class="live-photo-badge" title="Apple Live Photo (Still + Motion Video Twin)">LIVE</span>' : ''}
           </div>
         </td>
         <td>${escapeHtml(mediaType)}</td>
@@ -1101,6 +1102,15 @@
     if (health.staging) {
       const bytes = health.staging.bytes ?? 0;
       applyService('staging', bytes === 0 ? 'healthy' : 'warning', bytes === 0 ? 'Transient buffer clean' : 'Active transfer buffer', formatBytes(bytes));
+    }
+
+    if (health.watcher) {
+      applyService(
+        'watcher',
+        health.watcher.running ? 'healthy' : 'warning',
+        health.watcher.detail || (health.watcher.running ? 'kqueue kernel listener active' : 'Watcher idle'),
+        health.watcher.running ? 'Active' : 'Idle'
+      );
     }
   }
 

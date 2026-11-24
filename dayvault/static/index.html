@@ -649,6 +649,20 @@
             </div>
             <span class="health-badge tabular-nums" id="healthStagingBadge">0 MB</span>
           </li>
+
+          <li class="health-item" data-service="watcher" data-status="unknown">
+            <div class="health-item__icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="10" cy="10" r="3" />
+                <path stroke-linecap="round" d="M2.5 10c2.5-4.5 5-6.5 7.5-6.5s5 2 7.5 6.5c-2.5 4.5-5 6.5-7.5 6.5s-5-2-7.5-6.5z" />
+              </svg>
+            </div>
+            <div class="health-item__info">
+              <span class="health-item__name">Reactive WAL Watcher</span>
+              <span class="health-item__desc" id="healthWatcherDesc">Listening to Photos.sqlite-wal...</span>
+            </div>
+            <span class="health-badge" id="healthWatcherBadge">--</span>
+          </li>
         </ul>
       </section>
     </div>

@@ -161,6 +161,39 @@ class ApplePhotosManager:
                 )
             checksum_verified = True
 
+        # Check for Apple Live Photo pair (.HEIC / .JPG still + .MOV motion video)
+        live_photo_val = getattr(photo_info, "live_photo", False)
+        is_live_photo = live_photo_val is True
+        companion_source_path = getattr(photo_info, "path_live_photo", None)
+        exported_companion_path = None
+        companion_sha256 = None
+        companion_size = 0
+        live_photo_id = None
+
+        if is_live_photo:
+            if isinstance(exported_file, (str, Path)) and os.path.exists(exported_file):
+                try:
+                    import makelive
+                    live_photo_id = makelive.live_id(exported_file)
+                except Exception as e:
+                    logger.debug("Could not read live_id from image: %s", e)
+
+            if isinstance(companion_source_path, (str, Path)) and os.path.exists(companion_source_path):
+                comp_ext = Path(companion_source_path).suffix or ".MOV"
+                comp_filename = Path(exported_file).stem + comp_ext
+                comp_target = dest_path / comp_filename
+                shutil.copy2(companion_source_path, comp_target)
+                exported_companion_path = str(comp_target)
+                companion_size = os.path.getsize(exported_companion_path)
+                if verify_checksum:
+                    companion_sha256 = compute_sha256(exported_companion_path)
+                if not live_photo_id:
+                    try:
+                        import makelive
+                        live_photo_id = makelive.live_id(exported_companion_path)
+                    except Exception as e:
+                        logger.debug("Could not read live_id from companion: %s", e)
+
         return {
             "uuid": photo_info.uuid,
             "original_filename": photo_info.original_filename,
@@ -173,4 +206,10 @@ class ApplePhotosManager:
             "checksum_verified": checksum_verified,
             "original_quality_preserved": True,
             "creation_date": photo_info.date.isoformat() if photo_info.date else None,
+            "is_live_photo": is_live_photo,
+            "live_photo_id": live_photo_id,
+            "companion_source_path": companion_source_path,
+            "companion_exported_path": exported_companion_path,
+            "companion_filesize_bytes": companion_size,
+            "companion_sha256": companion_sha256,
         }
