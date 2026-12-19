@@ -1,129 +1,111 @@
-# DayVault - Secure Telegram Credential & Storage Manager
+# DayVault
 
-DayVault is a secure backup and storage engine using Telegram's cloud storage infrastructure. It is designed from the ground up for maximum privacy, strict permission enforcement, and credential isolation.
+**Personal macOS backup utility that streams iCloud Photos to Telegram Saved Messages — with a local web dashboard, an autonomous scheduler, and verified restore.**
 
----
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
+![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-green)
 
-## Security Architecture
+DayVault backs up your own iCloud photo library to your own Telegram
+Saved Messages. Assets are streamed one at a time, uploaded, and the
+transient local copy is deleted and verified — so the Mac keeps
+**0 MB of persistent backup storage**. Everything runs locally: the
+dashboard binds to `127.0.0.1` only, credentials live in macOS Keychain,
+and nothing is exposed to the network.
 
-1. **macOS Keychain Storage**
-   - API ID (`telegram_api_id`) and API Hash (`telegram_api_hash`) are stored exclusively in macOS Keychain under service name `DayVault`.
-   - Credentials are never hardcoded into source code or saved to unencrypted configuration files.
-2. **Private Interactive Prompting**
-   - If credentials are not present in Keychain, DayVault privately prompts the user using masked password fields (`getpass`).
-   - Keystrokes are not echoed in the terminal.
-3. **Log & Terminal Output Sanitization**
-   - All loggers attach a `CredentialSanitizingFilter` that redacts API IDs, API hashes, and phone numbers.
-   - Diagnostic status commands display masked values (e.g. `****5678`).
-4. **Restrictive Session Permissions**
-   - Session storage directory (`~/.dayvault/sessions`) is enforced to mode `0700` (`drwx------`).
-   - Telethon session database (`telegram_client.session`) and SQLite journals are enforced to mode `0600` (`-rw-------`).
-   - The process runs with `umask 0077` to prevent permissive file creation.
-5. **Saved Messages Destination Verification**
-   - Authenticates destination `'me'` (Telegram's Saved Messages dialog for the logged-in user).
-6. **Media Protection Guard**
-   - A strict software safety guard (`allow_media_upload=False`) blocks any file or media upload during connection verification. No photos or videos can be sent without explicit user confirmation.
+> **Personal project.** DayVault is built for backing up your own media
+> to your own account. Use it in line with Apple's and Telegram's terms,
+> and keep in mind Telegram is a messaging service, not a dedicated
+> backup provider — treat it as one copy, not your only copy.
 
----
+## Features
 
-## Quickstart
+- **Direct iCloud → Telegram pipeline** — streams each asset from iCloud
+  Photos, uploads it to Saved Messages, then deletes and verifies
+  deletion of the transient file.
+- **Original quality or preview** — `document` mode preserves the exact
+  file (SHA-256 verified); `preview` mode uploads an inline-viewable
+  photo/video.
+- **Local web dashboard** — live sync status and per-item progress over
+  Server-Sent Events, backup history with search and filtering, and
+  one-click restore.
+- **Autonomous scheduler** — realtime, hourly, every 6/12 hours, daily
+  at 02:00 or 08:00, or continuous, with catch-up after sleep/restart.
+  Automatic sync is **off** until you enable it.
+- **Verified restore** — download any successful backup back from
+  Telegram, with hash checking for `document`-mode items and
+  never-overwrite file handling.
+- **Power-aware guards** — pauses on low battery, Low Power Mode, or
+  offline network; optional resume on AC power.
+- **Apple Photos support** — read-only discovery and bit-exact export
+  from a local Photos library via `osxphotos`.
+- **Native macOS notifications** on completion or failure, plus an
+  optional LaunchAgent to start the dashboard at login.
 
-### 1. Installation
+## Requirements
+
+- macOS (Keychain, Photos, and LaunchAgent integration are macOS-only)
+- Python 3.10 or newer
+- A Telegram account and your own Telegram API ID / API Hash
+  (from [my.telegram.org](https://my.telegram.org))
+- An Apple ID with iCloud Photos, for the iCloud pipeline
+
+## Installation
+
 ```bash
+git clone https://github.com/thebinayghimire/DayVault.git
+cd DayVault
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 ```
 
-### 2. Inspect Security & Configuration Status
+## Quickstart
+
 ```bash
+# 1. Inspect security and configuration status (values are masked)
 dayvault status
-```
 
-### 3. Authenticate Personal Telegram Account
-Run the interactive setup command:
-```bash
+# 2. Authenticate your Telegram account
+#    Prompts privately for API ID / API Hash, stores them in macOS
+#    Keychain, then handles phone number, login code, and optional 2FA.
 dayvault auth
-```
-This command will:
-- Privately prompt for your **API ID** and **API Hash** (if not already in macOS Keychain).
-- Securely save them to macOS Keychain.
-- Connect to Telegram and prompt for your phone number, Telegram login code, and optional 2FA password.
-- Enforce strict `0700` / `0600` permissions on the session file.
-- Authenticate the Saved Messages destination.
-- Send a lightweight verification text ping to your Saved Messages chat (without uploading any media).
 
-### 4. Test Connection Anytime
-```bash
-dayvault test
-```
-To also deliver a text verification ping to Saved Messages:
-```bash
-dayvault test --ping
-```
+# 3. Authenticate iCloud Photos (2FA is handled in the terminal only)
+dayvault icloud-auth
 
-### 5. Manage Credentials
-Update credentials privately:
-```bash
-dayvault set-credentials
-```
+# 4. Preview what would be backed up, without uploading anything
+dayvault icloud-stream --dry-run
 
-Clear stored credentials from Keychain:
-```bash
-dayvault clear-credentials
-```
-
----
-
-## Local Dashboard & Autonomous Backups
-
-DayVault 0.2 added a fully local backup service. Nothing is exposed to the
-network: the dashboard binds to `127.0.0.1` only and talks to the same upload
-engine used by the CLI. DayVault 0.3 completes the lifecycle with verified
-restore from Telegram.
-
-```bash
-# Start the dashboard + scheduler (foreground)
+# 5. Start the dashboard and scheduler
 dayvault web
-
-# Then open:
 open http://127.0.0.1:8080
 ```
 
-The dashboard provides:
+Test the Telegram connection at any time:
 
-- Live sync status, per-item progress, and session totals over Server-Sent Events (SSE).
-- Automatic reconnection with a polling fallback if the stream drops.
-- Backup history with filtering, search, pagination, and per-item details.
-- Restore any successful backup from Telegram with one click, plus a Recent
-  restores card and restore ledger.
-- Schedule controls: hourly, every 6/12 hours, daily at 02:00 or 08:00, or continuous polling.
-- Power policy: pause on low battery, Low Power Mode, or offline network; optional resume on AC.
-- Native macOS notifications on completion or failure.
-- Inventory refresh, retry-failed, pause/resume/cancel, and transient-file cleanup.
-- Optional post-upload delivery verification (downloads the delivered media back temporarily, hashes it, and deletes it).
+```bash
+dayvault test          # verify Saved Messages access, no media uploaded
+dayvault test --ping   # also send a small text ping to Saved Messages
+```
 
-### Safety defaults
+## Usage
 
-- Automatic synchronization is **off** until you enable it in the Schedule card.
-- `dry_run` discovers assets without uploading anything.
-- Battery and Low Power Mode pausing are enabled by default.
-- iCloud reauthentication is terminal-only: if Apple requires 2FA, the
-  dashboard shows **Reauthentication required** and asks you to run
-  `dayvault icloud-auth`. Apple credentials are never entered into the web app.
+### Dashboard and scheduler
 
-### Zero persistent Mac storage
+```bash
+dayvault web [--port 8080] [--no-scheduler] [--daemon]
+```
 
-Every iCloud asset is streamed one at a time into a `transient_*` file inside
-`~/.dayvault/staging`, uploaded to Telegram, and deleted in a `finally` block.
-Deletion is verified and the result is stored in SQLite (`cleanup_verified`,
-`cleanup_timestamp`). Stale `transient_*` and `verification/verify_*` files are
-removed on startup; legacy exports and other user files are never touched.
+The dashboard provides live status, history, restore, and schedule
+controls. Safety defaults: automatic synchronization stays off until
+enabled in the Schedule card, `dry_run` discovers assets without
+uploading, and battery / Low Power Mode pausing is on by default. If
+Apple requires reauthentication, the dashboard asks you to run
+`dayvault icloud-auth` in the terminal — Apple credentials are never
+entered into the web app.
 
-### Restore & export
-
-Every successful backup can be downloaded back from Telegram Saved Messages,
-from the dashboard (`Restore` on a backup row) or from the CLI:
+### Restore
 
 ```bash
 dayvault restore <ledger-id-or-asset-uuid>
@@ -131,60 +113,113 @@ dayvault restore <id> --dest ~/Desktop/Recovered --json
 dayvault restore-list [--page 1] [--limit 50] [--json]
 ```
 
-Restores are deliberately conservative:
-
-- One restore runs at a time; the dashboard shows progress and the result.
-- Files download to a hidden `.dayvault-restore-*.part` file and are finalized
-  with an atomic hard link, so an existing file is **never overwritten**.
-- Conflicts get a numbered name (`IMG_0001 (1).jpg`). The restore folder and
-  restored files are created with `0700` / `0600` permissions.
-- `document`-mode backups are checked against the original SHA-256. `preview`
-  backups may be recompressed by Telegram, so a hash difference is reported but
-  does not discard the restored file.
-- Every attempt is written to the local `restores` ledger (`pending`,
-  `completed`, or `failed`) and reflected in the dashboard's Recent restores
-  card. Restores never delete or modify the Telegram message.
-- The default destination is `~/Downloads/DayVault Restore`; the web
-  dashboard always uses that folder.
+Restores are conservative by design: one at a time, downloaded to a
+hidden `.dayvault-restore-*.part` file and finalized atomically, so an
+existing file is **never overwritten** (conflicts get a numbered name
+such as `IMG_0001 (1).jpg`). `document`-mode backups are checked
+against the original SHA-256; `preview` backups may be recompressed by
+Telegram, so a hash difference is reported without discarding the file.
+The default destination is `~/Downloads/DayVault Restore`, and restores
+never delete or modify the Telegram message.
 
 ### Start automatically at login (optional)
 
-Installing the LaunchAgent is an explicit action. DayVault never installs it
-without being asked:
+Installing the LaunchAgent is always an explicit action:
 
 ```bash
-dayvault install-daemon          # installs and loads com.dayvault.web
-dayvault daemon-status           # shows installed/loaded/running state
-dayvault uninstall-daemon        # unloads and removes it
+dayvault install-daemon     # installs and loads com.dayvault.web
+dayvault daemon-status      # installed / loaded / running state
+dayvault uninstall-daemon   # unload and remove it
 ```
 
-The agent runs `python -m dayvault web --daemon --port 8080`, writes logs to
-`~/.dayvault/logs/`, and contains no credentials.
+The agent runs `python -m dayvault web --daemon --port 8080`, writes
+logs to `~/.dayvault/logs/`, and contains no credentials.
 
-### Dashboard security posture
-
-- Loopback-only bind, with Host and Origin validation to block DNS rebinding.
-- Strict Content-Security-Policy and related headers; no CDN, inline script, or build step.
-- JSON bodies capped at 1 MB and required to be `application/json`.
-- Single-instance `flock` at `~/.dayvault/web.lock`.
-- Only sanitized, non-secret values are returned by the API or written to logs.
-- Settings persist atomically to `~/.dayvault/settings.json` (mode `0600`).
-- Database queries are parameterized, and upload search escapes SQL `LIKE` wildcards.
-
-### CLI reference (new commands)
+### CLI reference
 
 ```bash
-dayvault web [--port 8080] [--no-scheduler] [--daemon]
-dayvault install-daemon [--port 8080] [--force]
-dayvault uninstall-daemon
-dayvault daemon-status [--json]
-dayvault restore <ledger-id-or-asset-uuid> [--dest PATH] [--json]
-dayvault restore-list [--page 1] [--limit 50] [--json]
+dayvault status | auth | test [--ping] | audit
+dayvault set-credentials | clear-credentials
+dayvault icloud-auth | icloud-discover | icloud-stream [--dry-run]
+dayvault photos-discover | photos-export-test
+dayvault web | install-daemon | uninstall-daemon | daemon-status
+dayvault restore <id> | restore-list
 ```
 
----
+Run `dayvault <command> --help` for full options.
 
-## Running Automated Tests
+## Configuration
+
+DayVault does not use a config file with secrets. Telegram and Apple
+credentials are stored in **macOS Keychain** under the service name
+`DayVault` and entered through masked terminal prompts. Runtime
+settings persist to `~/.dayvault/settings.json` (mode `0600`), and
+session data lives in `~/.dayvault/sessions` (mode `0700`).
+
+Two optional environment variables override local paths, mainly for
+testing:
+
+| Variable | Purpose |
+| --- | --- |
+| `DAYVAULT_SESSION_DIR` | Override the session storage directory |
+| `DAYVAULT_SETTINGS_PATH` | Override the settings file path |
+
+## Security model
+
+- **Keychain-only credentials** — API ID, API hash, and Apple password
+  are never hardcoded or written to unencrypted config files.
+- **Masked prompting** — credentials are entered with `getpass`;
+  keystrokes are not echoed.
+- **Log sanitization** — a `CredentialSanitizingFilter` redacts API IDs,
+  API hashes, and phone numbers from logs and terminal output; status
+  commands show masked values (e.g. `****5678`).
+- **Restrictive permissions** — session directory `0700`, session and
+  settings files `0600`, process `umask 0077`.
+- **Verified destination** — uploads go only to `'me'`, your own
+  Telegram Saved Messages.
+- **Media guard** — connection verification cannot upload media
+  (`allow_media_upload=False`); uploads require explicit confirmation
+  or an enabled schedule.
+- **Loopback-only dashboard** — binds to `127.0.0.1` with Host/Origin
+  validation, a strict Content-Security-Policy, no CDN or inline
+  scripts, 1 MB JSON body cap, and parameterized database queries.
+
+If you find a security issue, please open a GitHub issue without
+including any credentials or personal data.
+
+## Project structure
+
+```text
+dayvault/
+  cli.py            Command-line interface
+  icloud.py         iCloud Photos streaming pipeline
+  uploader.py       Telegram upload engine
+  coordinator.py    Sync session, retries, and guards
+  scheduler.py      Autonomous scheduling
+  web_server.py     Local dashboard server (loopback only)
+  restore.py        Verified restore from Telegram
+  keychain.py       macOS Keychain credential storage
+  security.py       Sanitization and permission hardening
+  static/           Dashboard frontend (no build step)
+tests/              Pytest suite
+```
+
+## Running tests
+
 ```bash
+pip install pytest pytest-asyncio
 pytest tests/
 ```
+
+## Contributing
+
+Issues and pull requests are welcome. Please keep changes focused, add
+or update tests for behavior changes, and never commit credentials,
+session files, or personal media — the `.gitignore` covers the common
+cases, but check `git status` before pushing.
+
+## License
+
+No license has been chosen for this project yet. Until one is added,
+all rights are reserved by the author; please open an issue if you
+would like to reuse the code.
