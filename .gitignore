@@ -20,6 +20,7 @@ ENV/
 # Secrets, tokens and environment variables
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 *.token
@@ -65,3 +66,9 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+
+# Local DayVault data and staging
+.dayvault/
+staging/
+transient_*
+.dayvault-restore-*.part
