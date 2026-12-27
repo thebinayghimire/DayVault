@@ -11,6 +11,7 @@ to a running local backup setup in one command (`dayvault setup`).
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import subprocess
 import sys
 from typing import Callable, Optional
@@ -20,6 +21,8 @@ from dayvault.daemon import DaemonError, install_agent
 from dayvault.icloud import ICloudAuthError, ICloudPhotosManager
 from dayvault.keychain import clear_apple_credentials, get_stored_apple_id, get_stored_apple_password
 from dayvault.session_manager import audit_session_permissions, enforce_session_permissions
+from dayvault.settings import SettingsStore
+from dayvault.sources.gphotos_source import GooglePhotosAuthError, GooglePhotosManager
 
 
 def _ask_yes_no(prompt: str, *, default: bool = True, input_fn: Callable[[str], str] = input) -> bool:
@@ -59,6 +62,29 @@ def _check_existing_icloud() -> bool:
         return mgr.is_authenticated
     except Exception:
         return False
+
+
+def _check_existing_gphotos() -> bool:
+    """Return True if a saved Google Photos browser profile is authenticated."""
+    mgr = GooglePhotosManager()
+    try:
+        mgr.authenticate(interactive=False)
+        return mgr.is_authenticated
+    except Exception:
+        return False
+    finally:
+        mgr.close()
+
+
+def _choose_media_source(*, input_fn: Callable[[str], str] = input) -> str:
+    """Prompt the user to pick iCloud Photos, Google Photos, or Both."""
+    print("\n[Step 0] Choose Photo Source")
+    print("  [1] Apple iCloud Photos (existing zero-storage stream)")
+    print("  [2] Google Photos (auto-sync new additions; append-only, never deletes)")
+    print("  [3] Both iCloud Photos & Google Photos")
+    choice = input_fn("Choose an option [1/2/3] (default: 1): ").strip() or "1"
+    mapping = {"1": "icloud", "2": "gphotos", "3": "both"}
+    return mapping.get(choice, "icloud")
 
 
 def _setup_telegram(
@@ -124,6 +150,39 @@ def _setup_icloud(*, input_fn: Callable[[str], str] = input) -> bool:
         return False
 
 
+def _setup_gphotos(*, input_fn: Callable[[str], str] = input) -> bool:
+    """Ensure Google Photos persistent browser session is authenticated."""
+    print("\n[Step 2] Google Photos (Append-Only Sync)")
+    print("  New photos/videos added to Google Photos are backed up to Telegram.")
+    print("  Deleting items in Google Photos will NEVER delete your backups.")
+    if _check_existing_gphotos():
+        print("  Already connected to Google Photos.")
+        if not _ask_yes_no("  Re-authenticate Google Photos?", default=False, input_fn=input_fn):
+            return True
+
+    if not _ask_yes_no("  Open local browser window to sign in to Google Photos now?", default=True, input_fn=input_fn):
+        print("  Skipped Google Photos setup for now. You can run 'dayvault gphotos-auth' later.")
+        return False
+
+    mgr = GooglePhotosManager()
+    try:
+        mgr.authenticate(interactive=True)
+        try:
+            store = SettingsStore()
+            current = store.get()
+            if not current.get("gphotos_include_older", False) and not current.get("gphotos_sync_after"):
+                store.update({"gphotos_sync_after": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        except Exception:
+            pass
+        print("  Google Photos session saved securely in ~/.dayvault/sessions/gphotos/.")
+        return True
+    except GooglePhotosAuthError as exc:
+        print(f"  Google Photos setup failed: {exc}", file=sys.stderr)
+        return False
+    finally:
+        mgr.close()
+
+
 def run_setup_wizard(
     *,
     port: int = 8080,
@@ -131,14 +190,39 @@ def run_setup_wizard(
     open_browser: bool = True,
     input_fn: Callable[[str], str] = input,
     start_web_fn: Optional[Callable[[int, bool], None]] = None,
+    media_source: Optional[str] = None,
+    choose_source: bool = False,
 ) -> int:
     """Run the end-to-end guided setup wizard and return an exit status code."""
     print("=" * 60)
     print(" DayVault Guided Setup")
     print("=" * 60)
-    print("Everything runs locally on your Mac. Secrets stay in macOS Keychain.")
+    print("Everything runs locally on your Mac. Credentials stay local.")
 
     enforce_session_permissions()
+
+    selected_source = media_source
+    if selected_source is None and choose_source:
+        try:
+            selected_source = _choose_media_source(input_fn=input_fn)
+        except KeyboardInterrupt:
+            print("\nSetup cancelled.", file=sys.stderr)
+            return 1
+    if selected_source in ("icloud", "gphotos", "both"):
+        try:
+            store = SettingsStore()
+            patch = {"media_source": selected_source}
+            current = store.get()
+            if (
+                selected_source in ("gphotos", "both")
+                and not current.get("gphotos_include_older", False)
+                and not current.get("gphotos_sync_after")
+            ):
+                patch["gphotos_sync_after"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            store.update(patch)
+        except Exception:
+            pass
+    effective_source = selected_source or ("gphotos" if skip_icloud else "icloud")
 
     try:
         telegram_ok = _setup_telegram(open_browser=open_browser, input_fn=input_fn)
@@ -150,8 +234,10 @@ def run_setup_wizard(
         return 1
 
     icloud_ok = False
-    if skip_icloud:
-        print("\n[Step 2/3] Apple iCloud Photos\n  Skipped (--skip-icloud).")
+    gphotos_ok = False
+    if skip_icloud or effective_source == "gphotos":
+        if skip_icloud:
+            print("\n[Step 2/3] Apple iCloud Photos\n  Skipped (--skip-icloud).")
     else:
         try:
             icloud_ok = _setup_icloud(input_fn=input_fn)
@@ -159,10 +245,21 @@ def run_setup_wizard(
             print("\nSetup cancelled.", file=sys.stderr)
             return 1
 
+    if effective_source in ("gphotos", "both"):
+        try:
+            gphotos_ok = _setup_gphotos(input_fn=input_fn)
+        except KeyboardInterrupt:
+            print("\nSetup cancelled.", file=sys.stderr)
+            return 1
+
     perm_audit = audit_session_permissions()
     print("\n[Step 3/3] Summary & Launch")
+    print(f"  Photo Source: {effective_source}")
     print(f"  Telegram:     {'READY' if telegram_ok else 'NEEDS SETUP'}")
-    print(f"  iCloud:       {'READY' if icloud_ok else 'SKIPPED / PENDING'}")
+    if effective_source in ("icloud", "both"):
+        print(f"  iCloud:       {'READY' if icloud_ok else 'SKIPPED / PENDING'}")
+    if effective_source in ("gphotos", "both"):
+        print(f"  Google Photos:{'READY' if gphotos_ok else 'SKIPPED / PENDING'}")
     print(f"  Permissions:  {'SECURE' if perm_audit.get('overall_secure') else 'CHECK STATUS'}")
 
     print("\nHow would you like to run DayVault?")

@@ -42,9 +42,16 @@ SCHEDULE_OPTIONS = [
 SCHEDULE_VALUES = {option["value"] for option in SCHEDULE_OPTIONS}
 UPLOAD_MODES = ("preview", "document")
 MEDIA_TYPES = ("all", "photos", "videos")
+MEDIA_SOURCES = ("icloud", "gphotos", "both")
 
 DEFAULTS: Dict[str, Any] = {
     "settings_version": SETTINGS_VERSION,
+    # Source
+    "media_source": "icloud",
+    "media_source_chosen": False,
+    "gphotos_append_only": True,
+    "gphotos_include_older": False,
+    "gphotos_sync_after": "",
     # Automation
     "auto_sync_enabled": False,
     "automation_paused": False,
@@ -115,6 +122,46 @@ def _require_int(key: str, value: Any, minimum: int, maximum: int) -> int:
     return value
 
 
+def parse_sync_after(value: Any) -> Optional[datetime]:
+    """
+    Parse ``gphotos_sync_after`` (``YYYY-MM-DD`` or ISO-8601 timestamp) into UTC.
+
+    Returns ``None`` for empty values and raises ``SettingsValidationError``
+    when non-empty input cannot be parsed.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SettingsValidationError(
+            "gphotos_sync_after must be an ISO-8601 date or timestamp",
+            "gphotos_sync_after",
+        )
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            day = datetime.strptime(text, "%Y-%m-%d")
+        except ValueError as exc:
+            raise SettingsValidationError(
+                "gphotos_sync_after must be a valid YYYY-MM-DD date or ISO-8601 timestamp",
+                "gphotos_sync_after",
+            ) from exc
+        local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        return day.replace(tzinfo=local_tz).astimezone(timezone.utc)
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise SettingsValidationError(
+            "gphotos_sync_after must be a valid YYYY-MM-DD date or ISO-8601 timestamp",
+            "gphotos_sync_after",
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _require_choice(key: str, value: Any, choices: Any) -> str:
     if not isinstance(value, str) or value not in choices:
         allowed = ", ".join(sorted(choices)) if not isinstance(choices, dict) else ", ".join(choices)
@@ -148,6 +195,16 @@ def validate_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             cleaned[key] = _require_choice(key, value, set(UPLOAD_MODES))
         elif key == "media_type":
             cleaned[key] = _require_choice(key, value, set(MEDIA_TYPES))
+        elif key == "media_source":
+            cleaned[key] = _require_choice(key, value, set(MEDIA_SOURCES))
+            if "media_source_chosen" not in patch:
+                cleaned["media_source_chosen"] = True
+        elif key == "gphotos_sync_after":
+            if value is None or (isinstance(value, str) and not value.strip()):
+                cleaned[key] = ""
+            else:
+                parse_sync_after(value)
+                cleaned[key] = value.strip()
         elif key == "realtime_interval_seconds":
             cleaned[key] = _require_int(key, value, 15, 3600)
         elif key == "continuous_interval_minutes":
@@ -237,6 +294,11 @@ def _options_metadata() -> Dict[str, Any]:
             {"value": "all", "label": "Photos and videos"},
             {"value": "photos", "label": "Photos only"},
             {"value": "videos", "label": "Videos only"},
+        ],
+        "media_sources": [
+            {"value": "icloud", "label": "Apple iCloud Photos"},
+            {"value": "gphotos", "label": "Google Photos (append-only)"},
+            {"value": "both", "label": "Both iCloud & Google Photos"},
         ],
     }
 

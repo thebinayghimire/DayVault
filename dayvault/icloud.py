@@ -89,6 +89,8 @@ class ICloudMediaItem:
     is_live_photo: bool = False
     companion_filename: Optional[str] = None
     companion_size: Optional[int] = None
+    source_provider: str = "icloud"
+    source_item_id: Optional[str] = None
 
     @property
     def extension(self) -> str:
@@ -835,6 +837,7 @@ class ICloudZeroStorageUploader:
         sync_session_id: Optional[str] = None,
         attempt_number: int = 1,
         verify: bool = False,
+        strict_sha256_dedup: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute the zero-storage upload lifecycle:
@@ -882,15 +885,22 @@ class ICloudZeroStorageUploader:
         )
 
         try:
-            download_version = "original"
-            if self.upload_mode == "preview" and not item.is_video and item.extension == "DNG":
-                if hasattr(item.asset, "versions") and "medium" in item.asset.versions:
-                    download_version = "medium"
+            source_provider = getattr(item, "source_provider", "icloud") or "icloud"
+            source_item_id = getattr(item, "source_item_id", None) or item.id
+            stream_fn = getattr(item, "_stream_fn", None) or stream_icloud_asset_to_file
 
-            setattr(item, "_download_version", download_version)
-            logger.info("Streaming %s (%s) from iCloud [%s]...", item.filename, _format_size(item.size), download_version)
+            if source_provider == "icloud":
+                download_version = "original"
+                if self.upload_mode == "preview" and not item.is_video and item.extension == "DNG":
+                    if hasattr(item.asset, "versions") and "medium" in item.asset.versions:
+                        download_version = "medium"
+                setattr(item, "_download_version", download_version)
+                logger.info("Streaming %s (%s) from iCloud [%s]...", item.filename, _format_size(item.size), download_version)
+            else:
+                logger.info("Streaming %s (%s) from %s...", item.filename, _format_size(item.size), source_provider)
+
             source_sha256 = await asyncio.to_thread(
-                stream_icloud_asset_to_file,
+                stream_fn,
                 item,
                 transient_path,
                 1024 * 1024,
@@ -899,6 +909,50 @@ class ICloudZeroStorageUploader:
             )
             actual_size = os.path.getsize(transient_path)
             _check_cancel(cancel)
+
+            if strict_sha256_dedup:
+                capture_iso = item.created.isoformat() if item.created else None
+                media_kind = "video" if item.is_video else "photo"
+                matched = None
+                if hasattr(self.tracker, "find_uploaded_match"):
+                    matched = self.tracker.find_uploaded_match(
+                        source_sha256=source_sha256 or None,
+                        filename=item.filename,
+                        capture_date=capture_iso,
+                        media_type=media_kind,
+                        exclude_source_provider=source_provider,
+                    )
+                elif source_sha256 and self.tracker.is_uploaded(source_sha256=source_sha256):
+                    matched = {"id": None, "source_sha256": source_sha256}
+                if matched is not None:
+                    reason = (
+                        "duplicate_sha256"
+                        if matched.get("source_sha256") == source_sha256
+                        else "duplicate_cross_source_metadata"
+                    )
+                    logger.info(
+                        "Skipping %s — already backed up (%s).",
+                        item.filename,
+                        reason,
+                    )
+                    if hasattr(self.tracker, "record_source_alias"):
+                        try:
+                            self.tracker.record_source_alias(
+                                source_provider=source_provider,
+                                source_item_id=source_item_id,
+                                canonical_uuid=item.id,
+                                matched_upload_id=matched.get("id"),
+                                reason=reason,
+                            )
+                        except Exception:
+                            pass
+                    return {
+                        "id": item.id,
+                        "filename": item.filename,
+                        "status": "skipped",
+                        "reason": reason,
+                        "source_sha256": source_sha256,
+                    }
 
             converted = False
             if self.upload_mode == "preview" and not item.is_video:
@@ -961,6 +1015,7 @@ class ICloudZeroStorageUploader:
                 except Exception:
                     pass
 
+            source_label = "Google Photos" if source_provider == "gphotos" else "iCloud"
             row_id = self.tracker.record_upload(
                 uuid=item.id,
                 original_filename=item.filename,
@@ -969,11 +1024,11 @@ class ICloudZeroStorageUploader:
                 capture_date=item.created.isoformat() if item.created else None,
                 original_filesize=actual_size,
                 source_sha256=source_sha256,
-                exported_path="icloud_stream_transient",
+                exported_path=f"{source_provider}_stream_transient",
                 upload_mode=self.upload_mode,
                 status="pending",
                 notes=(
-                    "Streamed directly from iCloud (Zero Mac Storage)"
+                    f"Streamed directly from {source_label} (Zero Mac Storage)"
                     + ("; HEIC converted to JPEG preview" if converted else "")
                     + ("; Live Photo twin" if item.is_live_photo else "")
                 ),
@@ -983,6 +1038,8 @@ class ICloudZeroStorageUploader:
                 live_photo_id=live_photo_id,
                 companion_filename=item.companion_filename,
                 companion_filesize=item.companion_size,
+                source_provider=source_provider,
+                source_item_id=source_item_id,
             )
 
             # Gallery bookkeeping runs inside the staging window. It is

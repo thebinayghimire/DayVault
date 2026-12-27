@@ -129,12 +129,12 @@
       <div class="hero-panel__content">
         <div class="hero-copy">
           <div class="hero-eyebrow">
-            <span class="hero-eyebrow__badge">iCLOUD → SHA-256 → TELEGRAM</span>
+            <span class="hero-eyebrow__badge" id="heroSourceBadge">iCLOUD → SHA-256 → TELEGRAM</span>
             <span class="hero-eyebrow__sep" aria-hidden="true">·</span>
             <span class="hero-eyebrow__meta" id="lastSyncSummary">Awaiting telemetry...</span>
           </div>
           <h1 class="hero-title" id="heroHeading" data-split="words">Your memories. Always protected.</h1>
-          <p class="hero-subtitle">Your personal iCloud library, securely backed up to Telegram.</p>
+          <p class="hero-subtitle" id="heroSubtitle">Your personal iCloud library, securely backed up to Telegram.</p>
         </div>
 
         <div class="hero-controls">
@@ -203,6 +203,57 @@
               </button>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1B. CLICKABLE SOURCE CHOOSER & GUIDED SETUP -->
+    <section class="panel-card source-chooser-panel reveal-stage" id="sourceChooserPanel" data-stage-index="0" aria-labelledby="sourceChooserHeading">
+      <div class="panel-card__header">
+        <div class="panel-card__title-wrap">
+          <h2 class="section-title" id="sourceChooserHeading">Choose Your Cloud Photo Source</h2>
+          <span class="count-pill" id="sourceActivePill">Append-Only · Zero Delete Propagation</span>
+        </div>
+        <button type="button" class="btn btn--ghost btn--sm" id="toggleSourceStepsBtn" aria-expanded="true">
+          Hide Steps
+        </button>
+      </div>
+
+      <div class="source-option-grid" id="sourceOptionGrid" role="radiogroup" aria-label="Cloud Photo Source">
+        <button type="button" class="source-option-card is-selected" data-source-choice="icloud" role="radio" aria-checked="true">
+          <div class="source-option-card__top">
+            <span class="source-option-card__title">Apple iCloud Photos</span>
+            <span class="source-option-card__badge" id="sourceBadgeIcloud">Existing Flow</span>
+          </div>
+          <p class="source-option-card__desc">Streams new iCloud photos &amp; videos to Telegram with zero persistent Mac storage.</p>
+        </button>
+
+        <button type="button" class="source-option-card" data-source-choice="gphotos" role="radio" aria-checked="false">
+          <div class="source-option-card__top">
+            <span class="source-option-card__title">Google Photos</span>
+            <span class="source-option-card__badge" id="sourceBadgeGphotos">Append-Only</span>
+          </div>
+          <p class="source-option-card__desc">Auto-syncs every newly added photo &amp; video. Deleting from Google Photos never deletes your backup.</p>
+        </button>
+
+        <button type="button" class="source-option-card" data-source-choice="both" role="radio" aria-checked="false">
+          <div class="source-option-card__top">
+            <span class="source-option-card__title">Both Sources</span>
+            <span class="source-option-card__badge" id="sourceBadgeBoth">SHA-256 Dedup</span>
+          </div>
+          <p class="source-option-card__desc">Syncs both iCloud &amp; Google Photos into one unified gallery without duplicate uploads.</p>
+        </button>
+      </div>
+
+      <div class="source-steps-box" id="sourceStepsBox">
+        <div class="source-steps-box__head">
+          <strong id="sourceStepsTitle">Setup Steps for Apple iCloud Photos</strong>
+          <span class="source-steps-box__policy">Policy: Sync new items only · Never delete backups</span>
+        </div>
+        <ol class="source-steps-list" id="sourceStepsList"></ol>
+        <div class="source-steps-actions" id="sourceStepsActions">
+          <button type="button" class="btn btn--primary btn--sm" id="connectGphotosBtn" hidden>Connect Google Photos</button>
+          <button type="button" class="btn btn--ghost btn--sm" id="activateSourceAutoSyncBtn">Activate Auto-Sync</button>
         </div>
       </div>
     </section>
@@ -600,6 +651,20 @@
               <span class="health-item__desc" id="healthIcloudDesc">Verifying Apple ID session token...</span>
             </div>
             <span class="health-badge" id="healthIcloudBadge">--</span>
+          </li>
+
+          <li class="health-item" data-service="gphotos" data-status="unknown">
+            <div class="health-item__icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="10" cy="10" r="7" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M10 3v7h7" />
+              </svg>
+            </div>
+            <div class="health-item__info">
+              <span class="health-item__name">Google Photos Session</span>
+              <span class="health-item__desc" id="healthGphotosDesc">Checking persistent browser profile...</span>
+            </div>
+            <span class="health-badge" id="healthGphotosBadge">--</span>
           </li>
 
           <li class="health-item" data-service="scheduler" data-status="unknown">
@@ -1120,6 +1185,49 @@
         <div class="settings-panes">
           <!-- Tab 1: Automation -->
           <section class="settings-pane is-active" data-pane="automation" role="tabpanel">
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <label class="setting-row__label" for="settingMediaSource">Cloud Photo Source</label>
+                <p class="setting-row__desc">Choose iCloud Photos, Google Photos (append-only, never deletes backups), or both.</p>
+              </div>
+              <select id="settingMediaSource" class="os-select" data-setting-key="media_source">
+                <option value="icloud">Apple iCloud Photos</option>
+                <option value="gphotos">Google Photos (Append-Only)</option>
+                <option value="both">Both iCloud &amp; Google Photos</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <label class="setting-row__label" for="settingGphotosIncludeOlder">Include Older Google Photos</label>
+                <p class="setting-row__desc">Off by default so older photos already in Telegram are never re-uploaded. Turn on only to backfill full Google Photos history.</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked="false"
+                class="os-switch"
+                id="settingGphotosIncludeOlder"
+                data-setting-key="gphotos_include_older"
+              >
+                <span class="os-switch__thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-row__copy">
+                <label class="setting-row__label" for="settingGphotosSyncAfter">Google Photos Sync Cutoff</label>
+                <p class="setting-row__desc">Only sync Google Photos taken on or after this date/timestamp (YYYY-MM-DD or ISO-8601). Leave blank to anchor automatically.</p>
+              </div>
+              <input
+                type="text"
+                id="settingGphotosSyncAfter"
+                class="os-input"
+                placeholder="YYYY-MM-DD or blank for auto"
+                data-setting-key="gphotos_sync_after"
+              />
+            </div>
+
             <div class="setting-row">
               <div class="setting-row__copy">
                 <label class="setting-row__label" for="settingAutoSyncEnabled">Enable Background Auto-Sync</label>
