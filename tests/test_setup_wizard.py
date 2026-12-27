@@ -93,3 +93,38 @@ def test_setup_script_exists_and_is_executable():
     script = Path(__file__).resolve().parent.parent / "setup.sh"
     assert script.exists()
     assert script.stat().st_mode & 0o111
+
+
+def test_setup_wizard_gphotos_installs_chromium_when_missing():
+    """If Google Photos lacks a local browser binary, wizard offers Playwright install and retries."""
+    from dayvault.sources.gphotos_source import GooglePhotosError
+
+    mock_mgr = MagicMock()
+    mock_mgr.authenticate.side_effect = [
+        GooglePhotosError("No compatible browser found. Run: python -m playwright install chromium"),
+        True,
+    ]
+    mock_start_web = MagicMock()
+
+    with patch("dayvault.setup_wizard.enforce_session_permissions"), \
+         patch(
+             "dayvault.setup_wizard.audit_session_permissions",
+             return_value={"overall_secure": True},
+         ), \
+         patch("dayvault.setup_wizard._check_existing_telegram", return_value={"username": "alice"}), \
+         patch("dayvault.setup_wizard._check_existing_gphotos", return_value=False), \
+         patch("dayvault.setup_wizard.GooglePhotosManager", return_value=mock_mgr), \
+         patch("dayvault.setup_wizard._install_playwright_chromium", return_value=True) as mock_install_pw, \
+         patch("dayvault.setup_wizard.SettingsStore"):
+        code = run_setup_wizard(
+            port=8099,
+            open_browser=False,
+            media_source="gphotos",
+            input_fn=_inputs(["n", "y", "y", "1"]),
+            start_web_fn=mock_start_web,
+        )
+
+    assert code == 0
+    mock_install_pw.assert_called_once()
+    assert mock_mgr.authenticate.call_count == 2
+    mock_start_web.assert_called_once_with(8099, False)

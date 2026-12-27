@@ -22,7 +22,11 @@ from dayvault.icloud import ICloudAuthError, ICloudPhotosManager
 from dayvault.keychain import clear_apple_credentials, get_stored_apple_id, get_stored_apple_password
 from dayvault.session_manager import audit_session_permissions, enforce_session_permissions
 from dayvault.settings import SettingsStore
-from dayvault.sources.gphotos_source import GooglePhotosAuthError, GooglePhotosManager
+from dayvault.sources.gphotos_source import (
+    GooglePhotosAuthError,
+    GooglePhotosError,
+    GooglePhotosManager,
+)
 
 
 def _ask_yes_no(prompt: str, *, default: bool = True, input_fn: Callable[[str], str] = input) -> bool:
@@ -150,9 +154,21 @@ def _setup_icloud(*, input_fn: Callable[[str], str] = input) -> bool:
         return False
 
 
+def _install_playwright_chromium() -> bool:
+    """Install Playwright's Chromium browser binary on demand."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            check=False,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
 def _setup_gphotos(*, input_fn: Callable[[str], str] = input) -> bool:
     """Ensure Google Photos persistent browser session is authenticated."""
-    print("\n[Step 2] Google Photos (Append-Only Sync)")
+    print("\n[Step 2/3] Google Photos (Append-Only Sync)")
     print("  New photos/videos added to Google Photos are backed up to Telegram.")
     print("  Deleting items in Google Photos will NEVER delete your backups.")
     if _check_existing_gphotos():
@@ -177,6 +193,26 @@ def _setup_gphotos(*, input_fn: Callable[[str], str] = input) -> bool:
         print("  Google Photos session saved securely in ~/.dayvault/sessions/gphotos/.")
         return True
     except GooglePhotosAuthError as exc:
+        print(f"  Google Photos setup failed: {exc}", file=sys.stderr)
+        return False
+    except GooglePhotosError as exc:
+        msg = str(exc)
+        if "playwright install chromium" in msg.lower():
+            print("  No compatible browser (Chrome/Brave/Chromium) was found locally.")
+            if _ask_yes_no("  Download Playwright Chromium now (~150 MB)?", default=True, input_fn=input_fn):
+                if _install_playwright_chromium():
+                    try:
+                        mgr.authenticate(interactive=True)
+                        print("  Google Photos session saved securely in ~/.dayvault/sessions/gphotos/.")
+                        return True
+                    except GooglePhotosError as retry_exc:
+                        print(f"  Google Photos setup failed: {retry_exc}", file=sys.stderr)
+                        return False
+                print(
+                    "  Could not install Playwright Chromium automatically. Run: python -m playwright install chromium",
+                    file=sys.stderr,
+                )
+                return False
         print(f"  Google Photos setup failed: {exc}", file=sys.stderr)
         return False
     finally:

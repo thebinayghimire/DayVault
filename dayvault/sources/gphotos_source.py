@@ -907,12 +907,22 @@ class GooglePhotosManager:
 
         try:
             self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
-        except Exception:
+        except Exception as exc:
             if "channel" in launch_kwargs and self.browser == "auto":
                 launch_kwargs.pop("channel", None)
-                self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
-            else:
-                raise
+                try:
+                    self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+                    return self._context
+                except Exception as fallback_exc:
+                    exc = fallback_exc
+            self._close_on_thread()
+            msg = str(exc)
+            if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
+                raise GooglePhotosError(
+                    "No compatible browser found for Google Photos. Install Google Chrome or Brave, "
+                    "or run: python -m playwright install chromium"
+                ) from exc
+            raise
         return self._context
 
     def _close_on_thread(self) -> None:

@@ -19,7 +19,7 @@ Describe the bug clearly and what you expected to happen instead.
 
 - **macOS version:** (for example, macOS 15.2)
 - **Python version:** (`python3 --version`)
-- **DayVault commit or version:** (`git rev-parse --short HEAD` or `0.3.0`)
+- **DayVault commit or version:** (`git rev-parse --short HEAD` or `0.4.0`)
 - **Install method:** (`pip install -e .`, `venv`, etc.)
 
 ## Logs or screenshots
