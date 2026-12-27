@@ -47,6 +47,12 @@ Issues = "https://github.com/thebinayghimire/DayVault/issues"
 [project.scripts]
 dayvault = "dayvault.cli:main"
 
+[tool.setuptools.packages.find]
+include = ["dayvault*"]
+
+[tool.setuptools.package-data]
+dayvault = ["static/*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
