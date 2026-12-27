@@ -4,7 +4,9 @@ A local-first macOS backup utility and photo gallery that mirrors your Apple iCl
 
 Every credential stays in your macOS Keychain, every database and session file stays on your Mac under `~/.dayvault/`, and the built-in web dashboard binds strictly to `127.0.0.1`.
 
----
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
+![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-green)
 
 ## Why DayVault
 
@@ -14,7 +16,7 @@ Every credential stays in your macOS Keychain, every database and session file s
 - **Verified conservative restore:** Download any backed-up item back to `~/Downloads/DayVault Restore` (or a custom directory) using atomic temp-to-final linking so existing files are never overwritten.
 - **Autonomous & power-aware scheduling:** Supports realtime, hourly, 6h/12h, daily, and continuous intervals, reactive Apple Photos `Photos.sqlite-wal` watching, and automatic pausing on low battery, Low Power Mode, or offline network.
 
----
+## Features
 
 ## Prerequisites
 
@@ -176,7 +178,65 @@ dayvault restore-list [--page 1] [--limit 50] [--json]
 - Default destination is `~/Downloads/DayVault Restore`.
 - Document-mode backups verify SHA-256 parity against the original source hash.
 
----
+Run `dayvault <command> --help` for full options.
+
+## Configuration
+
+DayVault does not use a config file with secrets. Telegram and Apple
+credentials are stored in **macOS Keychain** under the service name
+`DayVault` and entered through masked terminal prompts. Runtime
+settings persist to `~/.dayvault/settings.json` (mode `0600`), and
+session data lives in `~/.dayvault/sessions` (mode `0700`).
+
+Two optional environment variables override local paths, mainly for
+testing:
+
+| Variable | Purpose |
+| --- | --- |
+| `DAYVAULT_SESSION_DIR` | Override the session storage directory |
+| `DAYVAULT_SETTINGS_PATH` | Override the settings file path |
+
+## Security model
+
+- **Keychain-only credentials** — API ID, API hash, and Apple password
+  are never hardcoded or written to unencrypted config files.
+- **Masked prompting** — credentials are entered with `getpass`;
+  keystrokes are not echoed.
+- **Log sanitization** — a `CredentialSanitizingFilter` redacts API IDs,
+  API hashes, and phone numbers from logs and terminal output; status
+  commands show masked values (e.g. `****5678`).
+- **Restrictive permissions** — session directory `0700`, session and
+  settings files `0600`, process `umask 0077`.
+- **Verified destination** — uploads go only to `'me'`, your own
+  Telegram Saved Messages.
+- **Media guard** — connection verification cannot upload media
+  (`allow_media_upload=False`); uploads require explicit confirmation
+  or an enabled schedule.
+- **Loopback-only dashboard** — binds to `127.0.0.1` with Host/Origin
+  validation, a strict Content-Security-Policy, no CDN or inline
+  scripts, 1 MB JSON body cap, and parameterized database queries.
+
+If you find a security issue, please open a GitHub issue without
+including any credentials or personal data.
+
+## Project structure
+
+```text
+dayvault/
+  cli.py            Command-line interface
+  icloud.py         iCloud Photos streaming pipeline
+  uploader.py       Telegram upload engine
+  coordinator.py    Sync session, retries, and guards
+  scheduler.py      Autonomous scheduling
+  web_server.py     Local dashboard server (loopback only)
+  restore.py        Verified restore from Telegram
+  keychain.py       macOS Keychain credential storage
+  security.py       Sanitization and permission hardening
+  static/           Dashboard frontend (no build step)
+tests/              Pytest suite
+```
+
+## Running tests
 
 ## Security & privacy architecture
 

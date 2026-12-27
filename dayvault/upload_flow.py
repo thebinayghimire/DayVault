@@ -10,6 +10,8 @@ Provides:
 - SQLite result recording
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -17,7 +19,10 @@ import sys
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
-import osxphotos
+try:
+    import osxphotos
+except Exception:
+    osxphotos = None
 
 from dayvault.client import DayVaultTelegramClient
 from dayvault.photos import ApplePhotosManager, compute_sha256
