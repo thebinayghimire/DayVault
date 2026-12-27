@@ -1250,12 +1250,35 @@ def cmd_daemon_status(args):
         print(f"  Note:      {status['error']}")
 
 
+def cmd_setup(args):
+    """Run the guided interactive DayVault setup wizard."""
+    from dayvault.setup_wizard import run_setup_wizard
+
+    code = run_setup_wizard(
+        port=args.port,
+        skip_icloud=args.skip_icloud,
+        open_browser=not args.no_browser,
+    )
+    if code != 0:
+        sys.exit(code)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="dayvault",
         description="DayVault - Secure Telegram Credential and Backup Manager",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    # guided setup
+    parser_setup = subparsers.add_parser(
+        "setup",
+        help="Guided first-time setup wizard (Telegram, iCloud, dashboard/daemon)",
+    )
+    parser_setup.add_argument("--port", type=int, default=8080, help="Loopback dashboard port (default: 8080)")
+    parser_setup.add_argument("--skip-icloud", action="store_true", help="Skip iCloud Photos setup during the wizard")
+    parser_setup.add_argument("--no-browser", action="store_true", help="Do not automatically open browser tabs")
+    parser_setup.set_defaults(func=cmd_setup)
 
     # auth / setup
     parser_auth = subparsers.add_parser("auth", help="Authenticate Telegram account and setup Keychain")

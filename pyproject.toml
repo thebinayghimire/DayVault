@@ -5,9 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dayvault"
 version = "0.3.0"
-description = "Secure DayVault Telegram storage and backup manager"
+description = "Personal macOS iCloud Photos to Telegram Saved Messages backup and gallery utility"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: MacOS X",
+    "Environment :: Web Environment",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "telethon>=1.36.0",
     "keyring>=24.0.0",
@@ -16,6 +29,17 @@ dependencies = [
     "hachoir>=3.2.0",
     "pyicloud>=2026.11.0",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/thebinayghimire/DayVault"
+Repository = "https://github.com/thebinayghimire/DayVault"
+Issues = "https://github.com/thebinayghimire/DayVault/issues"
 
 [project.scripts]
 dayvault = "dayvault.cli:main"

@@ -1,0 +1,212 @@
+"""
+dayvault.setup_wizard
+~~~~~~~~~~~~~~~~~~~~~
+Guided, idempotent first-time setup wizard for DayVault.
+
+Reuses the existing Keychain, Telegram auth, iCloud auth, security audit,
+web dashboard, and LaunchAgent helpers so new users can go from a fresh clone
+to a running local backup setup in one command (`dayvault setup`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+from typing import Callable, Optional
+
+from dayvault.auth import run_setup_and_auth, verify_connection
+from dayvault.daemon import DaemonError, install_agent
+from dayvault.icloud import ICloudAuthError, ICloudPhotosManager
+from dayvault.keychain import clear_apple_credentials, get_stored_apple_id, get_stored_apple_password
+from dayvault.session_manager import audit_session_permissions, enforce_session_permissions
+
+
+def _ask_yes_no(prompt: str, *, default: bool = True, input_fn: Callable[[str], str] = input) -> bool:
+    """Prompt the user for a yes/no choice with a clear default."""
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    raw = input_fn(f"{prompt}{suffix}").strip().lower()
+    if not raw:
+        return default
+    return raw in {"y", "yes"}
+
+
+def _open_url(url: str) -> None:
+    """Open a local or setup URL in the default macOS browser (best effort)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(["open", url], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def _check_existing_telegram() -> Optional[dict]:
+    """Return connection info if Telegram is already configured and authorized."""
+    try:
+        return asyncio.run(verify_connection(send_ping=False))
+    except Exception:
+        return None
+
+
+def _check_existing_icloud() -> bool:
+    """Return True if stored iCloud credentials and trusted session work non-interactively."""
+    if not get_stored_apple_id() or not get_stored_apple_password():
+        return False
+    try:
+        mgr = ICloudPhotosManager()
+        mgr.authenticate(interactive=False)
+        return mgr.is_authenticated
+    except Exception:
+        return False
+
+
+def _setup_telegram(
+    *,
+    open_browser: bool,
+    input_fn: Callable[[str], str] = input,
+) -> bool:
+    """Ensure Telegram credentials and Saved Messages session are configured."""
+    print("\n[Step 1/3] Telegram Saved Messages")
+    existing = _check_existing_telegram()
+    if existing:
+        username = existing.get("username")
+        label = f"@{username}" if username else (existing.get("name") or "Authorized")
+        print(f"  Already connected as {label} (Saved Messages ready).")
+        if not _ask_yes_no("  Re-authenticate Telegram?", default=False, input_fn=input_fn):
+            return True
+
+    print("  DayVault uses your own Telegram API keys from https://my.telegram.org")
+    print("  (Log in -> 'API development tools' -> copy App api_id and App api_hash).")
+    if open_browser and _ask_yes_no(
+        "  Open https://my.telegram.org in your browser now?",
+        default=False,
+        input_fn=input_fn,
+    ):
+        _open_url("https://my.telegram.org")
+
+    asyncio.run(run_setup_and_auth(send_ping=True))
+    return True
+
+
+def _setup_icloud(*, input_fn: Callable[[str], str] = input) -> bool:
+    """Ensure Apple iCloud Photos session is authenticated and trusted."""
+    print("\n[Step 2/3] Apple iCloud Photos")
+    if _check_existing_icloud():
+        print("  Already authenticated with a trusted iCloud session.")
+        if not _ask_yes_no("  Re-authenticate iCloud Photos?", default=False, input_fn=input_fn):
+            return True
+
+    if not _ask_yes_no("  Connect Apple iCloud Photos now?", default=True, input_fn=input_fn):
+        print("  Skipped iCloud setup for now. You can run 'dayvault icloud-auth' later.")
+        return False
+
+    mgr = ICloudPhotosManager()
+    try:
+        mgr.authenticate(interactive=True)
+        print("  iCloud authentication and 2FA verified successfully.")
+        return True
+    except ICloudAuthError as exc:
+        err_msg = str(exc)
+        if "Invalid email/password" in err_msg:
+            clear_apple_credentials()
+            print(
+                "  Invalid Apple ID or password. Cleared saved credentials so you can retry cleanly.",
+                file=sys.stderr,
+            )
+        elif "503" in err_msg or "-900007" in err_msg:
+            print(
+                "  Apple temporarily throttled login requests. Wait 2-3 minutes and run 'dayvault icloud-auth'.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  iCloud setup failed: {exc}", file=sys.stderr)
+        return False
+
+
+def run_setup_wizard(
+    *,
+    port: int = 8080,
+    skip_icloud: bool = False,
+    open_browser: bool = True,
+    input_fn: Callable[[str], str] = input,
+    start_web_fn: Optional[Callable[[int, bool], None]] = None,
+) -> int:
+    """Run the end-to-end guided setup wizard and return an exit status code."""
+    print("=" * 60)
+    print(" DayVault Guided Setup")
+    print("=" * 60)
+    print("Everything runs locally on your Mac. Secrets stay in macOS Keychain.")
+
+    enforce_session_permissions()
+
+    try:
+        telegram_ok = _setup_telegram(open_browser=open_browser, input_fn=input_fn)
+    except KeyboardInterrupt:
+        print("\nSetup cancelled.", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"\nTelegram setup failed: {exc}", file=sys.stderr)
+        return 1
+
+    icloud_ok = False
+    if skip_icloud:
+        print("\n[Step 2/3] Apple iCloud Photos\n  Skipped (--skip-icloud).")
+    else:
+        try:
+            icloud_ok = _setup_icloud(input_fn=input_fn)
+        except KeyboardInterrupt:
+            print("\nSetup cancelled.", file=sys.stderr)
+            return 1
+
+    perm_audit = audit_session_permissions()
+    print("\n[Step 3/3] Summary & Launch")
+    print(f"  Telegram:     {'READY' if telegram_ok else 'NEEDS SETUP'}")
+    print(f"  iCloud:       {'READY' if icloud_ok else 'SKIPPED / PENDING'}")
+    print(f"  Permissions:  {'SECURE' if perm_audit.get('overall_secure') else 'CHECK STATUS'}")
+
+    print("\nHow would you like to run DayVault?")
+    print(f"  [1] Start local dashboard now (http://127.0.0.1:{port})")
+    print("  [2] Install & start background LaunchAgent (auto-start at login)")
+    print("  [3] Finish without starting the web server")
+
+    choice = input_fn("Choose an option [1/2/3] (default: 1): ").strip() or "1"
+
+    if choice == "2":
+        try:
+            result = install_agent(port=port, force=True)
+            print(f"\nDayVault LaunchAgent installed and running at http://127.0.0.1:{port}")
+            print(f"  Plist: {result['plist']}")
+            print(f"  Logs:  {result['logs']}")
+            if open_browser:
+                _open_url(f"http://127.0.0.1:{port}")
+            return 0
+        except DaemonError as exc:
+            print(f"\nCould not install LaunchAgent: {exc}", file=sys.stderr)
+            return 1
+
+    if choice == "3":
+        print("\nSetup complete! Start anytime with:")
+        print(f"  dayvault web --port {port}")
+        print(f"  dayvault install-daemon --port {port}")
+        return 0
+
+    url = f"http://127.0.0.1:{port}"
+    print(f"\nStarting DayVault dashboard at {url} (Ctrl+C to stop)...")
+    if open_browser:
+        _open_url(url)
+    if start_web_fn is not None:
+        start_web_fn(port, open_browser)
+    else:
+        from types import SimpleNamespace
+        from dayvault.cli import cmd_web
+
+        cmd_web(
+            SimpleNamespace(
+                port=port,
+                no_scheduler=False,
+                daemon=False,
+                demo=False,
+            )
+        )
+    return 0

@@ -25,7 +25,14 @@ def test_generate_video_thumbnail_non_video(tmp_path):
 
 def test_generate_video_thumbnail_real_video(tmp_path):
     """Extracts a valid JPEG thumbnail <= 320x320 from a real video."""
-    sample_video = Path("/Users/binayghimire07/.dayvault/export_test/sample_video.mp4")
+    import os
+
+    env_video = os.environ.get("DAYVAULT_SAMPLE_VIDEO")
+    sample_video = (
+        Path(env_video).expanduser()
+        if env_video
+        else Path.home() / ".dayvault" / "export_test" / "sample_video.mp4"
+    )
     if not sample_video.exists():
         pytest.skip("sample_video.mp4 not present in export_test")
 
