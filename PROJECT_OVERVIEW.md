@@ -1,6 +1,6 @@
 # DayVault: Comprehensive Technical Architecture & Project Guide
 
-> **A zero-storage, privacy-hardened personal media backup and cold storage engine that leverages Telegram's cloud infrastructure to archive Apple Photos and iCloud media with zero persistent local disk consumption.**
+> **A zero-storage, privacy-hardened personal media backup and cold storage engine that leverages Telegram's cloud infrastructure to archive Apple iCloud Photos and Google Photos with zero persistent local disk consumption.**
 
 ---
 
@@ -43,9 +43,9 @@ DayVault acts as an **intelligent, zero-storage conveyor belt**:
 ┌────────────────────────────────────────────────────────────────────────┐
 │                          DAYVAULT TECH STACK                           │
 ├────────────────────────────────────────────────────────────────────────┤
-│ LANGUAGE & RUNTIME     │ Python 3.10+ (tested on Python 3.15 macOS ARM64)│
+│ LANGUAGE & RUNTIME     │ Python 3.10+ (CI tested on 3.11 & 3.13 macOS)│
 │ TELEGRAM ENGINE        │ Telethon (MTProto v2.0), Cryptography, PyAES  │
-│ APPLE ECOSYSTEM HOOKS  │ osxphotos, pyicloud, makelive                 │
+│ APPLE & GOOGLE HOOKS   │ osxphotos, pyicloud, makelive, Playwright     │
 │ HARDWARE ACCELERATION  │ pyobjc-framework-AVFoundation (VideoToolbox)  │
 │ KERNEL REACTIVE WATCH  │ select.kqueue (KQ_FILTER_VNODE), CoreServices  │
 │ LOCAL DATABASE         │ SQLite 3 (WAL mode, parameterized, RLock)     │
@@ -53,7 +53,7 @@ DayVault acts as an **intelligent, zero-storage conveyor belt**:
 │ FRONTEND MOTION UI     │ Vanilla HTML5, CSS3 Tokens, ES6+ (No npm/CDN) │
 │ DAEMON & SCHEDULING    │ macOS launchd LaunchAgent, catch-up scheduler  │
 │ SYSTEM TELEMETRY       │ macOS pmset (power/battery/LPM), psutil       │
-│ TESTING FRAMEWORK      │ pytest, pytest-asyncio, unittest.mock (303/303)│
+│ TESTING FRAMEWORK      │ pytest, pytest-asyncio, unittest.mock (335/335)│
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -186,6 +186,8 @@ DayVault/
 │   ├── security.py               # Masking, sanitization, location redaction, host checks
 │   ├── session_manager.py        # Strict 0700/0600 directory & file permission auditor
 │   ├── settings.py               # Persistent atomic settings (~/.dayvault/settings.json)
+│   ├── setup_wizard.py           # Interactive first-time onboarding (`dayvault setup`)
+│   ├── sources/                  # Pluggable cloud sources (base, icloud_source, gphotos_source)
 │   ├── system_monitor.py         # macOS pmset power, network, disk, and cleanup monitor
 │   ├── thumbs.py                 # ThumbStore (~300px WebP/JPEG, ~/.dayvault/thumbs.db)
 │   ├── tracker.py                # SQLite ledger (~/.dayvault/dayvault.db, WAL enabled)
@@ -209,7 +211,7 @@ DayVault/
 │       ├── motion-scroll.js      # IntersectionObserver reveal triggers
 │       ├── motion-navigation.js  # Accessible drawer and modal transitions
 │       └── motion-feedback.js    # Staggered table reveals and status toast alerts
-├── tests/                        # Comprehensive Automated Test Suite (303 tests)
+├── tests/                        # Automated Test Suite (335 tests)
 │   ├── test_auth_flow.py         # Telegram auth and connection verification tests
 │   ├── test_client_security.py   # Upload guard and permission tests
 │   ├── test_coordinator.py       # Sync orchestration, retry, and guard tests
@@ -234,7 +236,7 @@ DayVault/
 │   ├── test_uploader_and_tracker.py # Single/batch upload and Live Photo twin uploads
 │   ├── test_watcher.py           # Kernel kqueue WAL write detection and debounce tests
 │   └── test_web_server.py        # Web server REST endpoints, headers, and SSE tests
-├── DAYVAULT_PROGRESS.md          # Internal development progress log (v0.4.0)
+├── DAYVAULT_PROGRESS.md          # Project progress & architecture summary (v0.4.0)
 ├── README.md                     # Quickstart documentation
 └── pyproject.toml                # Project metadata and dependencies
 ```
@@ -321,10 +323,8 @@ pytest tests/ -q
 All network calls (Telegram MTProto, iCloud CloudKit, macOS Keychain, and LaunchAgent services) are mocked in the test suite so tests execute in **isolated hermetic sandbox environments** without requiring network connectivity or touching real user credentials.
 
 ```bash
-$ .venv/bin/pytest tests/ -v
-============================= test session starts ==============================
-platform darwin -- Python 3.15.2, pytest-9.2.0 -- DayVault
-303 passed in 23.86s (100% test pass rate)
+$ .venv/bin/pytest tests/ -q
+335 passed in 31.78s
 ```
 
 ---

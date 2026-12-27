@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import inspect
 import logging
 import random
 import threading
@@ -36,10 +37,19 @@ from dayvault.icloud import (
     ICloudPhotosManager,
     ICloudZeroStorageUploader,
 )
+from dayvault.sources.base import SourceCancelled
+from dayvault.sources.gphotos_source import (
+    GPHOTOS_AUTH_MESSAGE,
+    GooglePhotosAuthError,
+    GooglePhotosCancelled,
+    GooglePhotosManager,
+    gphotos_interactive_auth_active,
+    wait_for_gphotos_interactive_auth,
+)
 from dayvault.keychain import KeychainError
 from dayvault.notifications import Notifier
 from dayvault.security import sanitize_error, sanitize_filename, sanitize_text
-from dayvault.settings import SettingsStore
+from dayvault.settings import SettingsStore, parse_sync_after
 from dayvault.system_monitor import SystemMonitor, evaluate_power_policy
 from dayvault.tracker import UploadTracker
 
@@ -63,6 +73,10 @@ class TelegramAuthRequired(SyncError):
 
 class ICloudReauthRequired(SyncError):
     """Raised when the saved iCloud session cannot be used non-interactively."""
+
+
+class GooglePhotosReauthRequired(SyncError):
+    """Raised when the saved Google Photos browser session is missing or expired."""
 
 
 class SyncState:
@@ -136,13 +150,16 @@ class DayVaultEngine:
         staging_dir,
         client_factory: Optional[Callable[[], DayVaultTelegramClient]] = None,
         icloud_factory: Optional[Callable[[], ICloudPhotosManager]] = None,
+        gphotos_factory: Optional[Callable[[], GooglePhotosManager]] = None,
     ):
         self.tracker = tracker
         self.staging_dir = staging_dir
         self._client_factory = client_factory
         self._icloud_factory = icloud_factory
+        self._gphotos_factory = gphotos_factory
         self._telegram: Optional[DayVaultTelegramClient] = None
         self._icloud: Optional[ICloudPhotosManager] = None
+        self._gphotos: Optional[GooglePhotosManager] = None
         self._uploaders: Dict[str, ICloudZeroStorageUploader] = {}
         self._account: Optional[str] = None
         self._lock = threading.RLock()
@@ -157,6 +174,22 @@ class DayVaultEngine:
         if self._icloud_factory is not None:
             return self._icloud_factory()
         return ICloudPhotosManager()
+
+    def _create_gphotos(self) -> GooglePhotosManager:
+        if self._gphotos_factory is not None:
+            return self._gphotos_factory()
+        return GooglePhotosManager()
+
+    def get_gphotos_manager(self) -> GooglePhotosManager:
+        """Return the shared Google Photos manager for this process.
+
+        A single manager must own the persistent browser profile so interactive
+        sign-in and background sync never fight over Chromium's SingletonLock.
+        """
+        with self._lock:
+            if self._gphotos is None:
+                self._gphotos = self._create_gphotos()
+            return self._gphotos
 
     # -- readiness -----------------------------------------------------
     async def ensure_telegram(self) -> Dict[str, Any]:
@@ -241,6 +274,34 @@ class DayVaultEngine:
         logger.info("iCloud ready for synchronization.")
         return {"authenticated": True}
 
+    async def _wait_for_gphotos_interactive_auth(self) -> None:
+        if gphotos_interactive_auth_active():
+            await asyncio.to_thread(wait_for_gphotos_interactive_auth, 310.0)
+
+    async def ensure_gphotos(self) -> Dict[str, Any]:
+        await self._wait_for_gphotos_interactive_auth()
+        with self._lock:
+            gphotos = self._gphotos
+        if gphotos is not None and gphotos.is_authenticated:
+            return {"authenticated": True}
+
+        if gphotos is None:
+            gphotos = self._create_gphotos()
+            with self._lock:
+                self._gphotos = gphotos
+
+        try:
+            await asyncio.to_thread(gphotos.authenticate, interactive=False)
+        except GooglePhotosAuthError as exc:
+            raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE) from exc
+        except Exception as exc:
+            raise SyncError(
+                f"Could not authenticate with Google Photos: {sanitize_error(exc, 200)}"
+            ) from exc
+
+        logger.info("Google Photos ready for synchronization.")
+        return {"authenticated": True}
+
     async def _disconnect_telegram(self) -> None:
         with self._lock:
             telegram = self._telegram
@@ -273,6 +334,73 @@ class DayVaultEngine:
             if "auth" in lowered or "2fa" in lowered or "session" in lowered:
                 raise ICloudReauthRequired(ICLOUD_REAUTH_MESSAGE) from exc
             raise SyncError(f"iCloud discovery failed: {message}") from exc
+        return items
+
+    async def discover_gphotos_media(
+        self,
+        media_type: str,
+        after_date: Optional[_dt.datetime] = None,
+    ) -> List[Any]:
+        await self._wait_for_gphotos_interactive_auth()
+        with self._lock:
+            gphotos = self._gphotos
+        if gphotos is None:
+            await self.ensure_gphotos()
+            with self._lock:
+                gphotos = self._gphotos
+        if gphotos is None:  # pragma: no cover - defensive
+            raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE)
+
+        try:
+            kwargs: Dict[str, Any] = {"media_type": media_type, "limit": None}
+            params = inspect.signature(gphotos.discover_media).parameters
+            if "known_ids" in params:
+                known_ids = set(self.tracker.get_successful_uuids(source_provider="gphotos"))
+                known_ids |= set(self.tracker.get_successful_uuids())
+                kwargs["known_ids"] = known_ids
+            if after_date is not None and "after_date" in params:
+                kwargs["after_date"] = after_date
+                if "stop_after_known_streak" in params:
+                    kwargs["stop_after_known_streak"] = 0
+            items = await asyncio.to_thread(gphotos.discover_media, **kwargs)
+        except GooglePhotosAuthError as exc:
+            raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE) from exc
+        except Exception as exc:
+            message = sanitize_error(exc, 240)
+            raise SyncError(f"Google Photos discovery failed: {message}") from exc
+        return items
+
+    async def discover_new_gphotos_media(
+        self,
+        tracker: UploadTracker,
+        media_type: str,
+        limit: Optional[int] = None,
+        after_date: Optional[_dt.datetime] = None,
+    ) -> List[Any]:
+        await self._wait_for_gphotos_interactive_auth()
+        with self._lock:
+            gphotos = self._gphotos
+        if gphotos is None:
+            await self.ensure_gphotos()
+            with self._lock:
+                gphotos = self._gphotos
+        if gphotos is None:  # pragma: no cover - defensive
+            raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE)
+
+        try:
+            kwargs: Dict[str, Any] = {
+                "tracker": tracker,
+                "media_type": media_type,
+                "limit": limit,
+            }
+            if after_date is not None and "after_date" in inspect.signature(gphotos.discover_new_media).parameters:
+                kwargs["after_date"] = after_date
+            items = await asyncio.to_thread(gphotos.discover_new_media, **kwargs)
+        except GooglePhotosAuthError as exc:
+            raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE) from exc
+        except Exception as exc:
+            message = sanitize_error(exc, 240)
+            raise SyncError(f"Google Photos discovery failed: {message}") from exc
         return items
 
     async def discover_new_media(
@@ -341,6 +469,7 @@ class DayVaultEngine:
             sync_session_id=sync_session_id,
             attempt_number=attempt_number,
             verify=verify,
+            strict_sha256_dedup=bool(getattr(item, "_strict_sha256_dedup", False)),
         )
 
     # -- status / shutdown --------------------------------------------
@@ -348,6 +477,7 @@ class DayVaultEngine:
         with self._lock:
             telegram = self._telegram
             icloud = self._icloud
+            gphotos = self._gphotos
             account = self._account
         return {
             "telegram_connected": bool(
@@ -357,6 +487,9 @@ class DayVaultEngine:
             "icloud_authenticated": bool(
                 icloud is not None and icloud.is_authenticated
             ),
+            "gphotos_authenticated": bool(
+                gphotos is not None and gphotos.is_authenticated
+            ),
         }
 
     async def close(self) -> None:
@@ -364,9 +497,26 @@ class DayVaultEngine:
         with self._lock:
             icloud = self._icloud
             self._icloud = None
+            gphotos = self._gphotos
+            self._gphotos = None
         if icloud is not None:
             try:
                 await asyncio.to_thread(icloud.close)
+            except Exception:
+                pass
+        if gphotos is not None:
+            try:
+                await asyncio.to_thread(gphotos.close)
+            except Exception:
+                pass
+
+    async def release_idle_resources(self) -> None:
+        """Release transient browser resources between sync sessions."""
+        with self._lock:
+            gphotos = self._gphotos
+        if gphotos is not None and hasattr(gphotos, "close_browser"):
+            try:
+                await asyncio.to_thread(gphotos.close_browser)
             except Exception:
                 pass
 
@@ -586,6 +736,12 @@ class SyncCoordinator:
         settings = self.settings.get()
         upload_mode = settings.get("upload_mode", "preview")
         media_type = settings.get("media_type", "all")
+        media_source = settings.get("media_source", "icloud")
+        if media_source not in ("icloud", "gphotos", "both"):
+            media_source = "icloud"
+        use_icloud = media_source in ("icloud", "both")
+        use_gphotos = media_source in ("gphotos", "both")
+        strict_dedup = bool(settings.get("strict_sha256_dedup", True))
         dry_run = bool(settings.get("dry_run"))
         max_retries = int(settings.get("max_retries", 3) or 0)
         max_items = int(settings.get("max_items_per_session", 0) or 0)
@@ -659,22 +815,97 @@ class SyncCoordinator:
                         "sync_preflight", {"step": "telegram", "message": "Connecting to Telegram…"}
                     )
                     await self.engine.ensure_telegram()
-                self.events.publish(
-                    "sync_preflight", {"step": "icloud", "message": "Connecting to iCloud…"}
-                )
-                await self.engine.ensure_icloud()
-
-                self._set_state(SyncState.RUNNING)
-                self.events.publish(
-                    "sync_preflight",
-                    {"step": "inventory", "message": "Scanning iCloud Photos…"},
-                )
-                if (trigger == "realtime" or settings.get("schedule") == "realtime") and hasattr(self.engine, "discover_new_media"):
-                    inventory = await self.engine.discover_new_media(
-                        self.tracker, media_type, limit=max_items if max_items > 0 else 50
+                if use_icloud:
+                    self.events.publish(
+                        "sync_preflight", {"step": "icloud", "message": "Connecting to iCloud…"}
                     )
-                else:
-                    inventory = await self.engine.discover_media(media_type)
+                    await self.engine.ensure_icloud()
+                if use_gphotos:
+                    self.events.publish(
+                        "sync_preflight", {"step": "gphotos", "message": "Connecting to Google Photos…"}
+                    )
+                    await self.engine.ensure_gphotos()
+
+                self._check_cancel()
+                self._set_state(SyncState.RUNNING)
+                inventory: List[Any] = []
+                is_realtime = trigger != "manual" and (
+                    trigger == "realtime" or settings.get("schedule") == "realtime"
+                )
+                if use_icloud:
+                    self.events.publish(
+                        "sync_preflight",
+                        {"step": "inventory", "message": "Scanning iCloud Photos…"},
+                    )
+                    if is_realtime and hasattr(self.engine, "discover_new_media"):
+                        icloud_items = await self.engine.discover_new_media(
+                            self.tracker, media_type, limit=max_items if max_items > 0 else 50
+                        )
+                    else:
+                        icloud_items = await self.engine.discover_media(media_type)
+                    if strict_dedup and media_source == "both":
+                        for it in icloud_items:
+                            setattr(it, "_strict_sha256_dedup", True)
+                    inventory.extend(icloud_items)
+
+                if use_gphotos:
+                    gphotos_include_older = bool(settings.get("gphotos_include_older", False))
+                    gphotos_after_date: Optional[_dt.datetime] = None
+                    if not gphotos_include_older and not retry_only:
+                        try:
+                            gphotos_after_date = parse_sync_after(settings.get("gphotos_sync_after"))
+                        except Exception:
+                            gphotos_after_date = None
+                        if gphotos_after_date is None:
+                            baseline_iso = _utc_now()
+                            try:
+                                settings = self.settings.update({"gphotos_sync_after": baseline_iso})
+                            except Exception:
+                                pass
+                            gphotos_after_date = parse_sync_after(baseline_iso)
+
+                    self.events.publish(
+                        "sync_preflight",
+                        {"step": "inventory", "message": "Scanning Google Photos (append-only)…"},
+                    )
+                    if is_realtime and hasattr(self.engine, "discover_new_gphotos_media"):
+                        fn = self.engine.discover_new_gphotos_media
+                        if gphotos_after_date is not None and "after_date" in inspect.signature(fn).parameters:
+                            gphotos_items = await fn(
+                                self.tracker,
+                                media_type,
+                                limit=max_items if max_items > 0 else 50,
+                                after_date=gphotos_after_date,
+                            )
+                        else:
+                            gphotos_items = await fn(
+                                self.tracker, media_type, limit=max_items if max_items > 0 else 50
+                            )
+                    else:
+                        fn = self.engine.discover_gphotos_media
+                        if gphotos_after_date is not None and "after_date" in inspect.signature(fn).parameters:
+                            gphotos_items = await fn(media_type, after_date=gphotos_after_date)
+                        else:
+                            gphotos_items = await fn(media_type)
+                    if gphotos_after_date is not None and not retry_only:
+                        filtered_gp: List[Any] = []
+                        for it in gphotos_items:
+                            created = getattr(it, "created", None)
+                            if created is None:
+                                continue
+                            created_utc = (
+                                created.replace(tzinfo=_dt.timezone.utc)
+                                if created.tzinfo is None
+                                else created.astimezone(_dt.timezone.utc)
+                            )
+                            if created_utc >= gphotos_after_date:
+                                filtered_gp.append(it)
+                        gphotos_items = filtered_gp
+                    if strict_dedup:
+                        for it in gphotos_items:
+                            setattr(it, "_strict_sha256_dedup", True)
+                    inventory.extend(gphotos_items)
+
                 inventory = [item for item in inventory if getattr(item, "id", None)]
                 inventory.sort(key=_created_sort_key, reverse=True)
                 discovered = len(inventory)
@@ -753,7 +984,7 @@ class SyncCoordinator:
                                 session_id=session_id,
                                 max_retries=max_retries,
                             )
-                        except (TelegramAuthRequired, ICloudReauthRequired):
+                        except (TelegramAuthRequired, ICloudReauthRequired, GooglePhotosReauthRequired):
                             raise
                         except SyncError as exc:
                             items_failed += 1
@@ -823,7 +1054,7 @@ class SyncCoordinator:
                     else:
                         status = "completed"
 
-        except ICloudCancelled:
+        except (ICloudCancelled, GooglePhotosCancelled, SourceCancelled):
             status = "cancelled"
             error_message = "Cancelled by user."
             self.events.publish(
@@ -852,6 +1083,19 @@ class SyncCoordinator:
                     "provider": "icloud",
                     "message": str(exc),
                     "action": "dayvault icloud-auth",
+                },
+                level="error",
+            )
+        except GooglePhotosReauthRequired as exc:
+            status = "failed"
+            auth_required = "gphotos"
+            error_message = str(exc)
+            self.events.publish(
+                "auth_required",
+                {
+                    "provider": "gphotos",
+                    "message": str(exc),
+                    "action": "dayvault gphotos-auth",
                 },
                 level="error",
             )
@@ -949,6 +1193,11 @@ class SyncCoordinator:
                 self.events.publish("sync_failed", events_payload, level="error")
 
             await self._notify(status, settings, items_uploaded, items_failed, error_message)
+            if hasattr(self.engine, "release_idle_resources"):
+                try:
+                    await self.engine.release_idle_resources()
+                except Exception:
+                    pass
             logger.info(
                 "Sync %s finished with status=%s uploaded=%d skipped=%d failed=%d",
                 session_id,
@@ -1062,9 +1311,9 @@ class SyncCoordinator:
                     attempt_number=attempt,
                     verify=verify,
                 )
-            except ICloudCancelled:
+            except (ICloudCancelled, GooglePhotosCancelled, SourceCancelled):
                 raise
-            except (TelegramAuthRequired, ICloudReauthRequired):
+            except (TelegramAuthRequired, ICloudReauthRequired, GooglePhotosReauthRequired):
                 raise
             except FloodWaitError as exc:
                 wait_seconds = max(1, int(getattr(exc, "seconds", 0) or 0))

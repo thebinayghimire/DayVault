@@ -235,6 +235,10 @@ class WebApp:
         self._system_cache_at = 0.0
         self._sse_lock = threading.Lock()
         self._sse_clients = 0
+        self._gphotos_auth_lock = threading.Lock()
+        self._gphotos_auth_in_progress = False
+        self._gphotos_auth_last_result: Optional[str] = None
+        self._gphotos_auth_last_message: str = ""
         self._inventory_lock = threading.Lock()
         self._inventory: Dict[str, Any] = {
             "last_refresh_at": None,
@@ -405,6 +409,43 @@ class WebApp:
         with self._sse_lock:
             self._sse_clients = max(0, self._sse_clients - 1)
 
+    def begin_gphotos_auth(self) -> bool:
+        """Claim the single Google Photos authorization slot."""
+        from dayvault.sources.gphotos_source import begin_interactive_gphotos_auth
+
+        with self._gphotos_auth_lock:
+            if self._gphotos_auth_in_progress:
+                return False
+            if not begin_interactive_gphotos_auth():
+                return False
+            self._gphotos_auth_in_progress = True
+            self._gphotos_auth_last_result = None
+            self._gphotos_auth_last_message = ""
+            return True
+
+    def end_gphotos_auth(
+        self, result: Optional[str] = None, message: str = ""
+    ) -> None:
+        from dayvault.sources.gphotos_source import end_interactive_gphotos_auth
+
+        was_in_progress = False
+        with self._gphotos_auth_lock:
+            was_in_progress = self._gphotos_auth_in_progress
+            self._gphotos_auth_in_progress = False
+            if result is not None:
+                self._gphotos_auth_last_result = result
+                self._gphotos_auth_last_message = message
+        if was_in_progress:
+            end_interactive_gphotos_auth()
+
+    def gphotos_auth_in_progress(self) -> bool:
+        with self._gphotos_auth_lock:
+            return self._gphotos_auth_in_progress
+
+    def gphotos_auth_last_result(self) -> Tuple[Optional[str], str]:
+        with self._gphotos_auth_lock:
+            return self._gphotos_auth_last_result, self._gphotos_auth_last_message
+
     def inventory(self) -> Dict[str, Any]:
         with self._inventory_lock:
             return dict(self._inventory)
@@ -530,11 +571,12 @@ def _safe_upload_row(row: Dict[str, Any]) -> Dict[str, Any]:
     item = dict(row)
     exported = item.get("exported_path")
     if exported:
-        item["exported_path"] = (
-            "iCloud stream (transient)"
-            if exported == "icloud_stream_transient"
-            else Path(str(exported)).name
-        )
+        if exported == "icloud_stream_transient":
+            item["exported_path"] = "iCloud stream (transient)"
+        elif exported == "gphotos_stream_transient":
+            item["exported_path"] = "Google Photos stream (transient)"
+        else:
+            item["exported_path"] = Path(str(exported)).name
     for key in ("source_sha256", "downloaded_sha256"):
         value = item.get(key)
         if value and len(value) > 128:
@@ -920,6 +962,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                             "authenticated": bool(engine.get("icloud_authenticated", True)),
                             "detail": "Session active" if engine.get("icloud_authenticated") else "Authentication needed",
                         },
+                        "gphotos": self._gphotos_health_summary(engine),
                         "scheduler": {
                             "running": bool(scheduler.get("running", True)),
                             "detail": f"Schedule: {scheduler.get('schedule', 'realtime')}",
@@ -1032,6 +1075,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/diagnostics":
                 self.send_json(200, {"ok": True, "diagnostics": _diagnostics_payload(app)})
                 return
+            if path == "/api/sources/status":
+                self.send_json(200, self._sources_status_payload())
+                return
             if path == "/api/inventory":
                 self.send_json(200, {"ok": True, "inventory": app.inventory()})
                 return
@@ -1107,6 +1153,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/settings":
                 self._update_settings()
+                return
+            if path == "/api/gphotos/connect":
+                self._start_gphotos_connect()
                 return
             raise RequestError(404, "Not found.")
 
@@ -1356,7 +1405,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         if not row:
             raise RequestError(404, "Asset not found.")
         exported = row.get("exported_path")
-        if not exported or exported == "icloud_stream_transient":
+        if not exported or exported in ("icloud_stream_transient", "gphotos_stream_transient"):
             return row, None
         path = Path(str(exported)).expanduser()
         if not path.is_absolute() or not path.exists():
@@ -1737,8 +1786,22 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
 
     def _update_settings(self) -> None:
         app = self.app
-        patch = self._read_json()
+        patch = dict(self._read_json())
         try:
+            current = app.settings.get()
+            target_source = patch.get("media_source", current.get("media_source"))
+            include_older = patch.get(
+                "gphotos_include_older", current.get("gphotos_include_older", False)
+            )
+            if (
+                target_source in ("gphotos", "both")
+                and not include_older
+                and "gphotos_sync_after" not in patch
+                and not current.get("gphotos_sync_after")
+            ):
+                patch["gphotos_sync_after"] = _dt.datetime.now(_dt.timezone.utc).isoformat(
+                    timespec="seconds"
+                )
             updated = app.settings.update(patch)
         except SettingsValidationError as exc:
             raise RequestError(400, f"{exc}" + (f" ({exc.field})" if exc.field else "")) from exc
@@ -1758,6 +1821,152 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "settings": updated,
                 "options": app.settings.public()["options"],
+            },
+        )
+
+    def _gphotos_health_summary(self, engine: Dict[str, Any]) -> Dict[str, Any]:
+        if engine.get("gphotos_authenticated"):
+            return {"authenticated": True, "detail": "Browser session active"}
+        try:
+            from dayvault.sources.gphotos_source import GooglePhotosManager
+
+            mgr = GooglePhotosManager()
+            has_profile = mgr._profile_has_cookies()
+            mgr.close()
+        except Exception:
+            has_profile = False
+        return {
+            "authenticated": bool(has_profile),
+            "detail": "Saved browser profile ready" if has_profile else "Sign-in required",
+        }
+
+    def _sources_status_payload(self) -> Dict[str, Any]:
+        app = self.app
+        status = _status_payload(app)
+        engine = status.get("sync", {}).get("engine", {})
+        settings = status.get("settings", {})
+        gphotos = self._gphotos_health_summary(engine)
+        last_result, last_message = app.gphotos_auth_last_result()
+        return {
+            "ok": True,
+            "media_source": settings.get("media_source", "icloud"),
+            "media_source_chosen": bool(settings.get("media_source_chosen", False)),
+            "gphotos_append_only": bool(settings.get("gphotos_append_only", True)),
+            "gphotos_include_older": bool(settings.get("gphotos_include_older", False)),
+            "gphotos_sync_after": settings.get("gphotos_sync_after") or "",
+            "gphotos_auth_in_progress": app.gphotos_auth_in_progress(),
+            "gphotos_auth_last_result": last_result,
+            "gphotos_auth_last_message": last_message,
+            "telegram_connected": bool(engine.get("telegram_connected", False)),
+            "icloud_authenticated": bool(engine.get("icloud_authenticated", False)),
+            "gphotos_authenticated": bool(gphotos.get("authenticated", False)),
+            "gphotos_detail": gphotos.get("detail"),
+        }
+
+    def _start_gphotos_connect(self) -> None:
+        from dayvault.sources.gphotos_source import GooglePhotosManager
+
+        app = self.app
+        if not app.begin_gphotos_auth():
+            self.send_json(
+                202,
+                {
+                    "ok": True,
+                    "status": "connecting",
+                    "already_running": True,
+                    "message": "Google Photos sign-in is already open in the local browser window.",
+                },
+            )
+            return
+
+        coordinator = getattr(app, "coordinator", None)
+        try:
+            if (
+                coordinator is not None
+                and hasattr(coordinator, "is_running")
+                and coordinator.is_running()
+            ):
+                request_cancel = getattr(coordinator, "request_cancel", None)
+                if callable(request_cancel):
+                    request_cancel()
+        except Exception:
+            pass
+
+        def _connect() -> None:
+            mgr = None
+            owns_manager = False
+            success = False
+            error_message = ""
+            final_message = ""
+            try:
+                engine = getattr(app, "engine", None) or getattr(
+                    app.coordinator, "engine", None
+                )
+                if engine is not None and hasattr(engine, "get_gphotos_manager"):
+                    # Reuse the coordinator's manager so background sync and
+                    # interactive sign-in never contend for the same profile.
+                    mgr = engine.get_gphotos_manager()
+                else:
+                    mgr = GooglePhotosManager()
+                    owns_manager = True
+                app.events.publish(
+                    "gphotos_auth_started",
+                    {"message": "Opened local browser window for Google Photos sign-in."},
+                )
+                mgr.authenticate(interactive=True)
+                try:
+                    current_settings = app.settings.get()
+                    if (
+                        not current_settings.get("gphotos_include_older", False)
+                        and not current_settings.get("gphotos_sync_after")
+                    ):
+                        app.settings.update(
+                            {
+                                "gphotos_sync_after": _dt.datetime.now(
+                                    _dt.timezone.utc
+                                ).isoformat(timespec="seconds")
+                            }
+                        )
+                except Exception:
+                    pass
+                success = True
+                final_message = "Google Photos connected and ready for append-only sync."
+            except Exception as exc:
+                success = False
+                error_message = sanitize_error(exc, 240)
+                final_message = error_message or "Google Photos sign-in failed."
+            finally:
+                if owns_manager and mgr is not None:
+                    try:
+                        mgr.close()
+                    except Exception:
+                        pass
+            app.end_gphotos_auth("completed" if success else "failed", final_message)
+            if success:
+                app.events.publish(
+                    "gphotos_auth_completed",
+                    {"message": final_message},
+                    level="success",
+                )
+            else:
+                app.events.publish(
+                    "gphotos_auth_failed",
+                    {"message": final_message},
+                    level="error",
+                )
+
+        try:
+            threading.Thread(target=_connect, name="dayvault-gphotos-auth", daemon=True).start()
+        except Exception:
+            app.end_gphotos_auth("failed", "Could not start Google Photos sign-in.")
+            raise
+        self.send_json(
+            202,
+            {
+                "ok": True,
+                "status": "connecting",
+                "already_running": False,
+                "message": "Opening a local browser window to sign in to Google Photos.",
             },
         )
 

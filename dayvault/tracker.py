@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS uploads (
     companion_sha256      TEXT,           -- SHA-256 of companion .mov
     companion_telegram_message_id INTEGER,
     companion_telegram_file_id TEXT,
+    source_provider       TEXT NOT NULL DEFAULT 'icloud',
+    source_item_id        TEXT,
     notes                 TEXT,
     UNIQUE(uuid, telegram_message_id)
 );
@@ -110,6 +112,18 @@ CREATE TABLE IF NOT EXISTS restores (
     notes                 TEXT,
     started_at            TEXT NOT NULL,
     completed_at          TEXT
+);
+"""
+
+CREATE_SOURCE_ALIASES_TABLE = """
+CREATE TABLE IF NOT EXISTS source_aliases (
+    source_provider   TEXT NOT NULL,
+    source_item_id    TEXT NOT NULL,
+    canonical_uuid    TEXT NOT NULL,
+    matched_upload_id INTEGER,
+    reason            TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    PRIMARY KEY (source_provider, source_item_id)
 );
 """
 
@@ -206,6 +220,11 @@ CREATE INDEX IF NOT EXISTS idx_uploads_uploaded_at ON uploads(uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_uploads_sync_session ON uploads(sync_session_id);
 CREATE INDEX IF NOT EXISTS idx_uploads_live_photo ON uploads(is_live_photo);
 CREATE INDEX IF NOT EXISTS idx_uploads_live_photo_id ON uploads(live_photo_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_source_provider ON uploads(source_provider);
+CREATE INDEX IF NOT EXISTS idx_uploads_source_item ON uploads(source_provider, source_item_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_sha256 ON uploads(source_sha256);
+CREATE INDEX IF NOT EXISTS idx_uploads_filename ON uploads(original_filename);
+CREATE INDEX IF NOT EXISTS idx_source_aliases_canonical ON source_aliases(canonical_uuid);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_started ON sync_sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_status ON sync_sessions(status);
 CREATE INDEX IF NOT EXISTS idx_restores_upload ON restores(upload_id);
@@ -228,6 +247,8 @@ _MIGRATION_COLUMNS = {
     "companion_sha256": "TEXT",
     "companion_telegram_message_id": "INTEGER",
     "companion_telegram_file_id": "TEXT",
+    "source_provider": "TEXT NOT NULL DEFAULT 'icloud'",
+    "source_item_id": "TEXT",
 }
 
 _RESTORES_MIGRATION_COLUMNS = {
@@ -282,6 +303,7 @@ class UploadTracker:
                 CREATE_UPLOADS_TABLE
                 + CREATE_SYNC_SESSIONS_TABLE
                 + CREATE_RESTORES_TABLE
+                + CREATE_SOURCE_ALIASES_TABLE
                 + CREATE_ASSET_META_TABLE
                 + CREATE_ASSET_TAGS_TABLE
             )
@@ -376,6 +398,8 @@ class UploadTracker:
         companion_sha256: Optional[str] = None,
         companion_telegram_message_id: Optional[int] = None,
         companion_telegram_file_id: Optional[str] = None,
+        source_provider: str = "icloud",
+        source_item_id: Optional[str] = None,
     ) -> int:
         """Insert a new upload record and return its row ID."""
         now = _utc_now()
@@ -388,8 +412,9 @@ class UploadTracker:
                     upload_timestamp, status, notes, sync_session_id, attempt_count,
                     is_live_photo, live_photo_id, companion_filename,
                     companion_filesize, companion_sha256,
-                    companion_telegram_message_id, companion_telegram_file_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    companion_telegram_message_id, companion_telegram_file_id,
+                    source_provider, source_item_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     uuid,
                     original_filename,
@@ -415,6 +440,8 @@ class UploadTracker:
                     companion_sha256,
                     companion_telegram_message_id,
                     companion_telegram_file_id,
+                    source_provider or "icloud",
+                    source_item_id or uuid,
                 ),
             )
             self.conn.commit()
@@ -590,6 +617,110 @@ class UploadTracker:
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_utc_timestamp(value: Optional[str]) -> Optional[datetime.datetime]:
+        if not value or not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.astimezone(datetime.timezone.utc)
+
+    def record_source_alias(
+        self,
+        source_provider: str,
+        source_item_id: str,
+        canonical_uuid: str,
+        matched_upload_id: Optional[int] = None,
+        reason: str = "duplicate_sha256",
+    ) -> None:
+        """Remember a source item ID that maps to an already-backed-up upload."""
+        provider = (source_provider or "icloud").strip() or "icloud"
+        item_id = (source_item_id or "").strip()
+        canonical = (canonical_uuid or "").strip() or item_id
+        if not item_id:
+            return
+        with self._lock:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO source_aliases (
+                    source_provider, source_item_id, canonical_uuid,
+                    matched_upload_id, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    provider,
+                    item_id,
+                    canonical,
+                    matched_upload_id,
+                    reason or "duplicate_sha256",
+                    _utc_now(),
+                ),
+            )
+            self.conn.commit()
+
+    def find_uploaded_match(
+        self,
+        source_sha256: Optional[str] = None,
+        *,
+        filename: Optional[str] = None,
+        capture_date: Optional[str] = None,
+        media_type: Optional[str] = None,
+        exclude_source_provider: Optional[str] = None,
+        date_tolerance_seconds: float = 5.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Locate an existing successful backup matching by SHA-256 or cross-source
+        ``(filename, capture_date)`` metadata.
+        """
+        placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
+        with self._lock:
+            if source_sha256:
+                row = self.conn.execute(
+                    f"""SELECT * FROM uploads
+                        WHERE source_sha256 = ? AND status IN ({placeholders})
+                        ORDER BY id DESC LIMIT 1""",
+                    (source_sha256, *SUCCESS_STATUSES),
+                ).fetchone()
+                if row:
+                    return dict(row)
+
+            clean_name = (filename or "").strip()
+            target_dt = self._parse_utc_timestamp(capture_date)
+            if not clean_name or target_dt is None:
+                return None
+
+            clauses = [
+                f"status IN ({placeholders})",
+                "LOWER(original_filename) = LOWER(?)",
+                "capture_date IS NOT NULL",
+            ]
+            params: List[Any] = [*SUCCESS_STATUSES, clean_name]
+            if media_type:
+                clauses.append("media_type = ?")
+                params.append(media_type)
+            if exclude_source_provider:
+                clauses.append("COALESCE(source_provider, 'icloud') != ?")
+                params.append(exclude_source_provider)
+
+            rows = self.conn.execute(
+                f"SELECT * FROM uploads WHERE {' AND '.join(clauses)} ORDER BY id DESC",
+                params,
+            ).fetchall()
+            for row in rows:
+                row_dt = self._parse_utc_timestamp(row["capture_date"])
+                if row_dt is None:
+                    continue
+                if abs((row_dt - target_dt).total_seconds()) <= float(date_tolerance_seconds):
+                    return dict(row)
+        return None
+
     def is_uploaded(
         self,
         uuid: Optional[str] = None,
@@ -605,6 +736,12 @@ class UploadTracker:
                 ).fetchone()
                 if row:
                     return True
+                alias = self.conn.execute(
+                    "SELECT 1 FROM source_aliases WHERE canonical_uuid = ? OR source_item_id = ? LIMIT 1",
+                    (uuid, uuid),
+                ).fetchone()
+                if alias:
+                    return True
             if source_sha256:
                 row = self.conn.execute(
                     f"SELECT id FROM uploads WHERE source_sha256 = ? AND status IN ({placeholders})",
@@ -614,40 +751,87 @@ class UploadTracker:
                     return True
             return False
 
-    def get_successful_uuids(self) -> set[str]:
+    def get_successful_uuids(self, source_provider: Optional[str] = None) -> set[str]:
         placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
         with self._lock:
+            if source_provider:
+                rows = self.conn.execute(
+                    f"""SELECT DISTINCT uuid, source_item_id FROM uploads
+                        WHERE status IN ({placeholders}) AND source_provider = ?""",
+                    (*SUCCESS_STATUSES, source_provider),
+                ).fetchall()
+                ids = set()
+                for row in rows:
+                    if row["uuid"]:
+                        ids.add(row["uuid"])
+                    if row["source_item_id"]:
+                        ids.add(row["source_item_id"])
+                alias_rows = self.conn.execute(
+                    """SELECT canonical_uuid, source_item_id FROM source_aliases
+                       WHERE source_provider = ?""",
+                    (source_provider,),
+                ).fetchall()
+                for row in alias_rows:
+                    if row["canonical_uuid"]:
+                        ids.add(row["canonical_uuid"])
+                    if row["source_item_id"]:
+                        ids.add(row["source_item_id"])
+                return ids
             rows = self.conn.execute(
                 f"SELECT DISTINCT uuid FROM uploads WHERE status IN ({placeholders})",
                 SUCCESS_STATUSES,
             ).fetchall()
-        return {row["uuid"] for row in rows if row["uuid"]}
+            ids = {row["uuid"] for row in rows if row["uuid"]}
+            alias_rows = self.conn.execute(
+                "SELECT canonical_uuid, source_item_id FROM source_aliases"
+            ).fetchall()
+            for row in alias_rows:
+                if row["canonical_uuid"]:
+                    ids.add(row["canonical_uuid"])
+                if row["source_item_id"]:
+                    ids.add(row["source_item_id"])
+        return ids
 
-    def get_retry_excluded_uuids(self, max_attempts: int) -> set[str]:
+    def get_retry_excluded_uuids(
+        self, max_attempts: int, source_provider: Optional[str] = None
+    ) -> set[str]:
         """UUIDs whose latest attempts exhausted the retry budget."""
         placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
         failed_holders = ", ".join("?" for _ in FAILED_STATUSES)
+        provider_clause = " AND source_provider = ?" if source_provider else ""
+        params: List[Any] = [*FAILED_STATUSES]
+        if source_provider:
+            params.append(source_provider)
+        params.extend(SUCCESS_STATUSES)
+        params.append(int(max_attempts))
         with self._lock:
             rows = self.conn.execute(
                 f"""SELECT uuid FROM uploads
-                    WHERE status IN ({failed_holders})
+                    WHERE status IN ({failed_holders}){provider_clause}
                       AND uuid NOT IN (
                           SELECT uuid FROM uploads WHERE status IN ({placeholders})
                       )
                     GROUP BY uuid
                     HAVING MAX(attempt_count) >= ?""",
-                (*FAILED_STATUSES, *SUCCESS_STATUSES, int(max_attempts)),
+                params,
             ).fetchall()
         return {row["uuid"] for row in rows if row["uuid"]}
 
-    def get_eligible_failed(self, max_attempts: int) -> List[Dict[str, Any]]:
+    def get_eligible_failed(
+        self, max_attempts: int, source_provider: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         """Return the latest failed/interrupted row per UUID still eligible."""
         success_holders = ", ".join("?" for _ in SUCCESS_STATUSES)
         failed_holders = ", ".join("?" for _ in FAILED_STATUSES)
+        provider_clause = " AND u.source_provider = ?" if source_provider else ""
+        params: List[Any] = [*FAILED_STATUSES]
+        if source_provider:
+            params.append(source_provider)
+        params.extend([int(max_attempts), *SUCCESS_STATUSES, *FAILED_STATUSES])
         with self._lock:
             rows = self.conn.execute(
                 f"""SELECT u.* FROM uploads u
-                    WHERE u.status IN ({failed_holders})
+                    WHERE u.status IN ({failed_holders}){provider_clause}
                       AND u.attempt_count < ?
                       AND u.uuid NOT IN (
                           SELECT uuid FROM uploads WHERE status IN ({success_holders})
@@ -657,12 +841,7 @@ class UploadTracker:
                           WHERE x.uuid = u.uuid AND x.status IN ({failed_holders})
                       )
                     ORDER BY u.id ASC""",
-                (
-                    *FAILED_STATUSES,
-                    int(max_attempts),
-                    *SUCCESS_STATUSES,
-                    *FAILED_STATUSES,
-                ),
+                params,
             ).fetchall()
         return [dict(row) for row in rows]
 

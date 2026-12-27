@@ -22,6 +22,8 @@
       ledger: '/api/ledger',
       health: '/api/health',
       settings: '/api/settings',
+      sourcesStatus: '/api/sources/status',
+      gphotosConnect: '/api/gphotos/connect',
       eventsRecent: '/api/events/recent',
       eventsStream: '/api/events',
     },
@@ -59,6 +61,8 @@
       isDirty: false,
     },
     lastFocusedElement: null,
+    sourcesInfo: {},
+    gphotosAuthInProgress: false,
   };
 
   /**
@@ -1085,6 +1089,10 @@
       applyService('icloud', health.icloud.authenticated ? 'healthy' : 'warning', health.icloud.detail || 'Apple ID session valid', health.icloud.authenticated ? 'Authenticated' : 'Auth Needed');
     }
 
+    if (health.gphotos) {
+      applyService('gphotos', health.gphotos.authenticated ? 'healthy' : 'warning', health.gphotos.detail || 'Saved browser profile', health.gphotos.authenticated ? 'Connected' : 'Sign-In Needed');
+    }
+
     if (health.scheduler) {
       applyService('scheduler', health.scheduler.running ? 'healthy' : 'warning', health.scheduler.detail || 'Automated polling active', health.scheduler.running ? 'Running' : 'Paused');
     }
@@ -1190,6 +1198,8 @@
         draft[key] = ctrl.getAttribute('aria-checked') === 'true';
       } else if (ctrl.type === 'number') {
         draft[key] = Number(ctrl.value);
+      } else if (key === 'gphotos_sync_after') {
+        draft[key] = String(ctrl.value || '').trim();
       } else {
         draft[key] = ctrl.value;
       }
@@ -1322,6 +1332,26 @@
       fetchMetrics();
     }
 
+    if (payload.event_type === 'gphotos_auth_started') {
+      state.gphotosAuthInProgress = true;
+      ensureGphotosAuthPolling();
+      renderSourceChooser();
+    }
+
+    if (payload.event_type === 'gphotos_auth_completed') {
+      finishGphotosAuthorization(
+        true,
+        payload.message || 'Google Photos connected and ready for append-only sync.'
+      );
+    }
+
+    if (payload.event_type === 'gphotos_auth_failed') {
+      finishGphotosAuthorization(
+        false,
+        payload.message || 'Google Photos sign-in failed.'
+      );
+    }
+
     if (payload.message || payload.log) {
       appendActivityEvent({
         type: payload.level || payload.phase || 'info',
@@ -1372,7 +1402,234 @@
 
     fetchRecentEvents();
     fetchLedger();
+    fetchSourcesStatus({ syncAuthState: true });
     connectSSE();
+  }
+
+  let gphotosAuthPollTimer = null;
+
+  function stopGphotosAuthPolling() {
+    if (gphotosAuthPollTimer) {
+      clearInterval(gphotosAuthPollTimer);
+      gphotosAuthPollTimer = null;
+    }
+  }
+
+  function ensureGphotosAuthPolling() {
+    if (gphotosAuthPollTimer) return;
+    gphotosAuthPollTimer = setInterval(async () => {
+      if (!state.gphotosAuthInProgress) {
+        stopGphotosAuthPolling();
+        return;
+      }
+      const info = await fetchSourcesStatus();
+      if (!info) return;
+      if (!info.gphotos_auth_in_progress) {
+        const completed = info.gphotos_auth_last_result === 'completed';
+        const failed = info.gphotos_auth_last_result === 'failed';
+        const success = completed || (!failed && Boolean(info.gphotos_authenticated));
+        finishGphotosAuthorization(
+          success,
+          info.gphotos_auth_last_message ||
+            (success
+              ? 'Google Photos connected and ready for append-only sync.'
+              : info.gphotos_detail || 'Google Photos sign-in did not complete.')
+        );
+      }
+    }, 2500);
+  }
+
+  function finishGphotosAuthorization(success, message) {
+    const wasPending = state.gphotosAuthInProgress;
+    state.gphotosAuthInProgress = false;
+    stopGphotosAuthPolling();
+    fetchSourcesStatus();
+    fetch(DAYVAULT_CONFIG.endpoints.health)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((health) => {
+        if (health) updateHealthUI(health);
+      })
+      .catch(() => {});
+    if (!wasPending) return;
+    showToast({
+      title: success ? 'Google Photos connected' : 'Google Photos sign-in failed',
+      message:
+        message ||
+        (success
+          ? 'Google Photos is ready for append-only sync.'
+          : 'Please try again from the Google Photos card.'),
+      variant: success ? 'success' : 'error',
+      duration: success ? 4200 : 6000,
+    });
+  }
+
+  async function startGphotosAuthorization({ auto = false, quiet = false } = {}) {
+    if (state.gphotosAuthInProgress) {
+      if (!auto && !quiet) {
+        showToast({
+          title: 'Google Photos sign-in already open',
+          message: 'Complete Google login in the local browser window.',
+          variant: 'info',
+          duration: 4200,
+        });
+      }
+      return true;
+    }
+
+    state.gphotosAuthInProgress = true;
+    renderSourceChooser();
+    try {
+      const res = await fetch(DAYVAULT_CONFIG.endpoints.gphotosConnect, { method: 'POST' });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        // Ignore non-JSON error bodies
+      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!state.gphotosAuthInProgress) return true;
+      renderSourceChooser();
+      ensureGphotosAuthPolling();
+      if (!quiet) {
+        showToast({
+          title: data.already_running
+            ? 'Google Photos sign-in already open'
+            : 'Google Photos sign-in opened',
+          message:
+            data.message ||
+            'Complete Google login in the local browser window; DayVault saves your session locally.',
+          variant: 'info',
+          duration: 6000,
+        });
+      }
+      return true;
+    } catch (err) {
+      state.gphotosAuthInProgress = false;
+      stopGphotosAuthPolling();
+      renderSourceChooser();
+      showToast({
+        title: 'Could not launch Google Photos sign-in',
+        message: err.message || 'Verify that the DayVault backend service is reachable.',
+        variant: 'error',
+      });
+      return false;
+    }
+  }
+
+  async function fetchSourcesStatus({ syncAuthState = false } = {}) {
+    try {
+      const res = await fetch(DAYVAULT_CONFIG.endpoints.sourcesStatus);
+      if (!res.ok) return null;
+      const info = await res.json();
+      state.sourcesInfo = info;
+      if (syncAuthState) {
+        state.gphotosAuthInProgress = Boolean(info.gphotos_auth_in_progress);
+        if (state.gphotosAuthInProgress) ensureGphotosAuthPolling();
+      }
+      renderSourceChooser(info);
+      return info;
+    } catch {
+      // Ignore if backend is offline
+      return null;
+    }
+  }
+
+  function renderSourceChooser(info = state.sourcesInfo || {}) {
+    const source = info.media_source || 'icloud';
+    const heroBadge = document.getElementById('heroSourceBadge');
+    const heroSubtitle = document.getElementById('heroSubtitle');
+    if (heroBadge) {
+      heroBadge.textContent =
+        source === 'gphotos'
+          ? 'GOOGLE PHOTOS → SHA-256 → TELEGRAM'
+          : source === 'both'
+          ? 'iCLOUD + GOOGLE PHOTOS → SHA-256 → TELEGRAM'
+          : 'iCLOUD → SHA-256 → TELEGRAM';
+    }
+    if (heroSubtitle) {
+      heroSubtitle.textContent =
+        source === 'gphotos'
+          ? 'Auto-syncs every new Google Photo to Telegram (append-only, never deletes backups).'
+          : source === 'both'
+          ? 'Unified append-only backup from iCloud Photos and Google Photos to Telegram.'
+          : 'Your personal iCloud library, securely backed up to Telegram.';
+    }
+
+    document.querySelectorAll('.source-option-card').forEach((card) => {
+      const active = card.dataset.sourceChoice === source;
+      card.classList.toggle('is-selected', active);
+      card.setAttribute('aria-checked', String(active));
+    });
+
+    const titleEl = document.getElementById('sourceStepsTitle');
+    const listEl = document.getElementById('sourceStepsList');
+    const connectBtn = document.getElementById('connectGphotosBtn');
+    if (!titleEl || !listEl) return;
+
+    const tgDone = Boolean(info.telegram_connected);
+    const icDone = Boolean(info.icloud_authenticated);
+    const gpDone = Boolean(info.gphotos_authenticated);
+    const gpBusy = Boolean(state.gphotosAuthInProgress || info.gphotos_auth_in_progress);
+
+    const steps = [
+      {
+        done: tgDone,
+        html: tgDone
+          ? '<strong>Telegram Saved Messages:</strong> Connected and ready.'
+          : '<strong>Telegram Saved Messages:</strong> Run <code>dayvault auth</code> in Terminal using your keys from <code>my.telegram.org</code>.',
+      },
+    ];
+
+    if (source === 'icloud' || source === 'both') {
+      steps.push({
+        done: icDone,
+        html: icDone
+          ? '<strong>Apple iCloud Photos:</strong> Trusted session active.'
+          : '<strong>Apple iCloud Photos:</strong> Run <code>dayvault icloud-auth</code> in Terminal to sign in with Apple ID + 2FA.',
+      });
+    }
+    if (source === 'gphotos' || source === 'both') {
+      steps.push({
+        done: gpDone,
+        html: gpBusy
+          ? '<strong>Google Photos Session:</strong> Browser sign-in window is open. Complete Google login there; this page updates automatically.'
+          : gpDone
+          ? '<strong>Google Photos Session:</strong> Local browser profile connected (append-only).'
+          : '<strong>Google Photos Session:</strong> Click <em>Google Photos</em> above or <em>Connect Google Photos</em> below to open the secure browser sign-in window.',
+      });
+    }
+    const gpCutoff = info.gphotos_sync_after || '';
+    const gpIncludeOlder = Boolean(info.gphotos_include_older);
+    const gpPolicyNote = gpIncludeOlder
+      ? 'Full history enabled in Settings.'
+      : gpCutoff
+      ? `Only items taken on or after <code>${escapeHtml(gpCutoff.slice(0, 10))}</code> sync.`
+      : 'Syncs newly added items from connection time forward.';
+    steps.push({
+      done: false,
+      html: `<strong>Auto-Sync (Append-Only):</strong> Click <em>Activate Auto-Sync</em> below—${gpPolicyNote} Deletions in the cloud never delete your backups.`,
+    });
+
+    titleEl.textContent =
+      source === 'gphotos'
+        ? 'Setup Steps for Google Photos (Append-Only)'
+        : source === 'both'
+        ? 'Setup Steps for Both Sources (iCloud + Google Photos)'
+        : 'Setup Steps for Apple iCloud Photos';
+
+    listEl.innerHTML = steps
+      .map((s) => `<li data-done="${s.done ? 'true' : 'false'}">${s.html}</li>`)
+      .join('');
+
+    if (connectBtn) {
+      connectBtn.hidden = !(source === 'gphotos' || source === 'both');
+      connectBtn.disabled = gpBusy;
+      connectBtn.textContent = gpBusy
+        ? 'Waiting for Google Sign-In…'
+        : gpDone
+        ? 'Reconnect Google Photos'
+        : 'Connect Google Photos';
+    }
   }
 
   function bindEventListeners() {
@@ -1657,6 +1914,82 @@
         showToast({ title: 'Health check unreachable', variant: 'warning' });
       }
     });
+
+    // Clickable Photo Source Chooser
+    document.querySelectorAll('.source-option-card').forEach((card) => {
+      card.addEventListener('click', async () => {
+        const choice = card.dataset.sourceChoice;
+        if (!choice) return;
+        const wantsGphotos = choice === 'gphotos' || choice === 'both';
+        try {
+          showToast({
+            title:
+              choice === 'gphotos'
+                ? 'Google Photos selected — opening sign-in…'
+                : choice === 'both'
+                ? 'Both sources selected — opening Google Photos sign-in…'
+                : 'Apple iCloud Photos selected',
+            message: wantsGphotos
+              ? 'Complete Google login in the local browser window; DayVault saves your session locally.'
+              : '',
+            variant: 'success',
+            duration: wantsGphotos ? 6000 : 2400,
+          });
+          // Start authorization before saving the source selection so any
+          // scheduler wake triggered by the settings update waits for sign-in
+          // instead of opening the browser profile first.
+          if (wantsGphotos) {
+            await startGphotosAuthorization({ auto: true, quiet: true });
+          }
+          const res = await fetch(DAYVAULT_CONFIG.endpoints.settings, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ media_source: choice }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          await fetchSourcesStatus({ syncAuthState: true });
+        } catch {
+          showToast({ title: 'Could not update photo source', variant: 'error' });
+        }
+      });
+    });
+
+    const toggleStepsBtn = document.getElementById('toggleSourceStepsBtn');
+    const stepsBox = document.getElementById('sourceStepsBox');
+    if (toggleStepsBtn && stepsBox) {
+      toggleStepsBtn.addEventListener('click', () => {
+        const nextHidden = !stepsBox.hidden;
+        stepsBox.hidden = nextHidden;
+        toggleStepsBtn.setAttribute('aria-expanded', String(!nextHidden));
+        toggleStepsBtn.textContent = nextHidden ? 'Show Steps' : 'Hide Steps';
+      });
+    }
+
+    const connectGphotosBtn = document.getElementById('connectGphotosBtn');
+    if (connectGphotosBtn) {
+      connectGphotosBtn.addEventListener('click', () => {
+        startGphotosAuthorization();
+      });
+    }
+
+    const activateAutoSyncBtn = document.getElementById('activateSourceAutoSyncBtn');
+    if (activateAutoSyncBtn) {
+      activateAutoSyncBtn.addEventListener('click', async () => {
+        try {
+          const res = await fetch(DAYVAULT_CONFIG.endpoints.autoSync, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'enabled' }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const enabledBtn = dom.autoSyncSegmented?.querySelector('[data-autosync-mode="enabled"]');
+          if (enabledBtn) enabledBtn.click();
+          showToast({ title: 'Auto-Sync activated', variant: 'success', duration: 2400 });
+        } catch {
+          showToast({ title: 'Could not activate Auto-Sync', variant: 'error' });
+        }
+      });
+    }
   }
 
   function escapeHtml(str) {

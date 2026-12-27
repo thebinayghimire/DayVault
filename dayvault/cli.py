@@ -324,6 +324,70 @@ def cmd_icloud_discover(args):
         sys.exit(1)
 
 
+def cmd_gphotos_auth(args):
+    """Authenticate with Google Photos via a local persistent browser session."""
+    from datetime import datetime, timezone
+    from dayvault.settings import SettingsStore
+    from dayvault.sources.gphotos_source import GooglePhotosManager
+
+    browser = getattr(args, "browser", "auto") or "auto"
+    mgr = GooglePhotosManager(browser=browser)
+    try:
+        print(f"Opening local {browser if browser != 'auto' else 'browser'} window for Google Photos sign-in...")
+        mgr.authenticate(interactive=True)
+        try:
+            store = SettingsStore()
+            current = store.get()
+            if not current.get("gphotos_include_older", False) and not current.get("gphotos_sync_after"):
+                store.update({"gphotos_sync_after": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        except Exception:
+            pass
+        print("\nGoogle Photos authentication verified successfully!")
+        print(f"Session profile saved securely with 0700 permissions in {mgr.profile_dir}.")
+    except KeyboardInterrupt:
+        print("\nAuthentication aborted by user.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"\nGoogle Photos Authentication Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        mgr.close()
+
+
+def cmd_gphotos_discover(args):
+    """Discover photos and videos in Google Photos without downloading."""
+    from dayvault.settings import SettingsStore, parse_sync_after
+    from dayvault.sources.gphotos_source import GooglePhotosManager
+
+    mgr = GooglePhotosManager()
+    try:
+        mgr.authenticate(interactive=False)
+        after_date = None
+        if getattr(args, "after", None):
+            after_date = parse_sync_after(args.after)
+        elif not getattr(args, "include_older", False):
+            current = SettingsStore().get()
+            if not current.get("gphotos_include_older", False):
+                after_date = parse_sync_after(current.get("gphotos_sync_after"))
+        items = mgr.discover_media(media_type=args.type, limit=args.limit, after_date=after_date)
+        print("=" * 65)
+        print(f" Google Photos Discovery (Found {len(items)} items) ")
+        print("=" * 65)
+        for i, item in enumerate(items, 1):
+            created_str = item.created.strftime("%Y-%m-%d %H:%M") if item.created else "Unknown date"
+            type_tag = "[VIDEO]" if item.is_video else "[PHOTO]"
+            print(f" {i:3d}. {type_tag:7s} {item.filename:30s} | {created_str} | ID: {item.id[:18]}...")
+        print("=" * 65)
+    except KeyboardInterrupt:
+        print("\nDiscovery aborted by user.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"Google Photos Discovery Failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        mgr.close()
+
+
 def cmd_icloud_stream(args):
     """Stream media directly from iCloud to Telegram with zero Mac storage."""
     async def _run():
@@ -1258,6 +1322,8 @@ def cmd_setup(args):
         port=args.port,
         skip_icloud=args.skip_icloud,
         open_browser=not args.no_browser,
+        media_source=getattr(args, "source", None),
+        choose_source=(getattr(args, "source", None) is None and not args.skip_icloud),
     )
     if code != 0:
         sys.exit(code)
@@ -1276,6 +1342,7 @@ def main():
         help="Guided first-time setup wizard (Telegram, iCloud, dashboard/daemon)",
     )
     parser_setup.add_argument("--port", type=int, default=8080, help="Loopback dashboard port (default: 8080)")
+    parser_setup.add_argument("--source", choices=["icloud", "gphotos", "both"], help="Photo source to configure (icloud, gphotos, or both)")
     parser_setup.add_argument("--skip-icloud", action="store_true", help="Skip iCloud Photos setup during the wizard")
     parser_setup.add_argument("--no-browser", action="store_true", help="Do not automatically open browser tabs")
     parser_setup.set_defaults(func=cmd_setup)
@@ -1328,6 +1395,19 @@ def main():
     parser_id.add_argument("--after", help="Filter media created on or after date (YYYY-MM-DD)")
     parser_id.add_argument("--limit", type=int, default=20, help="Maximum number of items to list (default: 20)")
     parser_id.set_defaults(func=cmd_icloud_discover)
+
+    # gphotos-auth
+    parser_ga = subparsers.add_parser("gphotos-auth", help="Sign in to Google Photos in a local persistent browser window")
+    parser_ga.add_argument("--browser", choices=["auto", "brave", "chrome", "chromium"], default="auto", help="Browser to use for Google Photos session (default: auto)")
+    parser_ga.set_defaults(func=cmd_gphotos_auth)
+
+    # gphotos-discover
+    parser_gd = subparsers.add_parser("gphotos-discover", help="Discover photos and videos in Google Photos without downloading")
+    parser_gd.add_argument("--type", choices=["all", "photos", "videos"], default="all", help="Media type to discover")
+    parser_gd.add_argument("--limit", type=int, default=20, help="Maximum number of items to list (default: 20)")
+    parser_gd.add_argument("--after", type=str, default=None, help="Only list items taken on/after YYYY-MM-DD or ISO timestamp")
+    parser_gd.add_argument("--include-older", action="store_true", help="Ignore configured gphotos_sync_after cutoff")
+    parser_gd.set_defaults(func=cmd_gphotos_discover)
 
     # icloud-stream
     parser_is = subparsers.add_parser("icloud-stream", help="Stream media from iCloud to Telegram with 0 MB persistent Mac storage")

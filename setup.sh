@@ -59,4 +59,15 @@ if [[ "${1:-}" == "--demo" ]]; then
   exec .venv/bin/dayvault web --demo
 fi
 
+# Ensure a browser binary is available if Google Photos was requested explicitly
+for arg in "$@"; do
+  if [[ "$arg" == "gphotos" || "$arg" == "both" ]]; then
+    if [[ ! -d "/Applications/Google Chrome.app" && ! -d "/Applications/Brave Browser.app" ]]; then
+      echo "==> Installing Playwright Chromium for Google Photos sign-in..."
+      .venv/bin/python -m playwright install chromium
+    fi
+    break
+  fi
+done
+
 exec .venv/bin/dayvault setup "$@"
