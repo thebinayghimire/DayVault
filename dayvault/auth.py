@@ -11,6 +11,7 @@ from typing import Dict, Any, Optional
 
 from dayvault.client import DayVaultTelegramClient, MediaUploadBlockedError
 from dayvault.keychain import (
+    get_default_telegram_credentials,
     get_stored_api_id,
     get_stored_api_hash,
     mask_secret,
@@ -39,17 +40,22 @@ async def run_setup_and_auth(send_ping: bool = True) -> Dict[str, Any]:
     print(" DAYVAULT TELEGRAM SECURE SETUP & AUTHENTICATION ")
     print("=" * 60)
 
-    # 1. Check or prompt credentials
+    # 1. Check or resolve credentials
     api_id = get_stored_api_id()
     api_hash = get_stored_api_hash()
 
-    if api_id is None or api_hash is None:
-        print("\n[1/5] Telegram API credentials not found in macOS Keychain.", file=sys.stderr)
-        api_id, api_hash = prompt_credentials_privately()
-    else:
+    if api_id is not None and api_hash is not None:
         print(f"\n[1/5] Loaded credentials from macOS Keychain:")
         print(f"      API ID:   {mask_secret(str(api_id))}")
         print(f"      API Hash: {mask_secret(api_hash)}")
+    else:
+        defaults = get_default_telegram_credentials()
+        if defaults is not None:
+            api_id, api_hash = defaults
+            print("\n[1/5] Using bundled DayVault Telegram app credentials.")
+        else:
+            print("\n[1/5] Telegram API credentials not found in macOS Keychain.", file=sys.stderr)
+            api_id, api_hash = prompt_credentials_privately()
 
     # 2. Session directory security check
     print("\n[2/5] Preparing secure session directory...")
@@ -135,7 +141,11 @@ async def verify_connection(send_ping: bool = False) -> Dict[str, Any]:
     api_hash = get_stored_api_hash()
 
     if api_id is None or api_hash is None:
-        raise RuntimeError("No Telegram credentials configured in macOS Keychain. Run 'dayvault auth' first.")
+        defaults = get_default_telegram_credentials()
+        if defaults is not None:
+            api_id, api_hash = defaults
+        else:
+            raise RuntimeError("No Telegram credentials configured in macOS Keychain. Run 'dayvault auth' first.")
 
     client = DayVaultTelegramClient(api_id=api_id, api_hash=api_hash, allow_media_upload=False)
     await client.connect()

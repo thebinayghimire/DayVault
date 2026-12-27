@@ -12,6 +12,7 @@ Credentials stored:
 
 import getpass
 import logging
+import os
 import re
 import sys
 from typing import Optional, Tuple
@@ -27,6 +28,12 @@ ACCOUNT_API_HASH = "telegram_api_hash"
 ACCOUNT_PHONE = "telegram_phone"
 ACCOUNT_APPLE_ID = "apple_id"
 ACCOUNT_APPLE_PASSWORD = "apple_password"
+
+# Bundled open-source DayVault Telegram client credentials for zero-setup QR login.
+# Users can override these anytime with their own keys in macOS Keychain
+# (or via DAYVAULT_DEFAULT_API_ID / DAYVAULT_DEFAULT_API_HASH).
+DEFAULT_TELEGRAM_API_ID: Optional[int] = 37517146
+DEFAULT_TELEGRAM_API_HASH: Optional[str] = "e0c9068e644c5aab1605912d06906ac1"
 
 
 class KeychainError(Exception):
@@ -163,6 +170,52 @@ def prompt_credentials_privately() -> Tuple[int, str]:
     # Save to macOS Keychain
     store_credentials(api_id, api_hash)
     print("Credentials successfully saved to macOS Keychain (Service: DayVault).\n", file=sys.stderr)
+
+    return api_id, api_hash
+
+
+def get_default_telegram_credentials() -> Optional[Tuple[int, str]]:
+    """Return optional bundled or environment-configured Telegram app credentials."""
+    raw_id = os.environ.get("DAYVAULT_DEFAULT_API_ID")
+    raw_hash = os.environ.get("DAYVAULT_DEFAULT_API_HASH")
+    if raw_id and raw_hash:
+        id_clean = str(raw_id).strip()
+        hash_clean = str(raw_hash).strip()
+        if id_clean.isdigit() and int(id_clean) > 0 and len(hash_clean) >= 16:
+            return int(id_clean), hash_clean
+    if (
+        DEFAULT_TELEGRAM_API_ID is not None
+        and DEFAULT_TELEGRAM_API_HASH
+        and int(DEFAULT_TELEGRAM_API_ID) > 0
+        and len(str(DEFAULT_TELEGRAM_API_HASH).strip()) >= 16
+    ):
+        return int(DEFAULT_TELEGRAM_API_ID), str(DEFAULT_TELEGRAM_API_HASH).strip()
+    return None
+
+
+def parse_telegram_credentials_blob(raw_text: str) -> Tuple[Optional[int], Optional[str]]:
+    """Extract Telegram (api_id, api_hash) from a pasted snippet from my.telegram.org."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None, None
+
+    api_hash: Optional[str] = None
+    hash_match = re.search(r"\b([a-fA-F0-9]{32})\b", text)
+    if hash_match:
+        api_hash = hash_match.group(1).lower()
+
+    api_id: Optional[int] = None
+    # Prefer numbers labeled as api_id or standalone 5-12 digit integers not inside the hex hash.
+    labeled_id = re.search(r"(?:api[_\s-]*id|app\s+api_id)\s*[:=]\s*(\d{5,12})\b", text, re.IGNORECASE)
+    if labeled_id:
+        api_id = int(labeled_id.group(1))
+    else:
+        stripped = re.sub(r"\b[a-fA-F0-9]{32}\b", " ", text)
+        for token in re.findall(r"\b(\d{5,12})\b", stripped):
+            val = int(token)
+            if val > 0:
+                api_id = val
+                break
 
     return api_id, api_hash
 

@@ -1223,6 +1223,17 @@ def cmd_web(args):
             wal_watcher.start()
 
         print(f"DayVault dashboard: http://{host}:{port}", file=sys.stderr)
+        if getattr(args, "open", False) and sys.platform == "darwin":
+            try:
+                import subprocess as _sp
+
+                _sp.Popen(
+                    ["open", f"http://{host}:{port}"],
+                    stdout=_sp.DEVNULL,
+                    stderr=_sp.DEVNULL,
+                )
+            except OSError:
+                pass
         if args.daemon:
             print("Running under launchd (no fork).", file=sys.stderr)
         else:
@@ -1316,6 +1327,20 @@ def cmd_daemon_status(args):
 
 def cmd_setup(args):
     """Run the guided interactive DayVault setup wizard."""
+    if getattr(args, "web", False):
+        from types import SimpleNamespace
+
+        cmd_web(
+            SimpleNamespace(
+                port=args.port,
+                no_scheduler=False,
+                daemon=False,
+                demo=False,
+                open=not args.no_browser,
+            )
+        )
+        return
+
     from dayvault.setup_wizard import run_setup_wizard
 
     code = run_setup_wizard(
@@ -1345,6 +1370,7 @@ def main():
     parser_setup.add_argument("--source", choices=["icloud", "gphotos", "both"], help="Photo source to configure (icloud, gphotos, or both)")
     parser_setup.add_argument("--skip-icloud", action="store_true", help="Skip iCloud Photos setup during the wizard")
     parser_setup.add_argument("--no-browser", action="store_true", help="Do not automatically open browser tabs")
+    parser_setup.add_argument("--web", action="store_true", help="Complete setup directly in the local web dashboard")
     parser_setup.set_defaults(func=cmd_setup)
 
     # auth / setup
@@ -1461,6 +1487,7 @@ def main():
     parser_web.add_argument("--daemon", action="store_true", help="Run as a launchd-managed service (no fork)")
     parser_web.add_argument("--no-scheduler", action="store_true", help="Start the dashboard without automatic scheduling")
     parser_web.add_argument("--demo", action="store_true", help="Serve the isolated synthetic gallery demo (no Telegram or Photos access)")
+    parser_web.add_argument("--open", action="store_true", help="Open the local dashboard in your default browser on startup")
     parser_web.set_defaults(func=cmd_web)
 
     # gallery demo data
@@ -1506,9 +1533,18 @@ def main():
 
     args = parser.parse_args()
     if not args.command:
-        # Default to auth if no command specified
-        parser.print_help()
-        sys.exit(0)
+        from types import SimpleNamespace
+
+        cmd_web(
+            SimpleNamespace(
+                port=8080,
+                daemon=False,
+                no_scheduler=False,
+                demo=False,
+                open=True,
+            )
+        )
+        return
 
     args.func(args)
 

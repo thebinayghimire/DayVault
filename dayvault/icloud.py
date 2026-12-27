@@ -117,6 +117,85 @@ class ICloudPhotosManager:
 
         self.api: Optional[PyiCloudService] = None
 
+    def begin_auth(self, password: Optional[str] = None) -> Dict[str, Any]:
+        """Start iCloud authentication without blocking on stdin.
+
+        Returns a status dict with ``state`` in
+        ``{"authenticated", "needs_2fa", "needs_2sa"}``.
+        """
+        if not self.apple_id:
+            self.apple_id = get_stored_apple_id()
+        if not self.apple_id:
+            raise ICloudAuthError("Apple ID is not configured.")
+
+        if not password:
+            password = get_stored_apple_password()
+            if not password:
+                raise ICloudAuthError("Apple ID password is not configured.")
+
+        try:
+            logger.info("Connecting to iCloud for account %s...", self.apple_id)
+            self.api = PyiCloudService(
+                apple_id=self.apple_id,
+                password=password,
+                cookie_directory=str(self.session_dir),
+            )
+        except Exception as e:
+            raise ICloudAuthError(f"Failed to connect to iCloud: {e}") from e
+
+        if self.api.requires_2fa:
+            return {"state": "needs_2fa"}
+
+        if self.api.requires_2sa:
+            devices = []
+            for idx, dev in enumerate(self.api.trusted_devices or []):
+                devices.append({
+                    "index": idx,
+                    "name": dev.get("deviceName") or dev.get("phoneNumber") or f"Device {idx + 1}",
+                })
+            return {"state": "needs_2sa", "devices": devices}
+
+        self._harden_session_files()
+        logger.info("iCloud authentication successful.")
+        return {"state": "authenticated"}
+
+    def submit_2fa_code(self, code: str) -> None:
+        """Complete Apple Two-Factor Authentication with a 6-digit code."""
+        if self.api is None:
+            raise ICloudAuthError("iCloud authentication session has not been started.")
+        clean_code = str(code or "").strip()
+        if not clean_code:
+            raise ICloudAuthError("Verification code cannot be empty.")
+        if not self.api.validate_2fa_code(clean_code):
+            raise ICloudAuthError("Failed to verify 2FA code with Apple.")
+        self._harden_session_files()
+        logger.info("Apple 2FA verification successful. Session trusted.")
+
+    def send_2sa_code(self, device_index: int = 0) -> None:
+        """Send a legacy Apple 2SA code to a trusted device."""
+        if self.api is None:
+            raise ICloudAuthError("iCloud authentication session has not been started.")
+        devices = list(self.api.trusted_devices or [])
+        if device_index < 0 or device_index >= len(devices):
+            raise ICloudAuthError("Invalid trusted device selection.")
+        if not self.api.send_verification_code(devices[device_index]):
+            raise ICloudAuthError("Failed to send 2SA verification code.")
+
+    def submit_2sa_code(self, device_index: int, code: str) -> None:
+        """Verify a legacy Apple 2SA code for the chosen trusted device."""
+        if self.api is None:
+            raise ICloudAuthError("iCloud authentication session has not been started.")
+        devices = list(self.api.trusted_devices or [])
+        if device_index < 0 or device_index >= len(devices):
+            raise ICloudAuthError("Invalid trusted device selection.")
+        clean_code = str(code or "").strip()
+        if not clean_code:
+            raise ICloudAuthError("Verification code cannot be empty.")
+        if not self.api.validate_verification_code(devices[device_index], clean_code):
+            raise ICloudAuthError("Failed to verify 2SA code.")
+        self._harden_session_files()
+        logger.info("Apple 2SA verification successful. Session trusted.")
+
     def authenticate(
         self,
         password: Optional[str] = None,

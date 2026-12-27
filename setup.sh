@@ -59,6 +59,11 @@ if [[ "${1:-}" == "--demo" ]]; then
   exec .venv/bin/dayvault web --demo
 fi
 
+if [[ "${1:-}" == "--web" ]]; then
+  echo "==> Opening DayVault browser setup at http://127.0.0.1:8080 (Ctrl+C to stop)..."
+  exec .venv/bin/dayvault web --open
+fi
+
 # Ensure a browser binary is available if Google Photos was requested explicitly
 for arg in "$@"; do
   if [[ "$arg" == "gphotos" || "$arg" == "both" ]]; then

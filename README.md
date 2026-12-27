@@ -12,6 +12,24 @@ Every credential stays in your macOS Keychain (or local `0700` browser profile f
 
 ---
 
+## Quickest setup (1 command, finish in browser)
+
+Paste this single command into Terminal on macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thebinayghimire/DayVault/main/install.sh | bash
+```
+
+It checks for Python 3.10+ (installing via Homebrew if needed), sets up an isolated environment in `~/.dayvault/app`, and opens **http://127.0.0.1:8080** in your browser where you can:
+
+1. **Connect Telegram:** Click **Connect Telegram** and scan a **QR code** with the Telegram app on your phone (custom `my.telegram.org` keys are optional).
+2. **Connect your photos:** Sign in to **Apple iCloud Photos** (with 2FA in the dashboard), **Google Photos** (local browser sign-in), or both.
+3. **Turn on Auto-Sync & Background Start:** One click each—no extra Terminal commands needed.
+
+After installation, start DayVault anytime by running `dayvault` (with no arguments), or build a clickable macOS `DayVault.app` / `DayVault.dmg` with `./packaging/build_app.sh`.
+
+---
+
 ## Try it in 60 seconds (no accounts needed)
 
 Want to explore the dashboard and local Gallery before connecting your Telegram, iCloud, or Google account?
@@ -49,17 +67,17 @@ This creates an isolated Python virtual environment in `.venv`, generates 250 sy
 
 ---
 
-## Quickstart (guided setup)
+## Quickstart (guided CLI setup)
 
-Clone the repository and run the setup script:
+If you prefer cloning the repository manually and running the interactive setup script:
 
 ```bash
 git clone https://github.com/thebinayghimire/DayVault.git
 cd DayVault
-./setup.sh
+./setup.sh --web     # opens the browser-based setup dashboard immediately
 ```
 
-`./setup.sh` checks for Python 3.10+ on macOS, creates `.venv`, installs DayVault, and launches the interactive `dayvault setup` wizard:
+Or run `./setup.sh` without `--web` to step through the Terminal wizard (`dayvault setup`):
 
 1. **Choose your photo source:** Apple iCloud Photos, Google Photos, or both.
 2. **Connect Telegram Saved Messages:** Prompts privately for your `api_id` and `api_hash` (stored in macOS Keychain) and completes Telegram login.
@@ -278,7 +296,8 @@ tests/                Automated pytest suite (mocked services, isolated temp DBs
 
 | Command | Purpose |
 | --- | --- |
-| `dayvault setup [--port 8080] [--source icloud\|gphotos\|both] [--skip-icloud] [--no-browser]` | Guided first-time setup wizard |
+| `dayvault` | Start the local web dashboard and open it in your browser |
+| `dayvault setup [--port 8080] [--source icloud\|gphotos\|both] [--skip-icloud] [--no-browser] [--web]` | Guided first-time setup (Terminal or `--web` browser mode) |
 | `dayvault auth` | Set up Telegram API credentials in Keychain and authorize Saved Messages |
 | `dayvault icloud-auth [--reset]` | Authenticate Apple iCloud Photos and complete 2FA in Terminal |
 | `dayvault gphotos-auth [--browser auto\|brave\|chrome\|chromium]` | Sign in to Google Photos in a local persistent browser window |
@@ -287,7 +306,7 @@ tests/                Automated pytest suite (mocked services, isolated temp DBs
 | `dayvault audit` | Run post-authentication security audit |
 | `dayvault set-credentials` | Update Telegram API credentials in macOS Keychain |
 | `dayvault clear-credentials` | Remove Telegram credentials from macOS Keychain |
-| `dayvault web [--port 8080] [--no-scheduler] [--daemon] [--demo]` | Start the local web dashboard and sync scheduler |
+| `dayvault web [--port 8080] [--no-scheduler] [--daemon] [--demo] [--open]` | Start the local web dashboard and sync scheduler |
 | `dayvault install-daemon [--port 8080] [--force]` | Install and load the `com.dayvault.web` LaunchAgent |
 | `dayvault daemon-status [--json]` | Inspect LaunchAgent installation and running state |
 | `dayvault uninstall-daemon` | Unload and remove the `com.dayvault.web` LaunchAgent |

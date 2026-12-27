@@ -24,6 +24,22 @@
       settings: '/api/settings',
       sourcesStatus: '/api/sources/status',
       gphotosConnect: '/api/gphotos/connect',
+      tgStatus: '/api/auth/telegram/status',
+      tgKeys: '/api/auth/telegram/keys',
+      tgQr: '/api/auth/telegram/qr',
+      tgPhone: '/api/auth/telegram/phone',
+      tgCode: '/api/auth/telegram/code',
+      tgPassword: '/api/auth/telegram/password',
+      tgCancel: '/api/auth/telegram/cancel',
+      icStatus: '/api/auth/icloud/status',
+      icStart: '/api/auth/icloud/start',
+      ic2fa: '/api/auth/icloud/2fa',
+      ic2saSend: '/api/auth/icloud/2sa/send',
+      ic2saVerify: '/api/auth/icloud/2sa/verify',
+      icCancel: '/api/auth/icloud/cancel',
+      daemonStatus: '/api/daemon/status',
+      daemonInstall: '/api/daemon/install',
+      daemonUninstall: '/api/daemon/uninstall',
       eventsRecent: '/api/events/recent',
       eventsStream: '/api/events',
     },
@@ -1352,6 +1368,49 @@
       );
     }
 
+    if (
+      payload.event_type === 'telegram_auth_started' ||
+      payload.event_type === 'telegram_auth_qr' ||
+      payload.event_type === 'telegram_auth_needs_code' ||
+      payload.event_type === 'telegram_auth_needs_password' ||
+      payload.event_type === 'telegram_auth_completed' ||
+      payload.event_type === 'telegram_auth_failed'
+    ) {
+      refreshTelegramAuthState({ openIfNeeded: true });
+      if (payload.event_type === 'telegram_auth_completed') {
+        fetchSourcesStatus();
+        showToast({
+          title: 'Telegram connected',
+          message: payload.message || 'Saved Messages verified.',
+          variant: 'success',
+          duration: 4200,
+        });
+      }
+    }
+
+    if (
+      payload.event_type === 'icloud_auth_started' ||
+      payload.event_type === 'icloud_auth_needs_2fa' ||
+      payload.event_type === 'icloud_auth_needs_2sa' ||
+      payload.event_type === 'icloud_auth_completed' ||
+      payload.event_type === 'icloud_auth_failed'
+    ) {
+      refreshIcloudAuthState({ openIfNeeded: true });
+      if (payload.event_type === 'icloud_auth_completed') {
+        fetchSourcesStatus();
+        showToast({
+          title: 'Apple iCloud connected',
+          message: payload.message || 'Trusted session saved.',
+          variant: 'success',
+          duration: 4200,
+        });
+      }
+    }
+
+    if (payload.event_type === 'daemon_installed' || payload.event_type === 'daemon_uninstalled') {
+      fetchSourcesStatus();
+    }
+
     if (payload.message || payload.log) {
       appendActivityEvent({
         type: payload.level || payload.phase || 'info',
@@ -1570,13 +1629,14 @@
     const icDone = Boolean(info.icloud_authenticated);
     const gpDone = Boolean(info.gphotos_authenticated);
     const gpBusy = Boolean(state.gphotosAuthInProgress || info.gphotos_auth_in_progress);
+    const daemonOn = Boolean(info.daemon_installed && info.daemon_running);
 
     const steps = [
       {
         done: tgDone,
         html: tgDone
-          ? '<strong>Telegram Saved Messages:</strong> Connected and ready.'
-          : '<strong>Telegram Saved Messages:</strong> Run <code>dayvault auth</code> in Terminal using your keys from <code>my.telegram.org</code>.',
+          ? `<strong>Telegram Saved Messages:</strong> Connected${info.telegram_account ? ` as <code>${escapeHtml(info.telegram_account)}</code>` : ''} and ready.`
+          : '<strong>Telegram Saved Messages:</strong> Click <em>Connect Telegram</em> below to scan a QR code or verify by phone.',
       },
     ];
 
@@ -1585,7 +1645,7 @@
         done: icDone,
         html: icDone
           ? '<strong>Apple iCloud Photos:</strong> Trusted session active.'
-          : '<strong>Apple iCloud Photos:</strong> Run <code>dayvault icloud-auth</code> in Terminal to sign in with Apple ID + 2FA.',
+          : '<strong>Apple iCloud Photos:</strong> Click <em>Connect iCloud</em> below to sign in with Apple ID and 2FA.',
       });
     }
     if (source === 'gphotos' || source === 'both') {
@@ -1621,6 +1681,21 @@
       .map((s) => `<li data-done="${s.done ? 'true' : 'false'}">${s.html}</li>`)
       .join('');
 
+    const connectTgBtn = document.getElementById('connectTelegramBtn');
+    if (connectTgBtn) {
+      connectTgBtn.textContent = tgDone ? 'Reconnect Telegram' : 'Connect Telegram';
+      connectTgBtn.classList.toggle('btn--primary', !tgDone);
+      connectTgBtn.classList.toggle('btn--ghost', tgDone);
+    }
+
+    const connectIcBtn = document.getElementById('connectIcloudBtn');
+    if (connectIcBtn) {
+      connectIcBtn.hidden = !(source === 'icloud' || source === 'both');
+      connectIcBtn.textContent = icDone ? 'Reconnect iCloud' : 'Connect iCloud';
+      connectIcBtn.classList.toggle('btn--primary', !icDone);
+      connectIcBtn.classList.toggle('btn--ghost', icDone);
+    }
+
     if (connectBtn) {
       connectBtn.hidden = !(source === 'gphotos' || source === 'both');
       connectBtn.disabled = gpBusy;
@@ -1629,6 +1704,14 @@
         : gpDone
         ? 'Reconnect Google Photos'
         : 'Connect Google Photos';
+      connectBtn.classList.toggle('btn--primary', !gpDone);
+      connectBtn.classList.toggle('btn--ghost', gpDone);
+    }
+
+    const daemonBtn = document.getElementById('toggleDaemonBtn');
+    if (daemonBtn) {
+      daemonBtn.textContent = daemonOn ? 'Background Start: On' : 'Enable Background Start';
+      daemonBtn.dataset.daemonActive = daemonOn ? 'true' : 'false';
     }
   }
 
@@ -1987,6 +2070,454 @@
           showToast({ title: 'Auto-Sync activated', variant: 'success', duration: 2400 });
         } catch {
           showToast({ title: 'Could not activate Auto-Sync', variant: 'error' });
+        }
+      });
+    }
+
+    bindOnboardingAuthControls();
+  }
+
+  let tgPollTimer = null;
+  let icPollTimer = null;
+
+  function setDrawerFeedback(el, text, variant = 'info') {
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.removeAttribute('data-variant');
+      return;
+    }
+    el.hidden = false;
+    el.dataset.variant = variant;
+    el.textContent = text;
+  }
+
+  async function apiJson(url, method = 'GET', payload = null) {
+    const opts = { method, headers: {} };
+    if (payload !== null) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(payload);
+    }
+    const res = await fetch(url, opts);
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      // Ignore non-JSON bodies
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function stopTelegramPoll() {
+    if (tgPollTimer) {
+      clearInterval(tgPollTimer);
+      tgPollTimer = null;
+    }
+  }
+
+  function ensureTelegramPoll() {
+    if (tgPollTimer) return;
+    tgPollTimer = setInterval(() => refreshTelegramAuthState(), 2000);
+  }
+
+  function applyTelegramAuthSnapshot(snap, { openIfNeeded = false } = {}) {
+    const drawer = document.getElementById('telegramAuthDrawer');
+    const keysSection = document.getElementById('tgKeysSection');
+    const loginSection = document.getElementById('tgLoginSection');
+    const qrBox = document.getElementById('tgQrBox');
+    const qrImg = document.getElementById('tgQrImg');
+    const qrStatus = document.getElementById('tgQrStatusText');
+    const phoneBox = document.getElementById('tgPhoneBox');
+    const codeBox = document.getElementById('tgCodeBox');
+    const passwordBox = document.getElementById('tgPasswordBox');
+    const feedback = document.getElementById('tgAuthFeedback');
+
+    if (!drawer) return;
+
+    const st = snap.state || 'idle';
+    if (openIfNeeded && ['connecting', 'qr_ready', 'needs_code', 'needs_password'].includes(st)) {
+      drawer.hidden = false;
+    }
+
+    const hasKeys = Boolean(snap.has_keys);
+    if (keysSection && loginSection) {
+      if (!hasKeys) {
+        keysSection.hidden = false;
+        loginSection.hidden = true;
+      } else if (drawer.dataset.forceEditKeys !== 'true') {
+        keysSection.hidden = true;
+        loginSection.hidden = false;
+      }
+    }
+
+    if (qrBox) {
+      qrBox.hidden = !(st === 'qr_ready' && snap.qr_data_uri);
+      if (snap.qr_data_uri && qrImg) {
+        qrImg.src = snap.qr_data_uri;
+      }
+      if (qrStatus) {
+        qrStatus.textContent = snap.message || 'Waiting for scan...';
+      }
+    }
+
+    if (phoneBox) {
+      phoneBox.hidden = drawer.dataset.showPhone !== 'true' || st === 'needs_code' || st === 'needs_password';
+    }
+    if (codeBox) codeBox.hidden = st !== 'needs_code';
+    if (passwordBox) passwordBox.hidden = st !== 'needs_password';
+
+    if (snap.error) {
+      setDrawerFeedback(feedback, snap.error, 'error');
+    } else if (st === 'completed') {
+      setDrawerFeedback(feedback, snap.message || 'Telegram connected.', 'success');
+      stopTelegramPoll();
+      fetchSourcesStatus();
+    } else if (snap.message && st !== 'qr_ready') {
+      setDrawerFeedback(feedback, snap.message, 'info');
+    } else {
+      setDrawerFeedback(feedback, '');
+    }
+
+    if (['connecting', 'qr_ready'].includes(st)) {
+      ensureTelegramPoll();
+    } else {
+      stopTelegramPoll();
+    }
+  }
+
+  async function refreshTelegramAuthState(opts = {}) {
+    try {
+      const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgStatus);
+      applyTelegramAuthSnapshot(snap, opts);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  function stopIcloudPoll() {
+    if (icPollTimer) {
+      clearInterval(icPollTimer);
+      icPollTimer = null;
+    }
+  }
+
+  function ensureIcloudPoll() {
+    if (icPollTimer) return;
+    icPollTimer = setInterval(() => refreshIcloudAuthState(), 2000);
+  }
+
+  function applyIcloudAuthSnapshot(snap, { openIfNeeded = false } = {}) {
+    const drawer = document.getElementById('icloudAuthDrawer');
+    const credsBox = document.getElementById('icCredsBox');
+    const box2fa = document.getElementById('ic2faBox');
+    const box2sa = document.getElementById('ic2saBox');
+    const select2sa = document.getElementById('ic2saDeviceSelect');
+    const feedback = document.getElementById('icAuthFeedback');
+
+    if (!drawer) return;
+
+    const st = snap.state || 'idle';
+    if (openIfNeeded && ['connecting', 'needs_2fa', 'needs_2sa'].includes(st)) {
+      drawer.hidden = false;
+    }
+
+    if (credsBox) credsBox.hidden = st === 'needs_2fa' || st === 'needs_2sa';
+    if (box2fa) box2fa.hidden = st !== 'needs_2fa';
+    if (box2sa) {
+      box2sa.hidden = st !== 'needs_2sa';
+      if (st === 'needs_2sa' && select2sa) {
+        const devices = Array.isArray(snap.devices) ? snap.devices : [];
+        select2sa.innerHTML = devices
+          .map((d) => `<option value="${Number(d.index)}">${escapeHtml(d.name || 'Trusted Device')}</option>`)
+          .join('');
+      }
+    }
+
+    if (snap.error) {
+      setDrawerFeedback(feedback, snap.error, 'error');
+    } else if (st === 'completed') {
+      setDrawerFeedback(feedback, snap.message || 'iCloud connected.', 'success');
+      stopIcloudPoll();
+      fetchSourcesStatus();
+    } else if (snap.message) {
+      setDrawerFeedback(feedback, snap.message, 'info');
+    } else {
+      setDrawerFeedback(feedback, '');
+    }
+
+    if (st === 'connecting') {
+      ensureIcloudPoll();
+    } else {
+      stopIcloudPoll();
+    }
+  }
+
+  async function refreshIcloudAuthState(opts = {}) {
+    try {
+      const snap = await apiJson(DAYVAULT_CONFIG.endpoints.icStatus);
+      applyIcloudAuthSnapshot(snap, opts);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  function bindOnboardingAuthControls() {
+    const tgDrawer = document.getElementById('telegramAuthDrawer');
+    const icDrawer = document.getElementById('icloudAuthDrawer');
+    const connectTgBtn = document.getElementById('connectTelegramBtn');
+    const closeTgBtn = document.getElementById('closeTelegramDrawerBtn');
+    const pasteInput = document.getElementById('tgKeysPasteInput');
+    const apiIdInput = document.getElementById('tgApiIdInput');
+    const apiHashInput = document.getElementById('tgApiHashInput');
+    const saveKeysBtn = document.getElementById('saveTgKeysBtn');
+    const editKeysBtn = document.getElementById('editTgKeysBtn');
+    const startQrBtn = document.getElementById('startTgQrBtn');
+    const showPhoneBtn = document.getElementById('showTgPhoneBtn');
+    const sendPhoneBtn = document.getElementById('sendTgPhoneBtn');
+    const verifyCodeBtn = document.getElementById('verifyTgCodeBtn');
+    const verifyPwdBtn = document.getElementById('verifyTgPasswordBtn');
+    const tgFeedback = document.getElementById('tgAuthFeedback');
+
+    if (pasteInput && apiIdInput && apiHashInput) {
+      pasteInput.addEventListener('input', () => {
+        const text = pasteInput.value || '';
+        const hashMatch = text.match(/\b([a-fA-F0-9]{32})\b/);
+        if (hashMatch && !apiHashInput.value) {
+          apiHashInput.value = hashMatch[1].toLowerCase();
+        }
+        const stripped = text.replace(/\b[a-fA-F0-9]{32}\b/g, ' ');
+        const idMatch = stripped.match(/\b(\d{5,12})\b/);
+        if (idMatch && !apiIdInput.value) {
+          apiIdInput.value = idMatch[1];
+        }
+      });
+    }
+
+    if (connectTgBtn && tgDrawer) {
+      connectTgBtn.addEventListener('click', async () => {
+        if (icDrawer) icDrawer.hidden = true;
+        tgDrawer.hidden = !tgDrawer.hidden;
+        if (!tgDrawer.hidden) {
+          tgDrawer.dataset.forceEditKeys = 'false';
+          const snap = await refreshTelegramAuthState();
+          if (snap && snap.has_keys && snap.state === 'idle') {
+            try {
+              const qrSnap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
+              applyTelegramAuthSnapshot(qrSnap, { openIfNeeded: true });
+            } catch (err) {
+              setDrawerFeedback(tgFeedback, err.message, 'error');
+            }
+          }
+        }
+      });
+    }
+
+    if (closeTgBtn && tgDrawer) {
+      closeTgBtn.addEventListener('click', () => {
+        tgDrawer.hidden = true;
+      });
+    }
+
+    if (editKeysBtn && tgDrawer) {
+      editKeysBtn.addEventListener('click', () => {
+        const keysSection = document.getElementById('tgKeysSection');
+        const loginSection = document.getElementById('tgLoginSection');
+        tgDrawer.dataset.forceEditKeys = 'true';
+        if (keysSection) keysSection.hidden = false;
+        if (loginSection) loginSection.hidden = false;
+      });
+    }
+
+    if (saveKeysBtn && tgDrawer) {
+      saveKeysBtn.addEventListener('click', async () => {
+        try {
+          setDrawerFeedback(tgFeedback, 'Saving API keys to macOS Keychain...', 'info');
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgKeys, 'POST', {
+            api_id: apiIdInput?.value || '',
+            api_hash: apiHashInput?.value || '',
+            raw_text: pasteInput?.value || '',
+          });
+          tgDrawer.dataset.forceEditKeys = 'false';
+          applyTelegramAuthSnapshot(snap);
+          setDrawerFeedback(tgFeedback, 'Keys saved to macOS Keychain. Generating QR code...', 'success');
+          const qrSnap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
+          applyTelegramAuthSnapshot(qrSnap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(tgFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (startQrBtn && tgDrawer) {
+      startQrBtn.addEventListener('click', async () => {
+        try {
+          tgDrawer.dataset.showPhone = 'false';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
+          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(tgFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (showPhoneBtn && tgDrawer) {
+      showPhoneBtn.addEventListener('click', () => {
+        tgDrawer.dataset.showPhone = 'true';
+        const phoneBox = document.getElementById('tgPhoneBox');
+        const qrBox = document.getElementById('tgQrBox');
+        if (phoneBox) phoneBox.hidden = false;
+        if (qrBox) qrBox.hidden = true;
+      });
+    }
+
+    if (sendPhoneBtn) {
+      sendPhoneBtn.addEventListener('click', async () => {
+        try {
+          const phone = document.getElementById('tgPhoneInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgPhone, 'POST', { phone, send_ping: true });
+          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(tgFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (verifyCodeBtn) {
+      verifyCodeBtn.addEventListener('click', async () => {
+        try {
+          const code = document.getElementById('tgCodeInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgCode, 'POST', { code });
+          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(tgFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (verifyPwdBtn) {
+      verifyPwdBtn.addEventListener('click', async () => {
+        try {
+          const password = document.getElementById('tgPasswordInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgPassword, 'POST', { password });
+          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(tgFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    const connectIcBtn = document.getElementById('connectIcloudBtn');
+    const closeIcBtn = document.getElementById('closeIcloudDrawerBtn');
+    const startIcBtn = document.getElementById('startIcAuthBtn');
+    const verifyIc2faBtn = document.getElementById('verifyIc2faBtn');
+    const sendIc2saBtn = document.getElementById('sendIc2saBtn');
+    const verifyIc2saBtn = document.getElementById('verifyIc2saBtn');
+    const icFeedback = document.getElementById('icAuthFeedback');
+
+    if (connectIcBtn && icDrawer) {
+      connectIcBtn.addEventListener('click', async () => {
+        if (tgDrawer) tgDrawer.hidden = true;
+        icDrawer.hidden = !icDrawer.hidden;
+        if (!icDrawer.hidden) {
+          await refreshIcloudAuthState();
+        }
+      });
+    }
+
+    if (closeIcBtn && icDrawer) {
+      closeIcBtn.addEventListener('click', () => {
+        icDrawer.hidden = true;
+      });
+    }
+
+    if (startIcBtn) {
+      startIcBtn.addEventListener('click', async () => {
+        try {
+          const appleId = document.getElementById('icAppleIdInput')?.value || '';
+          const password = document.getElementById('icPasswordInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.icStart, 'POST', {
+            apple_id: appleId,
+            password,
+          });
+          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(icFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (verifyIc2faBtn) {
+      verifyIc2faBtn.addEventListener('click', async () => {
+        try {
+          const code = document.getElementById('ic2faInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2fa, 'POST', { code });
+          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(icFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (sendIc2saBtn) {
+      sendIc2saBtn.addEventListener('click', async () => {
+        try {
+          const deviceIndex = Number(document.getElementById('ic2saDeviceSelect')?.value || 0);
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2saSend, 'POST', { device_index: deviceIndex });
+          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(icFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    if (verifyIc2saBtn) {
+      verifyIc2saBtn.addEventListener('click', async () => {
+        try {
+          const deviceIndex = Number(document.getElementById('ic2saDeviceSelect')?.value || 0);
+          const code = document.getElementById('ic2saCodeInput')?.value || '';
+          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2saVerify, 'POST', {
+            device_index: deviceIndex,
+            code,
+          });
+          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
+        } catch (err) {
+          setDrawerFeedback(icFeedback, err.message, 'error');
+        }
+      });
+    }
+
+    const daemonBtn = document.getElementById('toggleDaemonBtn');
+    if (daemonBtn) {
+      daemonBtn.addEventListener('click', async () => {
+        const isActive = daemonBtn.dataset.daemonActive === 'true';
+        daemonBtn.disabled = true;
+        try {
+          const url = isActive
+            ? DAYVAULT_CONFIG.endpoints.daemonUninstall
+            : DAYVAULT_CONFIG.endpoints.daemonInstall;
+          await apiJson(url, 'POST', {});
+          await fetchSourcesStatus();
+          showToast({
+            title: isActive ? 'Background startup removed' : 'Background startup enabled',
+            message: isActive
+              ? 'DayVault will no longer launch automatically at login.'
+              : 'DayVault LaunchAgent installed and running at login.',
+            variant: 'success',
+          });
+        } catch (err) {
+          showToast({
+            title: 'Could not update background startup',
+            message: err.message,
+            variant: 'error',
+          });
+        } finally {
+          daemonBtn.disabled = false;
         }
       });
     }

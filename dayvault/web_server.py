@@ -58,6 +58,12 @@ from dayvault.restore import (
 from dayvault.security import is_loopback_host, sanitize_error, sanitize_filename, sanitize_text
 from dayvault.settings import SettingsError, SettingsStore, SettingsValidationError
 from dayvault.tracker import UploadTracker
+from dayvault.web_auth import (
+    ICloudWebAuthManager,
+    TelegramWebAuthManager,
+    icloud_readiness,
+    telegram_readiness,
+)
 
 logger = logging.getLogger("dayvault.web")
 
@@ -239,6 +245,8 @@ class WebApp:
         self._gphotos_auth_in_progress = False
         self._gphotos_auth_last_result: Optional[str] = None
         self._gphotos_auth_last_message: str = ""
+        self.telegram_auth = TelegramWebAuthManager()
+        self.icloud_auth = ICloudWebAuthManager()
         self._inventory_lock = threading.Lock()
         self._inventory: Dict[str, Any] = {
             "last_refresh_at": None,
@@ -1078,6 +1086,21 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/sources/status":
                 self.send_json(200, self._sources_status_payload())
                 return
+            if path == "/api/auth/telegram/status":
+                if app.demo:
+                    self.send_json(200, {"ok": True, "state": "idle", "has_keys": False, "has_session": False})
+                else:
+                    self.send_json(200, {"ok": True, **app.telegram_auth.snapshot()})
+                return
+            if path == "/api/auth/icloud/status":
+                if app.demo:
+                    self.send_json(200, {"ok": True, "state": "idle", "has_credentials": False, "has_session": False})
+                else:
+                    self.send_json(200, {"ok": True, **app.icloud_auth.snapshot()})
+                return
+            if path == "/api/daemon/status":
+                self._get_daemon_status()
+                return
             if path == "/api/inventory":
                 self.send_json(200, {"ok": True, "inventory": app.inventory()})
                 return
@@ -1156,6 +1179,45 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/gphotos/connect":
                 self._start_gphotos_connect()
+                return
+            if path == "/api/auth/telegram/keys":
+                self._save_telegram_keys()
+                return
+            if path == "/api/auth/telegram/qr":
+                self._start_telegram_qr()
+                return
+            if path == "/api/auth/telegram/phone":
+                self._start_telegram_phone()
+                return
+            if path == "/api/auth/telegram/code":
+                self._submit_telegram_code()
+                return
+            if path == "/api/auth/telegram/password":
+                self._submit_telegram_password()
+                return
+            if path == "/api/auth/telegram/cancel":
+                self._cancel_telegram_auth()
+                return
+            if path == "/api/auth/icloud/start":
+                self._start_icloud_auth()
+                return
+            if path == "/api/auth/icloud/2fa":
+                self._submit_icloud_2fa()
+                return
+            if path == "/api/auth/icloud/2sa/send":
+                self._send_icloud_2sa()
+                return
+            if path == "/api/auth/icloud/2sa/verify":
+                self._submit_icloud_2sa()
+                return
+            if path == "/api/auth/icloud/cancel":
+                self.send_json(200, {"ok": True, **app.icloud_auth.cancel()})
+                return
+            if path == "/api/daemon/install":
+                self._install_daemon()
+                return
+            if path == "/api/daemon/uninstall":
+                self._uninstall_daemon()
                 return
             raise RequestError(404, "Not found.")
 
@@ -1847,6 +1909,32 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         settings = status.get("settings", {})
         gphotos = self._gphotos_health_summary(engine)
         last_result, last_message = app.gphotos_auth_last_result()
+
+        tg_ready: Dict[str, Any] = {}
+        ic_ready: Dict[str, Any] = {}
+        is_real_engine = app.engine is not None and app.engine.__class__.__name__ == "DayVaultEngine"
+        if not app.demo and is_real_engine:
+            tg_ready = telegram_readiness()
+            ic_ready = icloud_readiness()
+
+        tg_auth_snap = app.telegram_auth.snapshot() if is_real_engine else {}
+        ic_auth_snap = app.icloud_auth.snapshot() if is_real_engine else {}
+        telegram_connected = bool(engine.get("telegram_connected", False)) or (
+            bool(tg_ready.get("has_keys")) and bool(tg_ready.get("has_session"))
+        ) or (tg_auth_snap.get("state") == "completed")
+        icloud_authenticated = bool(engine.get("icloud_authenticated", False)) or (
+            bool(ic_ready.get("has_session"))
+        ) or (ic_auth_snap.get("state") == "completed")
+
+        daemon_info: Dict[str, Any] = {}
+        if not app.demo and is_real_engine:
+            try:
+                from dayvault.daemon import agent_status
+
+                daemon_info = agent_status()
+            except Exception:
+                daemon_info = {}
+
         return {
             "ok": True,
             "media_source": settings.get("media_source", "icloud"),
@@ -1857,11 +1945,232 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             "gphotos_auth_in_progress": app.gphotos_auth_in_progress(),
             "gphotos_auth_last_result": last_result,
             "gphotos_auth_last_message": last_message,
-            "telegram_connected": bool(engine.get("telegram_connected", False)),
-            "icloud_authenticated": bool(engine.get("icloud_authenticated", False)),
+            "telegram_connected": telegram_connected,
+            "telegram_has_keys": bool(tg_ready.get("has_keys", False)),
+            "telegram_using_default_keys": bool(tg_ready.get("using_default_keys", False)),
+            "telegram_account": engine.get("telegram_account") or tg_auth_snap.get("account"),
+            "icloud_authenticated": icloud_authenticated,
+            "icloud_has_credentials": bool(ic_ready.get("has_credentials", False)),
             "gphotos_authenticated": bool(gphotos.get("authenticated", False)),
             "gphotos_detail": gphotos.get("detail"),
+            "daemon_installed": bool(daemon_info.get("installed", False)),
+            "daemon_running": bool(daemon_info.get("running", False)),
         }
+
+    def _require_loop(self) -> asyncio.AbstractEventLoop:
+        loop = self.app.loop
+        if loop is None or not loop.is_running():
+            raise RequestError(503, "The application event loop is not running.")
+        return loop
+
+    def _warm_engine_telegram(self, _account: str = "") -> None:
+        app = self.app
+        engine = getattr(app, "engine", None)
+        loop = getattr(app, "loop", None)
+        if engine is not None and hasattr(engine, "ensure_telegram") and loop is not None and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(engine.ensure_telegram(), loop)
+            except Exception:
+                pass
+
+    def _warm_engine_icloud(self) -> None:
+        app = self.app
+        engine = getattr(app, "engine", None)
+        loop = getattr(app, "loop", None)
+        if engine is not None and hasattr(engine, "ensure_icloud") and loop is not None and loop.is_running():
+            try:
+                if hasattr(engine, "_icloud"):
+                    engine._icloud = None
+                asyncio.run_coroutine_threadsafe(engine.ensure_icloud(), loop)
+            except Exception:
+                pass
+
+    def _save_telegram_keys(self) -> None:
+        body = self._read_json()
+        try:
+            result = self.app.telegram_auth.save_api_keys(
+                api_id=body.get("api_id"),
+                api_hash=body.get("api_hash"),
+                raw_text=body.get("raw_text"),
+            )
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.app.events.publish(
+            "telegram_keys_saved",
+            {"api_id_masked": result.get("api_id_masked")},
+            level="success",
+        )
+        self.send_json(200, {"ok": True, **result, **self.app.telegram_auth.snapshot()})
+
+    def _start_telegram_qr(self) -> None:
+        loop = self._require_loop()
+        body = self._read_json() if self.headers.get("Content-Length") else {}
+        send_ping = bool(body.get("send_ping", True))
+        try:
+            snap = self.app.telegram_auth.start_qr(
+                loop,
+                self.app.events,
+                on_success=self._warm_engine_telegram,
+                send_ping=send_ping,
+            )
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(202, {"ok": True, **snap})
+
+    def _start_telegram_phone(self) -> None:
+        loop = self._require_loop()
+        body = self._read_json()
+        phone = body.get("phone") or ""
+        send_ping = bool(body.get("send_ping", True))
+        try:
+            snap = self.app.telegram_auth.start_phone(
+                loop,
+                self.app.events,
+                phone,
+                on_success=self._warm_engine_telegram,
+                send_ping=send_ping,
+            )
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(202, {"ok": True, **snap})
+
+    def _submit_telegram_code(self) -> None:
+        loop = self._require_loop()
+        body = self._read_json()
+        try:
+            snap = self.app.telegram_auth.submit_code(
+                loop,
+                self.app.events,
+                body.get("code") or "",
+                on_success=self._warm_engine_telegram,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(200, {"ok": True, **snap})
+
+    def _submit_telegram_password(self) -> None:
+        loop = self._require_loop()
+        body = self._read_json()
+        try:
+            snap = self.app.telegram_auth.submit_password(
+                loop,
+                self.app.events,
+                body.get("password") or "",
+                on_success=self._warm_engine_telegram,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(200, {"ok": True, **snap})
+
+    def _cancel_telegram_auth(self) -> None:
+        snap = self.app.telegram_auth.cancel(self.app.loop)
+        self.send_json(200, {"ok": True, **snap})
+
+    def _start_icloud_auth(self) -> None:
+        body = self._read_json()
+        try:
+            snap = self.app.icloud_auth.start(
+                self.app.events,
+                apple_id=body.get("apple_id"),
+                password=body.get("password"),
+                on_success=self._warm_engine_icloud,
+            )
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(202, {"ok": True, **snap})
+
+    def _submit_icloud_2fa(self) -> None:
+        body = self._read_json()
+        try:
+            snap = self.app.icloud_auth.submit_2fa(
+                self.app.events,
+                body.get("code") or "",
+                on_success=self._warm_engine_icloud,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(200, {"ok": True, **snap})
+
+    def _send_icloud_2sa(self) -> None:
+        body = self._read_json()
+        try:
+            device_index = int(body.get("device_index", 0))
+            snap = self.app.icloud_auth.send_2sa(device_index)
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(200, {"ok": True, **snap})
+
+    def _submit_icloud_2sa(self) -> None:
+        body = self._read_json()
+        try:
+            device_index = int(body.get("device_index", 0))
+            snap = self.app.icloud_auth.submit_2sa(
+                self.app.events,
+                device_index,
+                body.get("code") or "",
+                on_success=self._warm_engine_icloud,
+            )
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+        self.send_json(200, {"ok": True, **snap})
+
+    def _get_daemon_status(self) -> None:
+        if self.app.demo:
+            self.send_json(200, {"ok": True, "installed": False, "loaded": False, "running": False, "executable_available": False})
+            return
+        try:
+            from dayvault.daemon import agent_status, executable_available
+
+            info = agent_status()
+            info["executable_available"] = executable_available()
+            self.send_json(200, {"ok": True, **info})
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+
+    def _install_daemon(self) -> None:
+        try:
+            from dayvault.daemon import DaemonError, agent_status, install_agent
+
+            port = int(self.server.server_address[1] or 8080)
+            result = install_agent(port=port, force=True)
+            status = agent_status()
+            self.app.events.publish("daemon_installed", {"port": port}, level="success")
+            self.send_json(200, {"ok": True, "result": result, **status})
+        except DaemonError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
+
+    def _uninstall_daemon(self) -> None:
+        try:
+            from dayvault.daemon import DaemonError, agent_status, uninstall_agent
+
+            result = uninstall_agent()
+            status = agent_status()
+            self.app.events.publish("daemon_uninstalled", {}, level="info")
+            self.send_json(200, {"ok": True, "result": result, **status})
+        except DaemonError as exc:
+            raise RequestError(400, str(exc)) from exc
+        except Exception as exc:
+            raise RequestError(500, sanitize_error(exc, 200)) from exc
 
     def _start_gphotos_connect(self) -> None:
         from dayvault.sources.gphotos_source import GooglePhotosManager

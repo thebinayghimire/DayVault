@@ -24,8 +24,11 @@ from dayvault.session_manager import (
     enforce_session_permissions,
 )
 from dayvault.keychain import (
-    get_telegram_credentials,
+    get_default_telegram_credentials,
+    get_stored_api_hash,
+    get_stored_api_id,
     get_stored_phone,
+    get_telegram_credentials,
     mask_secret,
 )
 
@@ -82,9 +85,18 @@ class DayVaultTelegramClient:
         setup_secure_session_directory()
         
         if api_id is None or api_hash is None:
-            self.api_id, self.api_hash = get_telegram_credentials(
-                prompt_if_missing=prompt_if_missing
-            )
+            stored_id = get_stored_api_id()
+            stored_hash = get_stored_api_hash()
+            if stored_id is not None and stored_hash:
+                self.api_id, self.api_hash = stored_id, stored_hash
+            else:
+                defaults = get_default_telegram_credentials()
+                if defaults is not None:
+                    self.api_id, self.api_hash = defaults
+                else:
+                    self.api_id, self.api_hash = get_telegram_credentials(
+                        prompt_if_missing=prompt_if_missing
+                    )
         else:
             self.api_id = api_id
             self.api_hash = api_hash
