@@ -7,6 +7,7 @@ Command line interface for DayVault Telegram secure configuration.
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import errno
 import json
 import logging
 import os
@@ -913,11 +914,15 @@ def _cmd_web_demo(args):
         demo_dir=layout.media_dir,
         demo_cache_dir=layout.cache_dir,
     )
+    raw_port = getattr(args, "port", None)
+    requested_port = 8080 if raw_port is None else int(raw_port)
+    allow_port_fallback = raw_port is None or bool(getattr(args, "port_fallback", False))
     web = WebServer(
         app,
         host="127.0.0.1",
-        port=args.port,
+        port=requested_port,
         lock_path=layout.lock_path,
+        allow_port_fallback=allow_port_fallback,
     )
 
     async def serve():
@@ -943,6 +948,16 @@ def _cmd_web_demo(args):
             print(f"DayVault demo is already running: {exc}", file=sys.stderr)
             tracker.close()
             raise SystemExit(1)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                print(
+                    f"Port {requested_port} is already in use on 127.0.0.1. "
+                    "Run 'dayvault web --demo --port 8081' or omit --port to pick a free port automatically.",
+                    file=sys.stderr,
+                )
+                tracker.close()
+                raise SystemExit(1)
+            raise
 
         print(f"DayVault gallery demo: http://{host}:{port}", file=sys.stderr)
         print("Demo data only — no Photos library or Telegram account is used.", file=sys.stderr)
@@ -1182,11 +1197,15 @@ def cmd_web(args):
         engine=engine,
         watcher=wal_watcher,
     )
+    raw_port = getattr(args, "port", None)
+    requested_port = 8080 if raw_port is None else int(raw_port)
+    allow_port_fallback = raw_port is None or bool(getattr(args, "port_fallback", False))
     web = WebServer(
         app,
         host="127.0.0.1",
-        port=args.port,
+        port=requested_port,
         lock_path=Path.home() / ".dayvault" / "web.lock",
+        allow_port_fallback=allow_port_fallback,
     )
 
     async def serve():
@@ -1213,6 +1232,17 @@ def cmd_web(args):
             await engine.close()
             tracker.close()
             raise SystemExit(1)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                print(
+                    f"Port {requested_port} is already in use on 127.0.0.1. "
+                    "Run 'dayvault web --port 8081' or omit --port to pick a free port automatically.",
+                    file=sys.stderr,
+                )
+                await engine.close()
+                tracker.close()
+                raise SystemExit(1)
+            raise
 
         if not args.no_scheduler:
             await scheduler.start()
@@ -1483,7 +1513,7 @@ def main():
 
     # web dashboard
     parser_web = subparsers.add_parser("web", help="Run the local dashboard, scheduler, and sync service")
-    parser_web.add_argument("--port", type=int, default=8080, help="Loopback HTTP port (default: 8080)")
+    parser_web.add_argument("--port", type=int, default=None, help="Loopback HTTP port (default: 8080; auto-selects a free port if busy)")
     parser_web.add_argument("--daemon", action="store_true", help="Run as a launchd-managed service (no fork)")
     parser_web.add_argument("--no-scheduler", action="store_true", help="Start the dashboard without automatic scheduling")
     parser_web.add_argument("--demo", action="store_true", help="Serve the isolated synthetic gallery demo (no Telegram or Photos access)")
@@ -1537,7 +1567,7 @@ def main():
 
         cmd_web(
             SimpleNamespace(
-                port=8080,
+                port=None,
                 daemon=False,
                 no_scheduler=False,
                 demo=False,

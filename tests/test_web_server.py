@@ -825,3 +825,52 @@ def test_instance_lock_prevents_second_process(tmp_path):
 def test_method_not_allowed(web_env):
     response, payload, _ = http_request(web_env["port"], "POST", "/api/health")
     assert response.status == 404
+
+
+def test_web_server_port_fallback_when_port_in_use(tmp_path, web_env):
+    import errno
+    import socket
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    busy_port = blocker.getsockname()[1]
+
+    try:
+        # Strict mode (default) raises EADDRINUSE and releases lock
+        strict_lock = tmp_path / "strict.lock"
+        strict_server = WebServer(
+            web_env["app"],
+            host="127.0.0.1",
+            port=busy_port,
+            lock_path=strict_lock,
+            allow_port_fallback=False,
+        )
+        with pytest.raises(OSError) as exc_info:
+            strict_server.start()
+        assert exc_info.value.errno == errno.EADDRINUSE
+        # Lock should be released so another instance can acquire it
+        probe_lock = InstanceLock(strict_lock)
+        probe_lock.acquire()
+        probe_lock.release()
+
+        # Fallback mode binds to a free port automatically
+        fallback_server = WebServer(
+            web_env["app"],
+            host="127.0.0.1",
+            port=busy_port,
+            lock_path=tmp_path / "fallback.lock",
+            allow_port_fallback=True,
+        )
+        try:
+            host, actual_port = fallback_server.start()
+            assert host == "127.0.0.1"
+            assert actual_port != busy_port
+            assert actual_port > 0
+            status, body, _ = http_request(actual_port, "GET", "/api/health")
+            assert status.status == 200
+            assert body["ok"] is True
+        finally:
+            fallback_server.stop()
+    finally:
+        blocker.close()

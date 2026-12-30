@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import errno
 try:
     import fcntl
 except ImportError:
@@ -2399,6 +2400,7 @@ class WebServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         lock_path: Optional[str | Path] = None,
+        allow_port_fallback: bool = False,
     ):
         if not is_loopback_host(host):
             raise ValueError("DayVault web server may only bind to a loopback address.")
@@ -2406,6 +2408,7 @@ class WebServer:
         self.host = host
         self.port = int(port)
         self.lock = InstanceLock(lock_path) if lock_path else None
+        self.allow_port_fallback = bool(allow_port_fallback)
         self._server: Optional[DayVaultHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -2425,14 +2428,39 @@ class WebServer:
             return self.address
         if self.lock is not None:
             self.lock.acquire()
+
+        if self.allow_port_fallback and self.port != 0:
+            candidate_ports = [
+                p for p in range(self.port, min(self.port + 21, 65536))
+            ] + [0]
+        else:
+            candidate_ports = [self.port]
+
+        server: Optional[DayVaultHTTPServer] = None
+        last_exc: Optional[Exception] = None
         try:
-            server = DayVaultHTTPServer(
-                (self.host, self.port), DayVaultRequestHandler, self.app
-            )
+            for candidate_port in candidate_ports:
+                try:
+                    server = DayVaultHTTPServer(
+                        (self.host, candidate_port), DayVaultRequestHandler, self.app
+                    )
+                    break
+                except OSError as exc:
+                    last_exc = exc
+                    if (
+                        self.allow_port_fallback
+                        and exc.errno == errno.EADDRINUSE
+                    ):
+                        continue
+                    raise
+            if server is None:
+                assert last_exc is not None
+                raise last_exc
         except Exception:
             if self.lock is not None:
                 self.lock.release()
             raise
+
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever,
@@ -2441,8 +2469,17 @@ class WebServer:
             daemon=True,
         )
         self._thread.start()
-        logger.info("DayVault web server listening on http://%s:%s", *self.address)
-        return self.address
+        actual_host, actual_port = self.address
+        if self.allow_port_fallback and self.port != 0 and actual_port != self.port:
+            logger.warning(
+                "Port %s is already in use; DayVault web server listening on http://%s:%s instead.",
+                self.port,
+                actual_host,
+                actual_port,
+            )
+        else:
+            logger.info("DayVault web server listening on http://%s:%s", actual_host, actual_port)
+        return actual_host, actual_port
 
     def stop(self) -> None:
         server = self._server
