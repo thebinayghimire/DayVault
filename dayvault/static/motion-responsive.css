@@ -281,3 +281,8 @@ html[data-motion="off"] .scroll-progress {
     transition: none !important;
   }
 }
+
+html[data-motion="reduced"] .settings-modal[data-motion-state="open"] .setting-row,
+html[data-motion="off"] .settings-modal[data-motion-state="open"] .setting-row {
+  animation: none;
+}

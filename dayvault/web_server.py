@@ -246,6 +246,7 @@ class WebApp:
         self._gphotos_auth_in_progress = False
         self._gphotos_auth_last_result: Optional[str] = None
         self._gphotos_auth_last_message: str = ""
+        self.provider_connected_at: Dict[str, float] = {}
         self.telegram_auth = TelegramWebAuthManager()
         self.icloud_auth = ICloudWebAuthManager()
         self._inventory_lock = threading.Lock()
@@ -1229,6 +1230,8 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             raise RequestError(404, "Not found.")
 
         if method == "PATCH" and path == "/api/settings":
+            if app.demo:
+                raise RequestError(403, "Demo mode is read-only.")
             self._update_settings()
             return
 
@@ -1858,6 +1861,21 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         patch = dict(self._read_json())
         try:
             current = app.settings.get()
+            if (
+                len(patch) == 1
+                and patch.get("onboarding_completed") is True
+                and not current["onboarding_completed"]
+                and not current["media_source_chosen"]
+                and not current["auto_sync_enabled"]
+            ):
+                sources = self._sources_status_payload()
+                if sources["icloud_authenticated"]:
+                    app.settings.record_photo_connection(
+                        "icloud", other_connected=sources["gphotos_authenticated"]
+                    )
+                elif sources["gphotos_authenticated"]:
+                    app.settings.record_photo_connection("gphotos", other_connected=False)
+                current = app.settings.get()
             target_source = patch.get("media_source", current.get("media_source"))
             include_older = patch.get(
                 "gphotos_include_older", current.get("gphotos_include_older", False)
@@ -1932,6 +1950,19 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         icloud_authenticated = bool(engine.get("icloud_authenticated", False)) or (
             bool(ic_ready.get("has_session"))
         ) or (ic_auth_snap.get("state") == "completed")
+        connected = {
+            "telegram": telegram_connected,
+            "icloud": icloud_authenticated,
+            "gphotos": bool(gphotos.get("authenticated", False)),
+        }
+        # A backup can discover an expired login even when its local session or
+        # browser profile still exists. A successful reconnect supersedes it.
+        sync = status["sync"]
+        provider = sync.get("auth_required")
+        if provider in connected and sync.get("started_at"):
+            started = _dt.datetime.fromisoformat(sync["started_at"]).timestamp()
+            if app.provider_connected_at.get(provider, 0) < started:
+                connected[provider] = False
 
         daemon_info: Dict[str, Any] = {}
         if not app.demo and is_real_engine:
@@ -1944,6 +1975,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
 
         return {
             "ok": True,
+            "demo": app.demo,
             "display_name": settings.get("display_name", ""),
             "onboarding_completed": settings.get("onboarding_completed", False),
             "media_source": settings.get("media_source", "icloud"),
@@ -1954,13 +1986,13 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             "gphotos_auth_in_progress": auth_in_progress,
             "gphotos_auth_last_result": last_result,
             "gphotos_auth_last_message": last_message,
-            "telegram_connected": telegram_connected,
+            "telegram_connected": connected["telegram"],
             "telegram_has_keys": bool(tg_ready.get("has_keys", False)),
             "telegram_using_default_keys": bool(tg_ready.get("using_default_keys", False)),
             "telegram_account": engine.get("telegram_account") or tg_auth_snap.get("account"),
-            "icloud_authenticated": icloud_authenticated,
+            "icloud_authenticated": connected["icloud"],
             "icloud_has_credentials": bool(ic_ready.get("has_credentials", False)),
-            "gphotos_authenticated": bool(gphotos.get("authenticated", False)),
+            "gphotos_authenticated": connected["gphotos"],
             "gphotos_detail": gphotos.get("detail"),
             "daemon_installed": bool(daemon_info.get("installed", False)),
             "daemon_running": bool(daemon_info.get("running", False)),
@@ -1974,6 +2006,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
 
     def _warm_engine_telegram(self, _account: str = "") -> None:
         app = self.app
+        app.provider_connected_at["telegram"] = time.time()
         engine = getattr(app, "engine", None)
         loop = getattr(app, "loop", None)
         if engine is not None and hasattr(engine, "ensure_telegram") and loop is not None and loop.is_running():
@@ -2010,8 +2043,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Could not save photo source settings: %s", type(exc).__name__)
 
     def _on_icloud_connected(self) -> None:
-        self._record_photo_connection("icloud")
         app = self.app
+        app.provider_connected_at["icloud"] = time.time()
+        self._record_photo_connection("icloud")
         engine = getattr(app, "engine", None)
         loop = getattr(app, "loop", None)
         if engine is not None and hasattr(engine, "ensure_icloud") and loop is not None and loop.is_running():
@@ -2263,6 +2297,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 )
                 if not mgr.authenticate(interactive=True):
                     raise GooglePhotosAuthError("Google Photos sign-in did not complete.")
+                app.provider_connected_at["gphotos"] = time.time()
                 self._record_photo_connection("gphotos")
                 success = True
                 final_message = "Google Photos connected and ready for append-only sync."

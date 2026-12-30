@@ -13,7 +13,6 @@
   const DAYVAULT_CONFIG = {
     endpoints: {
       status: '/api/status',
-      metrics: '/api/metrics',
       syncStart: '/api/sync/start',
       syncPause: '/api/sync/pause',
       syncResume: '/api/sync/resume',
@@ -43,7 +42,7 @@
       eventsRecent: '/api/events/recent',
       eventsStream: '/api/events',
     },
-    ledgerPageSize: 15,
+    ledgerPageSize: 10,
     maxActivityItems: 120,
   };
 
@@ -52,32 +51,29 @@
    */
   const state = {
     systemState: 'idle', // 'idle' | 'initiating' | 'syncing' | 'paused' | 'cancelling' | 'error'
-    autoSyncMode: 'enabled', // 'enabled' | 'paused' | 'disabled'
     sseConnected: false,
     autoScrollActivity: true,
     activityCount: 0,
     lastFilename: '',
-    metricsCache: {
-      storageAvoidedBytes: null,
-      totalBackedUpCount: null,
-      icloudInventoryCount: null,
-      successRatePct: null,
-    },
     ledger: {
       page: 1,
       totalPages: 1,
       totalRecords: 0,
-      filter: 'all',
       query: '',
       records: [],
     },
     settings: {
       original: {},
-      draft: {},
-      isDirty: false,
     },
+    settingsReturnFocus: null,
     lastFocusedElement: null,
     sourcesInfo: {},
+    profile: null,
+    step: null,
+    status: {},
+    syncActionPending: false,
+    autoActionPending: false,
+    accountsOnline: false,
     gphotosAuthInProgress: false,
   };
 
@@ -106,28 +102,6 @@
     syncNowLabel: document.getElementById('syncNowLabel'),
     cancelSyncBtn: document.getElementById('cancelSyncBtn'),
     cancelSyncLabel: document.getElementById('cancelSyncLabel'),
-    autoSyncSegmented: document.getElementById('autoSyncSegmented'),
-
-    // Metric Cards
-    metricCards: {
-      storageCard: document.getElementById('metricStorageAvoidedCard'),
-      storageVal: document.getElementById('metricStorageAvoidedValue'),
-      storageSub: document.getElementById('metricStorageAvoidedSub'),
-      stagingFootprint: document.getElementById('metricStagingFootprint'),
-
-      backedUpCard: document.getElementById('metricTotalBackedUpCard'),
-      backedUpVal: document.getElementById('metricTotalBackedUpValue'),
-      mediaSplit: document.getElementById('metricMediaSplit'),
-
-      inventoryCard: document.getElementById('metricInventoryCard'),
-      inventoryVal: document.getElementById('metricInventoryValue'),
-      pendingCount: document.getElementById('metricPendingCount'),
-
-      rateCard: document.getElementById('metricSuccessRateCard'),
-      rateVal: document.getElementById('metricSuccessRateValue'),
-      rateBar: document.getElementById('metricSuccessRateBar'),
-    },
-
     // Sync Panel
     syncWorkstation: document.getElementById('syncWorkstation'),
     currentPhaseBadge: document.getElementById('currentPhaseBadge'),
@@ -172,7 +146,6 @@
     ledgerSearchInput: document.getElementById('ledgerSearchInput'),
     ledgerSearchClearBtn: document.getElementById('ledgerSearchClearBtn'),
     ledgerSearchSpinner: document.getElementById('ledgerSearchSpinner'),
-    ledgerFilterGroup: document.getElementById('ledgerFilterGroup'),
     ledgerTableBody: document.getElementById('ledgerTableBody'),
     ledgerSkeleton: document.getElementById('ledgerSkeleton'),
     ledgerEmptyState: document.getElementById('ledgerEmptyState'),
@@ -387,42 +360,6 @@
    */
   const activeAnimations = new WeakMap();
 
-  function animateValue(el, startVal, endVal, formatter, duration = 380) {
-    if (!el) return false;
-    if (prefersReducedMotion() || document.hidden || startVal === null || startVal === endVal) {
-      el.textContent = formatter(endVal);
-      return false;
-    }
-
-    window.DayVaultMotion?.feedback?.flashMetric(el);
-
-    if (activeAnimations.has(el)) {
-      cancelAnimationFrame(activeAnimations.get(el));
-    }
-
-    const startTime = performance.now();
-    const delta = endVal - startVal;
-
-    function tick(now) {
-      const elapsed = now - startTime;
-      const progress = Math.min(elapsed / duration, 1);
-      // Cubic ease-out
-      const eased = 1 - Math.pow(1 - progress, 3);
-      const current = startVal + delta * eased;
-      el.textContent = formatter(current);
-
-      if (progress < 1) {
-        activeAnimations.set(el, requestAnimationFrame(tick));
-      } else {
-        el.textContent = formatter(endVal);
-        activeAnimations.delete(el);
-      }
-    }
-
-    activeAnimations.set(el, requestAnimationFrame(tick));
-    return true;
-  }
-
   /**
    * 5. TOAST NOTIFICATION ENGINE
    */
@@ -479,158 +416,30 @@
   /**
    * 6. SYSTEM STATE & PRIMARY SYNC BUTTON ORCHESTRATION
    */
-  function applySystemState(nextState, statusMeta = {}) {
-    const normalized = String(nextState || 'idle').toLowerCase();
-    state.systemState = normalized;
+  const activeBackupStates = new Set(['preparing', 'running', 'pausing', 'paused', 'cancelling']);
 
-    // Ambient background lighting state
-    const ambientState =
-      normalized === 'syncing' || normalized === 'initiating'
-        ? 'syncing'
-        : normalized === 'paused'
-        ? 'paused'
-        : normalized === 'error'
-        ? 'error'
-        : 'idle';
-    dom.body.dataset.systemState = ambientState;
-
-    // Header pill
-    dom.engineStatePill.dataset.state = ambientState;
-    const stateLabels = {
-      idle: 'System Idle',
-      completed: 'System Idle',
-      initiating: 'Preparing Backup',
-      syncing: 'Syncing Library',
-      paused: 'Sync Paused',
-      cancelling: 'Cancelling Safely',
-      error: 'Attention Required',
-    };
-    dom.engineStateLabel.textContent = stateLabels[normalized] || 'System Idle';
-
-    // Sync Now Signature Button
-    dom.syncNowBtn.dataset.syncState = normalized;
-    dom.syncWorkstation.dataset.syncActive = String(
-      normalized === 'syncing' || normalized === 'initiating'
-    );
-
-    if (normalized === 'initiating') {
-      dom.syncNowLabel.textContent = 'Preparing Backup...';
-      dom.syncNowBtn.disabled = true;
-      dom.cancelSyncBtn.hidden = false;
-    } else if (normalized === 'syncing') {
-      dom.syncNowLabel.textContent = 'Syncing Your Library';
-      dom.syncNowBtn.disabled = false;
-      dom.cancelSyncBtn.hidden = false;
-      dom.cancelSyncBtn.disabled = false;
-      dom.cancelSyncLabel.textContent = 'Cancel';
-    } else if (normalized === 'paused') {
-      dom.syncNowLabel.textContent = 'Resume Sync';
-      dom.syncNowBtn.disabled = false;
-      dom.cancelSyncBtn.hidden = false;
-    } else if (normalized === 'cancelling') {
-      dom.syncNowLabel.textContent = 'Finishing Safe Op...';
-      dom.syncNowBtn.disabled = true;
-      dom.cancelSyncBtn.disabled = true;
-      dom.cancelSyncLabel.textContent = 'Cancelling...';
-    } else {
-      dom.syncNowLabel.textContent = 'Sync Now';
-      dom.syncNowBtn.disabled = false;
-      dom.cancelSyncBtn.hidden = true;
+  function applyStatus(data) {
+    state.status = data;
+    const sync = data.sync || {};
+    state.systemState = sync.state || data.state || 'idle';
+    if (state.systemState === 'syncing') state.systemState = 'running';
+    if (state.systemState === 'error') state.systemState = 'failed';
+    const active = activeBackupStates.has(state.systemState);
+    dom.body.dataset.systemState = state.systemState === 'paused' ? 'paused'
+      : active ? 'syncing' : state.systemState === 'failed' ? 'error' : 'idle';
+    dom.engineStatePill.dataset.state = dom.body.dataset.systemState;
+    dom.engineStateLabel.textContent = state.systemState;
+    dom.syncWorkstation.dataset.syncActive = String(active);
+    dom.lastSyncSummary.textContent = data.last_sync_summary || '';
+    if (data.sync_progress) updateSyncProgressUI(data.sync_progress);
+    if (data.metrics) {
+      authElement('homeBackupCount').textContent = Number(data.metrics.total || 0).toLocaleString();
+      authElement('homeBackupBytes').textContent = formatBytes(data.metrics.bytes || 0);
     }
-
-    if (statusMeta.last_sync_summary) {
-      dom.lastSyncSummary.textContent = statusMeta.last_sync_summary;
-    } else if (statusMeta.metrics?.last_success_timestamp) {
-      dom.lastSyncSummary.textContent = `Last backup: ${formatDateTime(statusMeta.metrics.last_success_timestamp)} · Verified (${statusMeta.metrics.total || 0} items)`;
-    }
-  }
-
-  /**
-   * 7. METRICS RENDERING
-   */
-  function updateMetricsUI(data = {}) {
-    const storageAvoided = Number(data.storage_avoided_bytes ?? data.bytes_saved ?? 0);
-    const stagedBytes = Number(data.staging_bytes ?? data.buffer_bytes ?? 0);
-    const totalBackedUp = Number(data.total_backed_up ?? data.uploaded_count ?? 0);
-    const photosCount = Number(data.photos_backed_up ?? data.photos_count ?? 0);
-    const videosCount = Number(data.videos_backed_up ?? data.videos_count ?? 0);
-    const inventoryTotal = Number(data.icloud_inventory ?? data.total_icloud_items ?? 0);
-    const pendingItems = Number(data.pending_count ?? Math.max(0, inventoryTotal - totalBackedUp));
-    const successRate = Number(data.success_rate ?? data.backup_success_rate ?? 100);
-
-    // Reveal from skeleton
-    Object.values(dom.metricCards).forEach((el) => {
-      if (el && el.classList?.contains('metric-card')) {
-        el.dataset.loading = 'false';
-      }
-    });
-
-    animateValue(
-      dom.metricCards.storageVal,
-      state.metricsCache.storageAvoidedBytes,
-      storageAvoided,
-      formatBytes
-    );
-    state.metricsCache.storageAvoidedBytes = storageAvoided;
-    dom.metricCards.stagingFootprint.textContent = `${formatBytes(stagedBytes)} staged`;
-
-    animateValue(
-      dom.metricCards.backedUpVal,
-      state.metricsCache.totalBackedUpCount,
-      totalBackedUp,
-      (v) => Math.round(v).toLocaleString()
-    );
-    state.metricsCache.totalBackedUpCount = totalBackedUp;
-    dom.metricCards.mediaSplit.textContent = `${photosCount.toLocaleString()} photos · ${videosCount.toLocaleString()} videos`;
-
-    animateValue(
-      dom.metricCards.inventoryVal,
-      state.metricsCache.icloudInventoryCount,
-      inventoryTotal,
-      (v) => Math.round(v).toLocaleString()
-    );
-    state.metricsCache.icloudInventoryCount = inventoryTotal;
-    dom.metricCards.pendingCount.textContent = `${pendingItems.toLocaleString()} pending`;
-
-    animateValue(
-      dom.metricCards.rateVal,
-      state.metricsCache.successRatePct,
-      successRate,
-      (v) => `${v.toFixed(1)}%`
-    );
-    state.metricsCache.successRatePct = successRate;
-    dom.metricCards.rateBar.style.width = `${Math.max(0, Math.min(100, successRate))}%`;
-  }
-
-  async function fetchMetrics() {
-    try {
-      const res = await fetch(DAYVAULT_CONFIG.endpoints.metrics);
-      if (!res.ok) return;
-      const data = await res.json();
-      updateMetricsUI(data);
-    } catch {
-      // Handled silently
-    }
-  }
-
-  function updateAutoSyncUI(settings = {}) {
-    if (!dom.autoSyncSegmented) return;
-    let mode = 'enabled';
-    if (settings.auto_sync_enabled === false) {
-      mode = 'disabled';
-    } else if (settings.automation_paused === true) {
-      mode = 'paused';
-    }
-    state.autoSyncMode = mode;
-    const buttons = dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option');
-    buttons.forEach((btn, idx) => {
-      const match = btn.dataset.autosyncMode === mode;
-      btn.classList.toggle('is-active', match);
-      btn.setAttribute('aria-checked', String(match));
-      if (match) {
-        dom.autoSyncSegmented.style.setProperty('--active-index', String(idx));
-      }
-    });
+    const staging = data.system?.staging?.size_bytes;
+    authElement('diagnosticStaging').textContent =
+      typeof staging === 'number' ? `Temporary files: ${formatBytes(staging)}` : '';
+    renderHome();
   }
 
   /**
@@ -873,133 +682,72 @@
   /**
    * 10. MEDIA LEDGER TABLE, COPY INTERACTIONS & DETAIL DRAWER
    */
+  let ledgerRequest = 0;
+
   async function fetchLedger() {
+    const revision = ++ledgerRequest;
     dom.ledgerSearchSpinner.hidden = false;
-    if (state.ledger.records.length === 0) {
-      dom.ledgerSkeleton.hidden = false;
-    }
+    dom.ledgerSkeleton.hidden = state.ledger.records.length > 0;
 
     try {
       const params = new URLSearchParams({
         page: String(state.ledger.page),
         limit: String(DAYVAULT_CONFIG.ledgerPageSize),
-        filter: state.ledger.filter,
         q: state.ledger.query,
       });
-
-      const res = await fetch(`${DAYVAULT_CONFIG.endpoints.ledger}?${params.toString()}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-
-      state.ledger.records = Array.isArray(data.items || data.records) ? (data.items || data.records) : [];
-      state.ledger.totalRecords = Number(data.total ?? state.ledger.records.length);
-      state.ledger.totalPages = Math.max(1, Number(data.total_pages ?? Math.ceil(state.ledger.totalRecords / DAYVAULT_CONFIG.ledgerPageSize)));
-
+      const data = await apiJson(`${DAYVAULT_CONFIG.endpoints.ledger}?${params}`);
+      if (revision !== ledgerRequest) return;
+      state.ledger.records = data.items || [];
+      state.ledger.totalRecords = data.total;
+      state.ledger.totalPages = data.total_pages;
       renderLedgerTable();
-    } catch (err) {
-      renderLedgerTable();
+    } catch {
+      if (revision !== ledgerRequest) return;
+      dom.ledgerEmptyState.hidden = false;
+      dom.ledgerEmptyTitle.textContent = 'Could not load recent backups';
+      dom.ledgerEmptySub.textContent = 'Try refreshing the page.';
     } finally {
-      dom.ledgerSearchSpinner.hidden = true;
-      dom.ledgerSkeleton.hidden = true;
+      if (revision === ledgerRequest) {
+        dom.ledgerSearchSpinner.hidden = true;
+        dom.ledgerSkeleton.hidden = true;
+      }
     }
   }
 
   function renderLedgerTable() {
-    dom.ledgerTableBody.innerHTML = '';
-    const records = state.ledger.records;
-    dom.ledgerTotalCount.textContent = `${state.ledger.totalRecords.toLocaleString()} records`;
+    const { records, page, totalRecords, totalPages, query } = state.ledger;
+    dom.ledgerTotalCount.textContent = `${totalRecords.toLocaleString()} items`;
+    dom.ledgerEmptyState.hidden = records.length > 0;
+    dom.ledgerEmptyTitle.textContent = query ? 'No matching backups' : 'Your recent backups will appear here';
+    dom.ledgerEmptySub.textContent = query ? 'Try a different filename.' : 'After your first backup, you can find your files here and in Gallery.';
+    dom.ledgerResetFiltersBtn.hidden = !query;
 
-    if (records.length === 0) {
-      dom.ledgerEmptyState.hidden = false;
-      const hasActiveFilter = state.ledger.filter !== 'all' || state.ledger.query.length > 0;
-      dom.ledgerResetFiltersBtn.hidden = !hasActiveFilter;
-      dom.ledgerEmptyTitle.textContent = hasActiveFilter
-        ? 'No matching media records'
-        : 'No uploaded media records yet';
-      dom.ledgerEmptySub.textContent = hasActiveFilter
-        ? 'Try clearing your search query or switching the active filter pill.'
-        : 'Start a synchronization session to verify and back up your iCloud library.';
-      dom.ledgerRangeText.textContent = 'Showing 0 of 0 records';
-      return;
-    }
-
-    dom.ledgerEmptyState.hidden = true;
-
-    const fragment = document.createDocumentFragment();
-    records.forEach((rec) => {
-      const tr = document.createElement('tr');
-      tr.tabIndex = 0;
-      const filename = rec.filename || rec.name || 'Unnamed Asset';
-      const mediaType = String(rec.media_type || rec.type || 'Photo');
-      const sizeBytes = rec.file_size ?? rec.size_bytes ?? 0;
-      const sha256 = String(rec.sha256 || rec.checksum || '');
-      const tgMsgId = String(rec.telegram_message_id ?? rec.message_id ?? '--');
-      const status = String(rec.status || 'verified').toLowerCase();
-      const uploadedAt = rec.uploaded_at || rec.timestamp || '';
-
-      tr.innerHTML = `
-        <td>
-          <div class="ledger-file-cell">
-            <span class="ledger-file-cell__name" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
-            ${rec.is_live_photo ? '<span class="live-photo-badge" title="Apple Live Photo (Still + Motion Video Twin)">LIVE</span>' : ''}
-          </div>
-        </td>
-        <td>${escapeHtml(mediaType)}</td>
-        <td class="col-num tabular-nums">${formatBytes(sizeBytes)}</td>
-        <td>
-          ${
-            sha256
-              ? `<button type="button" class="copy-inline-btn" data-copy="${escapeHtml(sha256)}" data-label="SHA-256 checksum" title="Copy full SHA-256">
-                  <span>${escapeHtml(sha256.slice(0, 10))}…${escapeHtml(sha256.slice(-6))}</span>
-                </button>`
-              : '<span class="mono-hash">--</span>'
-          }
-        </td>
-        <td>
-          ${
-            tgMsgId && tgMsgId !== '--'
-              ? `<button type="button" class="copy-inline-btn tabular-nums" data-copy="${escapeHtml(tgMsgId)}" data-label="Telegram Message ID" title="Copy Telegram Message ID">
-                  <span>#${escapeHtml(tgMsgId)}</span>
-                </button>`
-              : '<span>--</span>'
-          }
-        </td>
-        <td>
-          <span class="status-badge status-badge--${escapeHtml(status)}">${escapeHtml(status.charAt(0).toUpperCase() + status.slice(1))}</span>
-        </td>
-        <td class="col-num tabular-nums">${escapeHtml(formatDateTime(uploadedAt))}</td>
-      `;
-
-      // Row click opens inspector drawer (unless clicking copy button)
-      tr.addEventListener('click', (e) => {
-        const copyBtn = e.target.closest('.copy-inline-btn');
-        if (copyBtn) {
-          e.stopPropagation();
-          handleCopyInteraction(copyBtn, copyBtn.dataset.copy, copyBtn.dataset.label);
-          return;
-        }
-        openRecordDrawer(rec);
+    const rows = records.map((record) => {
+      const row = document.createElement('tr');
+      const filename = record.filename || 'Unnamed item';
+      const isVideo = record.media_type === 'video';
+      const status = record.status;
+      const saved = ['uploaded', 'verified', 'verified_preview'].includes(status);
+      const statusText = saved ? 'Saved'
+        : status === 'failed' ? 'Needs attention'
+        : status === 'interrupted' ? 'Interrupted' : 'Waiting';
+      row.innerHTML = `
+        <td><button type="button" class="backup-file"><span aria-hidden="true">${isVideo ? '▷' : '▧'}</span>${escapeHtml(filename)}</button></td>
+        <td><span class="status-badge status-badge--${saved ? 'verified' : 'pending'}">${statusText}</span></td>
+        <td class="col-num">${escapeHtml(formatDateTime(record.uploaded_at))}</td>`;
+      const fileButton = row.querySelector('button');
+      fileButton.addEventListener('click', () => {
+        openRecordDrawer(record);
       });
-
-      tr.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openRecordDrawer(rec);
-        }
-      });
-
-      fragment.appendChild(tr);
+      return row;
     });
-
-    dom.ledgerTableBody.appendChild(fragment);
-    window.DayVaultMotion?.feedback?.staggerRows(dom.ledgerTableBody);
-
-    const startIdx = (state.ledger.page - 1) * DAYVAULT_CONFIG.ledgerPageSize + 1;
-    const endIdx = Math.min(state.ledger.totalRecords, startIdx + records.length - 1);
-    dom.ledgerRangeText.textContent = `Showing ${startIdx}–${endIdx} of ${state.ledger.totalRecords.toLocaleString()} records`;
-    dom.ledgerPageNumbers.innerHTML = `<span class="pagination-current">Page ${state.ledger.page} of ${state.ledger.totalPages}</span>`;
-    dom.ledgerPrevBtn.disabled = state.ledger.page <= 1;
-    dom.ledgerNextBtn.disabled = state.ledger.page >= state.ledger.totalPages;
+    dom.ledgerTableBody.replaceChildren(...rows);
+    dom.ledgerRangeText.textContent = records.length
+      ? `Showing ${(page - 1) * DAYVAULT_CONFIG.ledgerPageSize + 1}–${(page - 1) * DAYVAULT_CONFIG.ledgerPageSize + records.length} of ${totalRecords.toLocaleString()}`
+      : '';
+    dom.ledgerPageNumbers.textContent = `Page ${page} of ${totalPages}`;
+    dom.ledgerPrevBtn.disabled = page <= 1;
+    dom.ledgerNextBtn.disabled = page >= totalPages;
   }
 
   async function handleCopyInteraction(btnEl, textValue, label = 'Value') {
@@ -1025,6 +773,7 @@
   }
 
   function openRecordDrawer(rec) {
+    authElement('recordDiagnostics').open = false;
     state.lastFocusedElement = document.activeElement;
     const status = String(rec.status || 'verified').toLowerCase();
 
@@ -1142,7 +891,13 @@
    * 12. SETTINGS MODAL & DIRTY-STATE MANAGEMENT
    */
   function openSettingsModal() {
-    state.lastFocusedElement = document.activeElement;
+    state.settingsReturnFocus = document.activeElement;
+    authElement('advancedTelegramKeys').append(authElement('tgKeysSection'));
+    authElement('telegramKeysDetails').open = false;
+    authElement('systemDetails').open = false;
+    authElement('settingsTab-general').click();
+    state.settings.original = {};
+    dom.saveSettingsBtn.disabled = true;
     dom.openSettingsBtn.setAttribute('aria-expanded', 'true');
     loadSettingsFromBackend();
 
@@ -1150,7 +905,7 @@
     if (nav) {
       nav.open(dom.settingsModal, {
         backdrop: dom.settingsBackdrop,
-        returnFocus: state.lastFocusedElement,
+        returnFocus: state.settingsReturnFocus,
         focus: dom.closeSettingsBtn,
       });
     } else {
@@ -1162,84 +917,89 @@
 
   function closeSettingsModal() {
     dom.openSettingsBtn.setAttribute('aria-expanded', 'false');
+    clearTelegramKeyFields();
 
     const nav = window.DayVaultMotion?.navigation;
     if (nav?.isOpen(dom.settingsModal)) {
-      nav.close(dom.settingsModal, { returnFocus: state.lastFocusedElement });
+      nav.close(dom.settingsModal, { returnFocus: state.settingsReturnFocus });
       return;
     }
     dom.settingsBackdrop.hidden = true;
     dom.settingsModal.hidden = true;
-    if (state.lastFocusedElement) {
-      state.lastFocusedElement.focus();
+    if (state.settingsReturnFocus) {
+      state.settingsReturnFocus.focus();
     }
   }
 
   async function loadSettingsFromBackend() {
     try {
-      const res = await fetch(DAYVAULT_CONFIG.endpoints.settings);
-      if (!res.ok) return;
-      const data = await res.json();
-      state.settings.original = { ...data };
-      state.settings.draft = { ...data };
-      populateSettingsControls(data);
-      markSettingsClean('All changes saved');
-    } catch {
-      // Keep current form defaults if endpoint is unreachable
+      const data = await apiJson(DAYVAULT_CONFIG.endpoints.settings);
+      populateSettingsControls(data.settings, data.options);
+      state.settings.original = collectSettingsDraft();
+      markSettingsClean(state.sourcesInfo.demo ? 'Demo settings are read-only' : undefined);
+    } catch (error) {
+      dom.settingsDirtyStatus.textContent = error.message;
     }
   }
 
-  function populateSettingsControls(data) {
-    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((ctrl) => {
-      const key = ctrl.dataset.settingKey;
-      if (!(key in data)) return;
-      let val = data[key];
-      if (key === 'media_scope') {
-        if (val === 'photos_only') val = 'photos';
-        if (val === 'videos_only') val = 'videos';
+  function populateSettingsControls(data, options) {
+    const schedule = authElement('setting-schedule');
+    if (options) {
+      for (const { value, label } of options.schedules) {
+        if (![...schedule.options].some((option) => option.value === value)) {
+          schedule.add(new Option(label, value));
+        }
       }
-      if (ctrl.getAttribute('role') === 'switch') {
-        ctrl.setAttribute('aria-checked', String(Boolean(val)));
+    }
+    const batteryThreshold = data.battery_threshold ?? state.profile?.battery_threshold;
+    authElement('batteryThresholdHint').textContent = `Below ${batteryThreshold}% while on battery.`;
+    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((control) => {
+      const key = control.dataset.settingKey;
+      control.disabled = Boolean(state.sourcesInfo.demo);
+      const value = key === 'auto_sync_enabled'
+        ? data.auto_sync_enabled && !data.automation_paused && data.schedule !== 'disabled'
+        : data[key];
+      if (control.getAttribute('role') === 'switch') {
+        control.setAttribute('aria-checked', String(Boolean(value)));
       } else {
-        ctrl.value = String(val);
+        control.value = value;
       }
     });
   }
 
   function collectSettingsDraft() {
     const draft = {};
-    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((ctrl) => {
-      const key = ctrl.dataset.settingKey;
-      if (ctrl.getAttribute('role') === 'switch') {
-        draft[key] = ctrl.getAttribute('aria-checked') === 'true';
-      } else if (ctrl.type === 'number') {
-        draft[key] = Number(ctrl.value);
-      } else if (key === 'gphotos_sync_after') {
-        draft[key] = String(ctrl.value || '').trim();
+    dom.settingsForm.querySelectorAll('[data-setting-key]').forEach((control) => {
+      const key = control.dataset.settingKey;
+      if (control.getAttribute('role') === 'switch') {
+        draft[key] = control.getAttribute('aria-checked') === 'true';
+      } else if (control.type === 'number') {
+        draft[key] = Number(control.value);
       } else {
-        draft[key] = ctrl.value;
+        draft[key] = control.value.trim();
       }
     });
     return draft;
   }
 
-  function checkSettingsDirty() {
-    state.settings.draft = collectSettingsDraft();
-    const isDirty = JSON.stringify(state.settings.draft) !== JSON.stringify(state.settings.original);
-    state.settings.isDirty = isDirty;
+  function settingsPatch() {
+    return Object.fromEntries(Object.entries(collectSettingsDraft())
+      .filter(([key, value]) => value !== state.settings.original[key]));
+  }
 
-    if (isDirty) {
+  function checkSettingsDirty() {
+    if (state.sourcesInfo.demo || !Object.keys(state.settings.original).length) return;
+    if (Object.keys(settingsPatch()).length) {
       dom.settingsDirtyStatus.dataset.state = 'dirty';
       dom.settingsDirtyStatus.textContent = 'Unsaved changes';
       dom.saveSettingsBtn.disabled = false;
       dom.discardSettingsBtn.hidden = false;
     } else {
-      markSettingsClean('All changes saved');
+      markSettingsClean();
     }
   }
 
   function markSettingsClean(msg = 'All changes saved') {
-    state.settings.isDirty = false;
     dom.settingsDirtyStatus.dataset.state = 'clean';
     dom.settingsDirtyStatus.textContent = msg;
     dom.saveSettingsBtn.disabled = true;
@@ -1263,7 +1023,8 @@
       eventSource.onopen = () => {
         state.sseConnected = true;
         dom.connectionPill.dataset.status = 'connected';
-        dom.connectionLabel.textContent = 'Live Telemetry';
+        dom.connectionLabel.textContent = 'Live updates connected';
+        refreshStatus();
       };
 
       eventSource.onmessage = (event) => {
@@ -1304,48 +1065,22 @@
   }
 
   function handleRealtimePayload(payload = {}) {
-    if (payload.system_state || payload.state) {
-      applySystemState(payload.system_state || payload.state, payload);
-    }
-
-    if (payload.metrics) {
-      updateMetricsUI(payload.metrics);
-    }
-
-    if (payload.health) {
-      updateHealthUI(payload.health);
-    }
-
-    if (
-      payload.event_type === 'sync_progress' ||
-      payload.filename ||
-      payload.progress !== undefined ||
-      payload.phase
-    ) {
-      updateSyncProgressUI(payload);
-    }
-
-    if (payload.event_type === 'buffer_purged' || payload.buffer_purged === true) {
-      triggerCleanupConfirmation(payload.remaining_buffer_bytes ?? 0);
-    }
-
-    if (payload.event_type === 'file_complete') {
+    const type = payload.event_type;
+    if (type === 'sync_progress') updateSyncProgressUI(payload);
+    if (type === 'buffer_purged') triggerCleanupConfirmation(payload.remaining_buffer_bytes ?? 0);
+    if (type === 'file_complete' || type === 'session_complete' || type === 'sync_failed') {
       fetchLedger();
-      fetchMetrics();
     }
-
-    if (payload.event_type === 'session_complete') {
-      applySystemState('idle', payload);
-      updatePipelineStage(null, 'completed');
-      dom.sessionCompleteCard.hidden = false;
-      if (payload.summary) dom.sessionCompleteSummary.textContent = payload.summary;
-      showToast({
-        title: 'Backup Session Completed',
-        message: payload.summary || 'All media verified and local buffer purged to 0 B.',
-        variant: 'success',
-      });
-      fetchLedger();
-      fetchMetrics();
+    if (type?.startsWith('sync_') || ['file_complete', 'session_complete'].includes(type)) {
+      queueStatusRefresh();
+    }
+    if (type === 'settings_updated') {
+      refreshProfile();
+      fetchSourcesStatus();
+    }
+    if (type === 'sync_failed') {
+      refreshStatus();
+      fetchSourcesStatus();
     }
 
     if (['gphotos_auth_started', 'gphotos_auth_completed', 'gphotos_auth_failed'].includes(payload.event_type)) {
@@ -1409,44 +1144,73 @@
   /**
    * 14. INITIAL HYDRATION & EVENT LISTENERS
    */
-  async function hydrateInitialDashboard() {
+  let statusRequest = 0;
+  let statusRefreshTimer;
+
+  async function refreshStatus() {
+    const revision = ++statusRequest;
     try {
-      const [statusRes, metricsRes, healthRes] = await Promise.allSettled([
-        fetch(DAYVAULT_CONFIG.endpoints.status),
-        fetch(DAYVAULT_CONFIG.endpoints.metrics),
-        fetch(DAYVAULT_CONFIG.endpoints.health),
-      ]);
-
-      if (statusRes.status === 'fulfilled' && statusRes.value.ok) {
-        const statusData = await statusRes.value.json();
-        applySystemState(statusData.state || statusData.status || 'idle', statusData);
-        if (statusData.sync_progress) updateSyncProgressUI(statusData.sync_progress);
-        if (statusData.settings || statusData.scheduler) {
-          updateAutoSyncUI(statusData.settings || statusData.scheduler);
-        }
-      }
-
-      if (metricsRes.status === 'fulfilled' && metricsRes.value.ok) {
-        const metricsData = await metricsRes.value.json();
-        updateMetricsUI(metricsData);
-      } else {
-        updateMetricsUI({});
-      }
-
-      if (healthRes.status === 'fulfilled' && healthRes.value.ok) {
-        const healthData = await healthRes.value.json();
-        updateHealthUI(healthData);
-      } else {
-        updateHealthUI({});
-      }
+      const data = await apiJson(DAYVAULT_CONFIG.endpoints.status);
+      if (revision === statusRequest) applyStatus(data);
     } catch {
-      updateMetricsUI({});
+      if (revision === statusRequest) {
+        state.status = {};
+        renderHome();
+      }
     }
+  }
 
-    fetchRecentEvents();
-    fetchLedger();
-    fetchSourcesStatus({ syncAuthState: true });
-    connectSSE();
+  function queueStatusRefresh() {
+    if (statusRefreshTimer) return;
+    statusRefreshTimer = setTimeout(() => {
+      statusRefreshTimer = null;
+      refreshStatus();
+    }, 200);
+  }
+
+  async function refreshProfile() {
+    try {
+      const data = await apiJson(DAYVAULT_CONFIG.endpoints.settings);
+      state.profile = data.settings;
+      renderSourceChooser();
+    } catch {
+      // Retain the last saved preferences until the backend reconnects.
+    }
+  }
+
+  async function hydrateInitialDashboard() {
+    authElement('startupMessage').textContent = 'Loading DayVault…';
+    authElement('retryStartupBtn').hidden = true;
+    try {
+      const [data, sources, status] = await Promise.all([
+        apiJson(DAYVAULT_CONFIG.endpoints.settings),
+        apiJson(DAYVAULT_CONFIG.endpoints.sourcesStatus),
+        apiJson(DAYVAULT_CONFIG.endpoints.status),
+      ]);
+      state.profile = data.settings;
+      state.sourcesInfo = sources;
+      state.accountsOnline = true;
+      applyStatus(status);
+      observeGphotosAuthorization(sources);
+      authElement('startupPanel').hidden = true;
+      if (sources.demo || data.settings.onboarding_completed) showHome(false);
+      else resumeSetup(false);
+      connectSSE();
+      fetchRecentEvents();
+      refreshDiagnostics();
+      fetchLedger();
+      setInterval(() => {
+        if (!state.status.ok || !state.sseConnected || activeBackupStates.has(state.systemState)) refreshStatus();
+      }, 5000);
+      setInterval(() => fetchSourcesStatus({ syncAuthState: true }), 30000);
+    } catch {
+      authElement('startupMessage').textContent = 'Could not load DayVault. Check that it is running and try again.';
+      authElement('retryStartupBtn').hidden = false;
+    }
+  }
+
+  function refreshDiagnostics() {
+    apiJson(DAYVAULT_CONFIG.endpoints.health).then(updateHealthUI).catch(() => {});
   }
 
   let gphotosAuthPollTimer = null;
@@ -1504,8 +1268,7 @@
 
   function renderGphotosAuthStatus() {
     const busy = state.gphotosAuthInProgress;
-    const selected = ['gphotos', 'both'].includes(state.sourcesInfo?.media_source);
-    document.getElementById('gphotosAuthStatus').hidden = !busy && !(selected && gphotosAuthError);
+    document.getElementById('gphotosAuthStatus').hidden = !busy && !gphotosAuthError;
     document.getElementById('gphotosAuthSpinner').hidden = !busy;
     document.getElementById('gphotosAuthHelp').hidden = !busy || Date.now() - gphotosAuthStartTime < 15000;
     const message = busy
@@ -1561,143 +1324,360 @@
     const revision = ++sourcesStatusRevision;
     try {
       const res = await fetch(DAYVAULT_CONFIG.endpoints.sourcesStatus);
-      if (!res.ok) return null;
+      if (!res.ok) throw new Error('Account status is unavailable.');
       const info = await res.json();
       if (revision !== sourcesStatusRevision) return null;
       state.sourcesInfo = info;
+      state.accountsOnline = true;
       if (syncAuthState) observeGphotosAuthorization(info);
       renderSourceChooser(info);
       return info;
     } catch {
-      // Ignore if backend is offline.
+      if (revision === sourcesStatusRevision) {
+        state.accountsOnline = false;
+        renderHome();
+      }
       return null;
     }
   }
 
-  function renderSourceChooser(info = state.sourcesInfo || {}) {
-    const source = info.media_source || 'icloud';
-    const heroBadge = document.getElementById('heroSourceBadge');
-    const heroSubtitle = document.getElementById('heroSubtitle');
-    if (heroBadge) {
-      heroBadge.textContent =
-        source === 'gphotos'
-          ? 'GOOGLE PHOTOS → SHA-256 → TELEGRAM'
-          : source === 'both'
-          ? 'iCLOUD + GOOGLE PHOTOS → SHA-256 → TELEGRAM'
-          : 'iCLOUD → SHA-256 → TELEGRAM';
+  const providers = {
+    icloud: { name: 'iCloud Photos', flag: 'icloud_authenticated', button: 'connectIcloudBtn' },
+    gphotos: { name: 'Google Photos', flag: 'gphotos_authenticated', button: 'connectGphotosBtn' },
+    telegram: { name: 'Telegram', flag: 'telegram_connected', button: 'connectTelegramBtn' },
+  };
+  let openTelegram;
+  let completingSetup = false;
+  let setupSaveFailed = false;
+
+  function hasPhotoSource(info) {
+    return Boolean(info.icloud_authenticated || info.gphotos_authenticated);
+  }
+
+  function missingAccounts(info, selected = info.media_source) {
+    const required = selected === 'both' ? ['icloud', 'gphotos'] : [selected || 'icloud'];
+    return [...required, 'telegram'].filter((key) => !info[providers[key].flag]);
+  }
+
+  function backupReady(info, selected) {
+    return state.accountsOnline && !info.demo && missingAccounts(info, selected).length === 0;
+  }
+
+  function renderSourceChooser(info = state.sourcesInfo) {
+    const name = state.profile?.display_name;
+    authElement('homeGreeting').textContent = name ? `Hi, ${name}` : '';
+    authElement('setupPhotosHeading').textContent = `Hi ${name || 'there'}, where are your photos?`;
+    authElement('setupToTelegramBtn').disabled = !hasPhotoSource(info);
+    for (const [key, provider] of Object.entries(providers)) {
+      const connected = Boolean(info[provider.flag]);
+      const status = authElement(`${key}AccountStatus`);
+      status.textContent = connected
+        ? (key === 'telegram' && info.telegram_account ? `Connected · ${info.telegram_account}` : 'Connected')
+        : 'Not connected';
+      status.dataset.connected = String(connected);
+
+      const button = authElement(provider.button);
+      button.disabled = Boolean(info.demo || (key === 'gphotos' && state.gphotosAuthInProgress));
+      button.textContent = key === 'gphotos' && state.gphotosAuthInProgress ? 'Waiting for Google sign-in…'
+        : key === 'gphotos' && gphotosAuthError ? 'Retry Google Photos'
+        : `${connected ? 'Reconnect' : 'Connect'} ${key === 'icloud' ? 'iCloud' : provider.name}`;
     }
-    if (heroSubtitle) {
-      heroSubtitle.textContent =
-        source === 'gphotos'
-          ? 'Auto-syncs every new Google Photo to Telegram (append-only, never deletes backups).'
-          : source === 'both'
-          ? 'Unified append-only backup from iCloud Photos and Google Photos to Telegram.'
-          : 'Your personal iCloud library, securely backed up to Telegram.';
-    }
-
-    document.querySelectorAll('.source-option-card').forEach((card) => {
-      const active = card.dataset.sourceChoice === source;
-      card.classList.toggle('is-selected', active);
-      card.setAttribute('aria-checked', String(active));
-    });
-
-    const titleEl = document.getElementById('sourceStepsTitle');
-    const listEl = document.getElementById('sourceStepsList');
-    const connectBtn = document.getElementById('connectGphotosBtn');
-    if (!titleEl || !listEl) return;
-
-    const tgDone = Boolean(info.telegram_connected);
-    const icDone = Boolean(info.icloud_authenticated);
-    const gpDone = Boolean(info.gphotos_authenticated);
-    const gpBusy = state.gphotosAuthInProgress;
-    const daemonOn = Boolean(info.daemon_installed && info.daemon_running);
-
-    const steps = [
-      {
-        done: tgDone,
-        html: tgDone
-          ? `<strong>Telegram Saved Messages:</strong> Connected${info.telegram_account ? ` as <code>${escapeHtml(info.telegram_account)}</code>` : ''} and ready.`
-          : '<strong>Telegram Saved Messages:</strong> Click <em>Connect Telegram</em> below to scan a QR code or verify by phone.',
-      },
-    ];
-
-    if (source === 'icloud' || source === 'both') {
-      steps.push({
-        done: icDone,
-        html: icDone
-          ? '<strong>Apple iCloud Photos:</strong> Trusted session active.'
-          : '<strong>Apple iCloud Photos:</strong> Click <em>Connect iCloud</em> below to sign in with Apple ID and 2FA.',
-      });
-    }
-    if (source === 'gphotos' || source === 'both') {
-      steps.push({
-        done: gpDone && !gpBusy,
-        html: gpBusy
-          ? '<strong>Google Photos:</strong> Waiting for sign-in.'
-          : gpDone
-          ? '<strong>Google Photos:</strong> Connected.'
-          : '<strong>Google Photos:</strong> Sign-in required.',
-      });
-    }
-    const gpCutoff = info.gphotos_sync_after || '';
-    const gpIncludeOlder = Boolean(info.gphotos_include_older);
-    const gpPolicyNote = gpIncludeOlder
-      ? 'Full history enabled in Settings.'
-      : gpCutoff
-      ? `Only items taken on or after <code>${escapeHtml(gpCutoff.slice(0, 10))}</code> sync.`
-      : 'Syncs newly added items from connection time forward.';
-    steps.push({
-      done: false,
-      html: `<strong>Auto-Sync (Append-Only):</strong> Click <em>Activate Auto-Sync</em> below—${gpPolicyNote} Deletions in the cloud never delete your backups.`,
-    });
-
-    titleEl.textContent =
-      source === 'gphotos'
-        ? 'Setup Steps for Google Photos (Append-Only)'
-        : source === 'both'
-        ? 'Setup Steps for Both Sources (iCloud + Google Photos)'
-        : 'Setup Steps for Apple iCloud Photos';
-
-    listEl.innerHTML = steps
-      .map((s) => `<li data-done="${s.done ? 'true' : 'false'}">${s.html}</li>`)
-      .join('');
-
-    const connectTgBtn = document.getElementById('connectTelegramBtn');
-    if (connectTgBtn) {
-      connectTgBtn.textContent = tgDone ? 'Reconnect Telegram' : 'Connect Telegram';
-      connectTgBtn.classList.toggle('btn--primary', !tgDone);
-      connectTgBtn.classList.toggle('btn--ghost', tgDone);
-    }
-
-    const connectIcBtn = document.getElementById('connectIcloudBtn');
-    if (connectIcBtn) {
-      connectIcBtn.hidden = !(source === 'icloud' || source === 'both');
-      connectIcBtn.textContent = icDone ? 'Reconnect iCloud' : 'Connect iCloud';
-      connectIcBtn.classList.toggle('btn--primary', !icDone);
-      connectIcBtn.classList.toggle('btn--ghost', icDone);
-    }
-
-    if (connectBtn) {
-      connectBtn.hidden = !(source === 'gphotos' || source === 'both');
-      connectBtn.disabled = gpBusy;
-      connectBtn.textContent = gpBusy
-        ? 'Waiting for Google Sign-In…'
-        : gphotosAuthError
-        ? 'Retry Google Photos'
-        : gpDone
-        ? 'Reconnect Google Photos'
-        : 'Connect Google Photos';
-      connectBtn.classList.toggle('btn--primary', !gpDone);
-      connectBtn.classList.toggle('btn--ghost', gpDone);
-    }
-
+    authElement('toggleDaemonBtn').setAttribute('aria-checked', String(Boolean(info.daemon_installed)));
+    authElement('toggleDaemonBtn').disabled = Boolean(info.demo);
+    authElement('rerunSetupBtn').disabled = Boolean(info.demo);
+    authElement('testNotificationBtn').disabled = Boolean(info.demo);
+    if (info.demo) authElement('saveTgKeysBtn').disabled = true;
     renderGphotosAuthStatus();
-
-    const daemonBtn = document.getElementById('toggleDaemonBtn');
-    if (daemonBtn) {
-      daemonBtn.textContent = daemonOn ? 'Background Start: On' : 'Enable Background Start';
-      daemonBtn.dataset.daemonActive = daemonOn ? 'true' : 'false';
+    renderHome();
+    if (state.step === 'Telegram' && info.telegram_connected && hasPhotoSource(info) && !setupSaveFailed) {
+      finishSetup();
     }
+  }
+
+  function renderHome() {
+    const info = state.sourcesInfo;
+    const sync = state.status.sync || {};
+    const active = activeBackupStates.has(state.systemState);
+    const ready = backupReady(info);
+    const missing = missingAccounts(info);
+    const lastResult = sync.last_status || state.status.last_session?.status;
+    const completedWithErrors = lastResult === 'completed_with_errors';
+    const failed = ['failed', 'skipped'].includes(lastResult) || completedWithErrors || state.systemState === 'failed';
+    const setupPending = state.profile && !state.profile.onboarding_completed && !info.demo;
+    let title = 'Ready to back up your photos';
+    let message = 'Your photos and videos are saved to your Telegram Saved Messages.';
+    let action = 'Back Up Now';
+
+    if (active) {
+      const activeStates = {
+        preparing: ['Preparing your backup…', 'DayVault is checking your connected accounts.', 'Please wait'],
+        running: ['Backing up your photos…', 'You can pause or stop at any time.', 'Pause'],
+        pausing: ['Pausing your backup…', 'DayVault will finish the current item first.', 'Pausing…'],
+        paused: ['Your backup is paused', sync.pause_reason === 'manual' ? 'Continue whenever you’re ready.'
+          : 'Check your power or network connection before continuing.', 'Resume'],
+        cancelling: ['Stopping your backup…', 'DayVault is clearing temporary files.', 'Stopping…'],
+      };
+      [title, message, action] = activeStates[state.systemState];
+    } else if (info.demo) {
+      title = 'Explore DayVault';
+      message = 'Open Gallery to browse sample photos and videos.';
+    } else if (!state.status.ok || !state.accountsOnline) {
+      title = 'Checking your backup connection';
+      message = 'DayVault will check again when the connection returns.';
+    } else if (!ready) {
+      const names = missing.map((key) => providers[key].name).join(' and ');
+      title = setupPending ? 'Finish setting up your backup' : 'An account needs your attention';
+      message = `Connect ${names} to back up your photos.`;
+    } else if (failed) {
+      title = completedWithErrors ? 'Some items still need a backup' : 'Your backup didn’t finish';
+      message = lastResult === 'skipped'
+        ? 'Check your Mac’s power, network, and available space, then try again.'
+        : 'Try again to pick up the items that still need a backup.';
+      action = 'Try Again';
+    } else if (state.systemState === 'completed' && lastResult === 'completed') {
+      title = 'Your backup is up to date';
+      message = 'The last backup finished successfully.';
+    } else if (state.systemState === 'cancelled') {
+      message = 'Your last backup stopped. You can start again whenever you’re ready.';
+    }
+
+    authElement('heroHeading').textContent = title;
+    authElement('heroSubtitle').textContent = message;
+    dom.syncNowLabel.textContent = action;
+    const actionable = state.systemState === 'running' || (
+      ready && (!active || state.systemState === 'paused')
+    );
+    dom.syncNowBtn.disabled = state.syncActionPending || !state.status.ok || !actionable;
+    authElement('cleanupStagingBtn').disabled = active || Boolean(info.demo);
+    dom.cancelSyncBtn.hidden = !active;
+    dom.cancelSyncBtn.disabled = state.syncActionPending || state.systemState === 'cancelling';
+    authElement('resumeSetupBtn').hidden = !setupPending || active;
+    const reconnect = authElement('reconnectBtn');
+    reconnect.hidden = active || setupPending || !missing.length || info.demo || !state.accountsOnline;
+    reconnect.textContent = missing.length ? `Connect ${providers[missing[0]].name}` : 'Reconnect account';
+
+    const schedule = state.profile?.schedule;
+    const enabled = Boolean(state.profile?.auto_sync_enabled && !state.profile.automation_paused && schedule !== 'disabled');
+    const toggle = authElement('homeAutoSwitch');
+    toggle.setAttribute('aria-checked', String(enabled));
+    toggle.disabled = state.autoActionPending || !state.profile || info.demo || (!enabled && !ready);
+    authElement('homeAutoState').textContent = enabled ? 'On' : 'Off';
+
+    const progress = authElement('homeProgressBar');
+    const total = sync.items_pending || 0;
+    const processed = sync.items_processed || 0;
+    authElement('homeProgress').hidden = !active;
+    if (total) progress.value = Math.min(100, processed / total * 100);
+    else progress.removeAttribute('value');
+    authElement('homeProgressCount').textContent = total ? `${processed} of ${total} items` : '';
+    authElement('homeProgressFile').textContent = state.status.sync_progress?.filename || sync.current_item?.filename || '';
+  }
+
+  function showHome(focus = true) {
+    state.step = null;
+    setupSaveFailed = false;
+    authElement('mainContent').hidden = false;
+    authElement('onboardingView').hidden = true;
+    authElement('consumerHome').hidden = false;
+    authElement('galleryView').hidden = true;
+    dom.header.hidden = false;
+    document.querySelector('[data-view-target="dashboard"]').click();
+    const accounts = authElement('accountPanel');
+    authElement('homeAccounts').append(accounts);
+    accounts.querySelector('.account-grid').append(authElement('telegramAccountCard'));
+    authElement('telegramAccountCard').hidden = false;
+    accounts.append(authElement('telegramAuthDrawer'));
+    authElement('accountsHeading').hidden = false;
+    authElement('closeTelegramDrawerBtn').hidden = false;
+    authElement('telegramAuthDrawer').hidden = true;
+    authElement('icloudAuthDrawer').hidden = true;
+    authElement('icPasswordInput').value = '';
+    authElement('tgPasswordInput').value = '';
+    clearTelegramKeyFields();
+    authElement('advancedTelegramKeys').append(authElement('tgKeysSection'));
+    renderSourceChooser();
+    if (focus) authElement('heroHeading').focus();
+  }
+
+  function showSetupStep(step, focus = true) {
+    state.step = step;
+    setupSaveFailed = false;
+    authElement('mainContent').hidden = false;
+    authElement('galleryView').hidden = true;
+    dom.header.hidden = true;
+    authElement('consumerHome').hidden = true;
+    authElement('onboardingView').hidden = false;
+    for (const item of ['Name', 'Photos', 'Telegram']) {
+      authElement(`setup${item}Step`).hidden = item !== step;
+    }
+    const stepIndex = ['Name', 'Photos', 'Telegram'].indexOf(step) + 1;
+    authElement('setupProgress').textContent = `Step ${stepIndex} of 3`;
+    setDrawerFeedback(authElement('setupFeedback'), '');
+    authElement('finishSetupBtn').hidden = true;
+    authElement('telegramAuthDrawer').hidden = true;
+    authElement('icloudAuthDrawer').hidden = true;
+    authElement('icPasswordInput').value = '';
+    authElement('tgPasswordInput').value = '';
+    clearTelegramKeyFields();
+
+    if (step === 'Name') {
+      const input = authElement('setupNameInput');
+      input.value = state.profile.display_name || '';
+      if (focus) input.focus();
+    } else if (step === 'Photos') {
+      const accounts = authElement('accountPanel');
+      authElement('setupPhotosAccounts').append(accounts);
+      authElement('accountsHeading').hidden = true;
+      authElement('telegramAccountCard').hidden = true;
+      if (focus) authElement('setupPhotosHeading').focus();
+    } else {
+      authElement('setupTelegramAccount').append(authElement('telegramAuthDrawer'));
+      authElement('closeTelegramDrawerBtn').hidden = true;
+      if (focus) authElement('setupTelegramHeading').focus();
+      if (!state.sourcesInfo.telegram_connected) openTelegram();
+    }
+    renderSourceChooser();
+  }
+
+  function resumeSetup(focus = true) {
+    showSetupStep(!state.profile.display_name ? 'Name'
+      : hasPhotoSource(state.sourcesInfo) ? 'Telegram' : 'Photos', focus);
+  }
+
+  async function finishSetup() {
+    if (completingSetup || !state.accountsOnline || !state.profile.display_name) return;
+    completingSetup = true;
+    setupSaveFailed = false;
+    authElement('finishSetupBtn').hidden = true;
+    try {
+      if (!state.profile.onboarding_completed) {
+        const result = await apiJson(DAYVAULT_CONFIG.endpoints.settings, 'PATCH', { onboarding_completed: true });
+        state.profile = result.settings;
+        await fetchSourcesStatus();
+      }
+      if (state.step === 'Telegram') {
+        showHome();
+        showToast({ title: `All set, ${state.profile.display_name}!`, variant: 'success' });
+      }
+    } catch (error) {
+      if (state.step === 'Telegram') {
+        setupSaveFailed = true;
+        setDrawerFeedback(authElement('setupFeedback'), error.message, 'error');
+        authElement('finishSetupBtn').hidden = false;
+      }
+    } finally {
+      completingSetup = false;
+    }
+  }
+
+  async function runSyncControl(path) {
+    if (state.syncActionPending) return;
+    state.syncActionPending = true;
+    renderHome();
+    try {
+      await apiJson(path, 'POST');
+    } catch (error) {
+      showToast({ title: 'Could not update backup', message: error.message, variant: 'error' });
+    } finally {
+      await refreshStatus();
+      state.syncActionPending = false;
+      renderHome();
+    }
+  }
+
+  function bindConsumerControls() {
+    const endpoints = DAYVAULT_CONFIG.endpoints;
+    authElement('retryStartupBtn').addEventListener('click', hydrateInitialDashboard);
+    authElement('setupNameForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const input = authElement('setupNameInput');
+      const display_name = input.value.trim();
+      if (!display_name) {
+        setDrawerFeedback(authElement('setupFeedback'), 'Enter a name to continue.', 'error');
+        input.focus();
+        return;
+      }
+      const save = authElement('saveSetupNameBtn');
+      save.disabled = true;
+      try {
+        const data = await apiJson(endpoints.settings, 'PATCH', { display_name });
+        state.profile = data.settings;
+        showSetupStep('Photos');
+      } catch (error) {
+        setDrawerFeedback(authElement('setupFeedback'), error.message, 'error');
+      } finally {
+        save.disabled = false;
+      }
+    });
+
+    authElement('setupToTelegramBtn').addEventListener('click', () => showSetupStep('Telegram'));
+    authElement('setupBackBtn').addEventListener('click', () => showSetupStep('Photos'));
+    authElement('finishSetupBtn').addEventListener('click', finishSetup);
+    document.querySelectorAll('[data-skip-setup]').forEach((button) => button.addEventListener('click', () => showHome()));
+    authElement('resumeSetupBtn').addEventListener('click', () => resumeSetup());
+    authElement('rerunSetupBtn').addEventListener('click', () => {
+      state.settingsReturnFocus = state.profile.display_name ? authElement('setupPhotosHeading') : authElement('setupNameInput');
+      closeSettingsModal();
+      showSetupStep(state.profile.display_name ? 'Photos' : 'Name');
+    });
+    authElement('reconnectBtn').addEventListener('click', () => {
+      const provider = providers[missingAccounts(state.sourcesInfo)[0]];
+      if (!provider) return;
+      const button = authElement(provider.button);
+      button.focus();
+      button.click();
+    });
+
+    dom.syncNowBtn.addEventListener('click', () => {
+      const path = state.systemState === 'running' ? endpoints.syncPause
+        : state.systemState === 'paused' ? endpoints.syncResume : endpoints.syncStart;
+      runSyncControl(path);
+    });
+    dom.cancelSyncBtn.addEventListener('click', () => runSyncControl(endpoints.syncCancel));
+    authElement('homeAutoSwitch').addEventListener('click', async (event) => {
+      const enabled = event.currentTarget.getAttribute('aria-checked') === 'true';
+      state.autoActionPending = true;
+      renderHome();
+      try {
+        const updated = !enabled && state.profile.schedule === 'disabled'
+          ? await apiJson(endpoints.settings, 'PATCH', { auto_sync_enabled: true, schedule: 'hourly' })
+          : await apiJson(endpoints.autoSync, 'POST', { mode: enabled ? 'disabled' : 'enabled' });
+        state.profile = updated.settings;
+      } catch (error) {
+        showToast({ title: 'Could not update Auto-Backup', message: error.message, variant: 'error' });
+      } finally {
+        state.autoActionPending = false;
+        renderHome();
+      }
+    });
+
+    const diagnosticActions = [
+      ['testNotificationBtn', '/api/notifications/test', 'Test notification sent'],
+      ['cleanupStagingBtn', '/api/staging/cleanup', 'Temporary files cleaned'],
+    ];
+    for (const [id, path, title] of diagnosticActions) {
+      const button = authElement(id);
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          await apiJson(path, 'POST');
+          showToast({ title, variant: 'success' });
+          refreshStatus();
+        } catch (error) {
+          showToast({ title: 'Could not complete the action', message: error.message, variant: 'error' });
+        } finally {
+          button.disabled = false;
+        }
+      });
+    }
+    authElement('systemDetails').addEventListener('toggle', (event) => {
+      if (event.target.open) refreshDiagnostics();
+    });
+    window.addEventListener('focus', () => {
+      if (!state.profile) return;
+      fetchSourcesStatus({ syncAuthState: true });
+      refreshStatus();
+    });
   }
 
   function bindEventListeners() {
@@ -1712,85 +1692,7 @@
       );
     }
 
-    // Primary Sync Now Action
-    dom.syncNowBtn.addEventListener('click', async () => {
-      dom.sessionCompleteCard.hidden = true;
-      const current = state.systemState;
-      const endpoint =
-        current === 'paused'
-          ? DAYVAULT_CONFIG.endpoints.syncResume
-          : current === 'syncing'
-          ? DAYVAULT_CONFIG.endpoints.syncPause
-          : DAYVAULT_CONFIG.endpoints.syncStart;
-
-      if (current === 'idle' || current === 'completed') {
-        applySystemState('initiating');
-      }
-
-      try {
-        const res = await fetch(endpoint, { method: 'POST' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        applySystemState(data.state || (current === 'syncing' ? 'paused' : 'syncing'), data);
-        showToast({
-          title: current === 'syncing' ? 'Backup Paused' : 'Backup Session Started',
-          message: data.message || 'Streaming iCloud assets through SHA-256 verification.',
-          variant: 'info',
-        });
-      } catch (err) {
-        applySystemState('idle');
-        showToast({
-          title: 'Could not start synchronization',
-          message: 'Verify that the DayVault backend service is reachable.',
-          variant: 'error',
-        });
-      }
-    });
-
-    // Safe Cancel Action
-    dom.cancelSyncBtn.addEventListener('click', async () => {
-      applySystemState('cancelling');
-      try {
-        const res = await fetch(DAYVAULT_CONFIG.endpoints.syncCancel, { method: 'POST' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        applySystemState(data.state || 'idle', data);
-        showToast({
-          title: 'Backup Session Cancelled',
-          message: 'Safe operation completed and transient staging purged.',
-          variant: 'warning',
-        });
-      } catch {
-        applySystemState('idle');
-      }
-    });
-
-    // Auto-Sync Segmented Control
-    dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option').forEach((btn, idx) => {
-      btn.addEventListener('click', async () => {
-        const mode = btn.dataset.autosyncMode;
-        dom.autoSyncSegmented.style.setProperty('--active-index', String(idx));
-        dom.autoSyncSegmented.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
-          b.classList.toggle('is-active', i === idx);
-          b.setAttribute('aria-checked', String(i === idx));
-        });
-
-        try {
-          await fetch(DAYVAULT_CONFIG.endpoints.autoSync, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode }),
-          });
-          showToast({
-            title: `Auto-Sync ${mode.charAt(0).toUpperCase() + mode.slice(1)}`,
-            variant: 'info',
-            duration: 2400,
-          });
-        } catch {
-          // Handled silently if backend is offline
-        }
-      });
-    });
+    bindConsumerControls();
 
     // Activity Feed Controls
     dom.toggleAutoScrollBtn.addEventListener('click', () => {
@@ -1833,32 +1735,7 @@
       dom.ledgerSearchInput.focus();
     });
 
-    dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((btn, idx) => {
-      btn.addEventListener('click', () => {
-        dom.ledgerFilterGroup.style.setProperty('--active-index', String(idx));
-        dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
-          b.classList.toggle('is-active', i === idx);
-          b.setAttribute('aria-selected', String(i === idx));
-        });
-        state.ledger.filter = btn.dataset.filter;
-        state.ledger.page = 1;
-        fetchLedger();
-      });
-    });
-
-    dom.ledgerResetFiltersBtn.addEventListener('click', () => {
-      dom.ledgerSearchInput.value = '';
-      dom.ledgerSearchClearBtn.hidden = true;
-      state.ledger.query = '';
-      state.ledger.filter = 'all';
-      state.ledger.page = 1;
-      dom.ledgerFilterGroup.style.setProperty('--active-index', '0');
-      dom.ledgerFilterGroup.querySelectorAll('.segmented-pill__option').forEach((b, i) => {
-        b.classList.toggle('is-active', i === 0);
-        b.setAttribute('aria-selected', String(i === 0));
-      });
-      fetchLedger();
-    });
+    dom.ledgerResetFiltersBtn.addEventListener('click', () => dom.ledgerSearchClearBtn.click());
 
     dom.ledgerPrevBtn.addEventListener('click', () => {
       if (state.ledger.page > 1) {
@@ -1902,6 +1779,7 @@
           const active = b === tabBtn;
           b.classList.toggle('is-active', active);
           b.setAttribute('aria-selected', String(active));
+          b.tabIndex = active ? 0 : -1;
         });
 
         let activePane = null;
@@ -1915,46 +1793,70 @@
         dom.settingsActiveTabTitle.textContent = tabBtn.lastElementChild.textContent.trim();
         window.DayVaultMotion?.navigation?.revealPane(activePane, direction);
       });
+      tabBtn.addEventListener('keydown', (event) => {
+        const tabs = [...document.querySelectorAll('.settings-nav__item')];
+        const target = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1) : null;
+        if (!target) return;
+        event.preventDefault();
+        target.click();
+        target.focus();
+      });
     });
 
-    dom.settingsForm.querySelectorAll('.os-switch').forEach((switchBtn) => {
+    dom.settingsForm.querySelectorAll('.os-switch[data-setting-key]').forEach((switchBtn) => {
       switchBtn.addEventListener('click', () => {
         const current = switchBtn.getAttribute('aria-checked') === 'true';
         switchBtn.setAttribute('aria-checked', String(!current));
+        if (!current && switchBtn.id === 'setting-auto_sync_enabled' && authElement('setting-schedule').value === 'disabled') {
+          authElement('setting-schedule').value = 'hourly';
+        }
         checkSettingsDirty();
       });
     });
 
-    dom.settingsForm.addEventListener('input', checkSettingsDirty);
+    dom.settingsForm.addEventListener('input', (event) => {
+      if (!event.target.matches('[data-setting-key]')) return;
+      if (event.target.id === 'setting-schedule' && event.target.value === 'disabled') {
+        authElement('setting-auto_sync_enabled').setAttribute('aria-checked', 'false');
+      }
+      checkSettingsDirty();
+    });
 
     dom.discardSettingsBtn.addEventListener('click', () => {
       populateSettingsControls(state.settings.original);
       markSettingsClean('Changes reverted');
     });
 
-    dom.settingsForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
+    dom.settingsForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (dom.saveSettingsBtn.disabled) return;
+      const invalid = [...dom.settingsForm.elements].find((control) => control.willValidate && !control.validity.valid);
+      if (invalid) {
+        const pane = invalid.closest('[data-pane]');
+        if (pane?.hidden) authElement(`settingsTab-${pane.dataset.pane}`).click();
+        invalid.reportValidity();
+        return;
+      }
+      const patch = settingsPatch();
+      if (!Object.keys(patch).length) return;
+      if (patch.auto_sync_enabled === true && !backupReady(state.sourcesInfo, patch.media_source)) {
+        dom.settingsDirtyStatus.textContent = 'Connect your backup accounts before turning on Auto-Backup.';
+        return;
+      }
+
       dom.saveSettingsBtn.disabled = true;
       dom.saveSettingsBtnLabel.textContent = 'Saving…';
-
       try {
-        const payload = collectSettingsDraft();
-        const res = await fetch(DAYVAULT_CONFIG.endpoints.settings, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        state.settings.original = { ...payload };
+        const result = await apiJson(DAYVAULT_CONFIG.endpoints.settings, 'PATCH', patch);
+        state.profile = result.settings;
+        populateSettingsControls(result.settings, result.options);
+        state.settings.original = collectSettingsDraft();
         markSettingsClean('Preferences saved');
-        showToast({ title: 'Settings saved', variant: 'success', duration: 2600 });
-      } catch {
+        await fetchSourcesStatus();
+        renderSourceChooser();
+      } catch (error) {
         dom.saveSettingsBtn.disabled = false;
-        showToast({
-          title: 'Failed to save preferences',
-          message: 'Backend did not confirm settings update.',
-          variant: 'error',
-        });
+        dom.settingsDirtyStatus.textContent = error.message;
       } finally {
         dom.saveSettingsBtnLabel.textContent = 'Save Preferences';
       }
@@ -1964,7 +1866,8 @@
     document.addEventListener('keydown', (e) => {
       const galleryView = document.getElementById('galleryView');
       const galleryOpen = galleryView && !galleryView.hidden;
-      if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && !galleryOpen) {
+      if (e.key === '/' && !document.activeElement.matches('input, textarea, select, [contenteditable]') &&
+          !galleryOpen && !authElement('consumerHome').hidden && dom.settingsModal.hidden && dom.recordDrawer.hidden) {
         e.preventDefault();
         dom.ledgerSearchInput.focus();
       } else if (e.key === 'Escape') {
@@ -1983,81 +1886,7 @@
       }
     });
 
-    // Clickable Photo Source Chooser
-    document.querySelectorAll('.source-option-card').forEach((card) => {
-      card.addEventListener('click', async () => {
-        const choice = card.dataset.sourceChoice;
-        if (!choice) return;
-        const wantsGphotos = choice === 'gphotos' || choice === 'both';
-        try {
-          showToast({
-            title:
-              choice === 'gphotos'
-                ? 'Google Photos selected — opening sign-in…'
-                : choice === 'both'
-                ? 'Both sources selected — opening Google Photos sign-in…'
-                : 'Apple iCloud Photos selected',
-            message: wantsGphotos
-              ? 'Complete Google login in the local browser window; DayVault saves your session locally.'
-              : '',
-            variant: 'success',
-            duration: wantsGphotos ? 6000 : 2400,
-          });
-          // Start authorization before saving the source selection so any
-          // scheduler wake triggered by the settings update waits for sign-in
-          // instead of opening the browser profile first.
-          if (wantsGphotos) {
-            await startGphotosAuthorization();
-          }
-          const res = await fetch(DAYVAULT_CONFIG.endpoints.settings, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ media_source: choice }),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          await fetchSourcesStatus({ syncAuthState: true });
-        } catch {
-          showToast({ title: 'Could not update photo source', variant: 'error' });
-        }
-      });
-    });
-
-    const toggleStepsBtn = document.getElementById('toggleSourceStepsBtn');
-    const stepsBox = document.getElementById('sourceStepsBox');
-    if (toggleStepsBtn && stepsBox) {
-      toggleStepsBtn.addEventListener('click', () => {
-        const nextHidden = !stepsBox.hidden;
-        stepsBox.hidden = nextHidden;
-        toggleStepsBtn.setAttribute('aria-expanded', String(!nextHidden));
-        toggleStepsBtn.textContent = nextHidden ? 'Show Steps' : 'Hide Steps';
-      });
-    }
-
-    const connectGphotosBtn = document.getElementById('connectGphotosBtn');
-    if (connectGphotosBtn) {
-      connectGphotosBtn.addEventListener('click', () => {
-        startGphotosAuthorization();
-      });
-    }
-
-    const activateAutoSyncBtn = document.getElementById('activateSourceAutoSyncBtn');
-    if (activateAutoSyncBtn) {
-      activateAutoSyncBtn.addEventListener('click', async () => {
-        try {
-          const res = await fetch(DAYVAULT_CONFIG.endpoints.autoSync, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode: 'enabled' }),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const enabledBtn = dom.autoSyncSegmented?.querySelector('[data-autosync-mode="enabled"]');
-          if (enabledBtn) enabledBtn.click();
-          showToast({ title: 'Auto-Sync activated', variant: 'success', duration: 2400 });
-        } catch {
-          showToast({ title: 'Could not activate Auto-Sync', variant: 'error' });
-        }
-      });
-    }
+    authElement('connectGphotosBtn').addEventListener('click', startGphotosAuthorization);
 
     bindOnboardingAuthControls();
   }
@@ -2079,7 +1908,6 @@
     revision: 0,
   };
   let telegramMode = null;
-  let editTelegramKeys = false;
 
   function authElement(id) {
     return document.getElementById(id);
@@ -2089,6 +1917,10 @@
     if (el.textContent !== message) el.textContent = message;
     el.hidden = !message;
     el.dataset.variant = variant;
+  }
+
+  function clearTelegramKeyFields() {
+    for (const id of ['tgApiIdInput', 'tgApiHashInput', 'tgKeysPasteInput']) authElement(id).value = '';
   }
 
   async function apiJson(url, method = 'GET', payload = null) {
@@ -2104,7 +1936,7 @@
     } catch {
       // Ignore non-JSON bodies.
     }
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok || data.ok === false) throw new Error(data.error || `Request failed (${res.status})`);
     return data;
   }
 
@@ -2124,12 +1956,11 @@
     const needsPassword = active && st === 'needs_password';
 
     authElement('tgLoginSection').hidden = !snap.has_keys || completed;
-    authElement('tgKeysSection').hidden = snap.has_keys ? !editTelegramKeys : snap.has_keys === undefined;
-    const editBtn = authElement('editTgKeysBtn');
-    editBtn.hidden = !snap.has_keys;
-    editBtn.disabled = Boolean(telegramAuth.busy);
-    editBtn.setAttribute('aria-expanded', String(editTelegramKeys));
-    authElement('saveTgKeysBtn').disabled = Boolean(telegramAuth.busy);
+    const keysTarget = snap.has_keys === false && !drawer.hidden && dom.settingsModal.hidden
+      ? authElement('tgRequiredKeys') : authElement('advancedTelegramKeys');
+    const keys = authElement('tgKeysSection');
+    if (keys.parentElement !== keysTarget) keysTarget.append(keys);
+    authElement('saveTgKeysBtn').disabled = Boolean(state.sourcesInfo.demo || telegramAuth.busy);
 
     for (const [id, selected] of [['startTgQrBtn', !phone], ['showTgPhoneBtn', phone]]) {
       const button = authElement(id);
@@ -2311,16 +2142,17 @@
       authElement(connectId).focus();
     };
 
-    authElement('connectTelegramBtn').addEventListener('click', async () => {
+    openTelegram = async () => {
       icDrawer.hidden = true;
-      tgDrawer.hidden = !tgDrawer.hidden;
-      if (tgDrawer.hidden) return;
+      tgDrawer.hidden = false;
       telegramMode = null;
-      editTelegramKeys = false;
+      const retry = authElement('retryTelegramStatusBtn');
+      retry.hidden = true;
       const snap = await refreshAuthState(telegramAuth);
       if (tgDrawer.hidden || telegramAuth.busy) return;
       if (!snap) {
-        setDrawerFeedback(authElement(telegramAuth.feedback), 'Could not load Telegram sign-in. Close this panel and try again.', 'error');
+        setDrawerFeedback(authElement(telegramAuth.feedback), 'Could not load Telegram sign-in.', 'error');
+        retry.hidden = false;
       } else if (snap.has_keys && ['idle', 'failed', 'completed'].includes(snap.state)) {
         telegramMode = 'qr';
         await startQr();
@@ -2329,9 +2161,16 @@
       } else if (snap.state === 'needs_password') {
         authElement('tgPasswordInput').focus();
       }
+    };
+    authElement('retryTelegramStatusBtn').addEventListener('click', openTelegram);
+    authElement('connectTelegramBtn').addEventListener('click', () => {
+      if (tgDrawer.hidden) openTelegram();
+      else authElement('closeTelegramDrawerBtn').click();
     });
     authElement('closeTelegramDrawerBtn').addEventListener('click', () => {
       closeDrawer(tgDrawer, 'connectTelegramBtn');
+      clearTelegramKeyFields();
+      authElement('advancedTelegramKeys').append(authElement('tgKeysSection'));
     });
     authElement('startTgQrBtn').addEventListener('click', () => {
       const snap = telegramAuth.snapshot;
@@ -2356,11 +2195,6 @@
       }
       if (!tgDrawer.hidden) authElement('tgPhoneInput').focus();
     });
-    authElement('editTgKeysBtn').addEventListener('click', () => {
-      editTelegramKeys = !editTelegramKeys;
-      telegramAuth.render(telegramAuth.snapshot, telegramAuth.snapshot);
-      if (editTelegramKeys) authElement('tgKeysPasteInput').focus();
-    });
     authElement('tgKeysPasteInput').addEventListener('input', (event) => {
       const text = event.target.value;
       const hash = text.match(/\b([a-fA-F0-9]{32})\b/);
@@ -2374,11 +2208,18 @@
         api_hash: value('tgApiHashInput'),
         raw_text: value('tgKeysPasteInput'),
       }), 'Saving API keys to macOS Keychain…');
-      if (!snap) return;
-      for (const id of ['tgApiIdInput', 'tgApiHashInput', 'tgKeysPasteInput']) authElement(id).value = '';
-      editTelegramKeys = false;
-      telegramMode = 'qr';
-      await startQr();
+      const inSettings = !dom.settingsModal.hidden;
+      if (inSettings) {
+        setDrawerFeedback(authElement('tgKeysFeedback'),
+          snap?.error || (snap ? 'Telegram API keys saved.' : authElement('tgAuthFeedback').textContent),
+          !snap || snap.error ? 'error' : 'success');
+      }
+      if (!snap || snap.error) return;
+      clearTelegramKeyFields();
+      if (!inSettings && !tgDrawer.hidden) {
+        telegramMode = 'qr';
+        await startQr();
+      }
     });
     bindAuthForm('tgPhoneForm', telegramAuth, endpoints.tgPhone, () => ({
       phone: value('tgPhoneInput'), send_ping: true,
@@ -2434,7 +2275,7 @@
     const daemonBtn = document.getElementById('toggleDaemonBtn');
     if (daemonBtn) {
       daemonBtn.addEventListener('click', async () => {
-        const isActive = daemonBtn.dataset.daemonActive === 'true';
+        const isActive = daemonBtn.getAttribute('aria-checked') === 'true';
         daemonBtn.disabled = true;
         try {
           const url = isActive
@@ -2445,8 +2286,8 @@
           showToast({
             title: isActive ? 'Background startup removed' : 'Background startup enabled',
             message: isActive
-              ? 'DayVault will no longer launch automatically at login.'
-              : 'DayVault LaunchAgent installed and running at login.',
+              ? 'Automatic startup is off.'
+              : 'DayVault will open automatically at login.',
             variant: 'success',
           });
         } catch (err) {

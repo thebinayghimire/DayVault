@@ -12,7 +12,7 @@
   const root = document.documentElement;
   const openOverlays = new Set();
   const handles = new WeakMap();
-  const backgroundTargets = ['appHeader', 'mainContent', 'systemBannerSlot']
+  const backgroundTargets = ['appHeader', 'mainContent', 'galleryView', 'systemBannerSlot', 'skipContentLink']
     .map((id) => document.getElementById(id))
     .filter(Boolean);
 

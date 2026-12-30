@@ -476,6 +476,7 @@ def auth_browser(auth_web_server):
 
 def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatch):
     page, expect, url, app = auth_browser
+    app.settings.update({"display_name": "Alex", "onboarding_completed": True})
     monkeypatch.setattr("dayvault.web_auth.QR_STEP_SECONDS", 2)
     monkeypatch.setattr("dayvault.web_auth.telegram_readiness", lambda: {"has_keys": True})
     monkeypatch.setattr("dayvault.web_auth.TelegramWebAuthManager._resolve_api_keys", lambda self: (12345, "fake"))
@@ -511,9 +512,6 @@ def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatc
     expect(page.locator("#tgQrImg")).not_to_have_attribute("src", first_qr)
     assert requests.count(f"{url}/api/auth/telegram/qr") == 1
     expect(page.locator("#tgKeysSection")).to_be_hidden()
-    page.locator("#editTgKeysBtn").click()
-    expect(page.locator("#tgKeysSection")).to_be_visible()
-    page.locator("#editTgKeysBtn").click()
 
     page.locator("#showTgPhoneBtn").click()
     expect(page.locator("#tgQrBox")).to_be_hidden()
@@ -543,6 +541,7 @@ def test_browser_icloud_recovers_from_bad_credentials_and_throttling(auth_browse
     from types import SimpleNamespace
 
     page, expect, url, app = auth_browser
+    app.settings.update({"display_name": "Alex", "onboarding_completed": True})
     now = time.time()
     monkeypatch.setattr("dayvault.web_auth.time", SimpleNamespace(time=lambda: now))
     provider = MagicMock()
@@ -592,6 +591,7 @@ def test_browser_icloud_recovers_from_bad_credentials_and_throttling(auth_browse
 
 def test_browser_icloud_legacy_verification_preserves_device_choice(auth_browser, monkeypatch):
     page, expect, url, app = auth_browser
+    app.settings.update({"display_name": "Alex", "onboarding_completed": True})
     provider = MagicMock()
     provider.begin_auth.return_value = {
         "state": "needs_2sa",
@@ -626,7 +626,9 @@ def test_browser_google_sign_in_feedback_and_retry(auth_browser, monkeypatch, us
     from dayvault.sources.gphotos_source import GooglePhotosAuthError
 
     page, expect, url, app = auth_browser
-    app.settings.update({"media_source": "gphotos"})
+    app.settings.update({"display_name": "Alex"})
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr(app.coordinator, "snapshot", lambda: {"state": "idle", "engine": {}})
     finish = threading.Event()
     retry = threading.Event()
     connected = threading.Event()
@@ -655,6 +657,7 @@ def test_browser_google_sign_in_feedback_and_retry(auth_browser, monkeypatch, us
 
     page.clock.install()
     page.goto(url)
+    expect(page.locator("#setupPhotosHeading")).to_be_visible()
     button = page.locator("#connectGphotosBtn")
     button.click()
     try:
@@ -675,9 +678,275 @@ def test_browser_google_sign_in_feedback_and_retry(auth_browser, monkeypatch, us
         expect(button).to_be_disabled()
         retry.set()
         expect(button).to_have_text("Reconnect Google Photos")
-        expect(page.locator("#sourceStepsList")).to_contain_text("Google Photos: Connected.")
+        expect(page.locator("#gphotosAccountStatus")).to_have_text("Connected")
         expect(page.locator("#gphotosAuthStatus")).to_be_hidden()
+        expect(page.locator("#setupToTelegramBtn")).to_be_enabled()
+        assert app.settings.get()["media_source"] == "gphotos"
         assert calls == [True, True]
     finally:
         finish.set()
         retry.set()
+
+
+def test_browser_setup_resumes_and_requires_explicit_auto_backup(auth_browser, monkeypatch):
+    page, expect, url, app = auth_browser
+    monkeypatch.setattr("dayvault.web_auth.telegram_readiness", lambda: {"has_keys": True})
+    monkeypatch.setattr("dayvault.web_auth.TelegramWebAuthManager._resolve_api_keys", lambda self: (12345, "fake"))
+    monkeypatch.setattr("dayvault.web_auth.enforce_session_permissions", lambda: None)
+    monkeypatch.setattr("dayvault.web_auth.audit_session_permissions", lambda: None)
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", MagicMock())
+
+    provider = MagicMock()
+    provider.begin_auth.return_value = {"state": "needs_2fa"}
+    monkeypatch.setattr("dayvault.web_auth.ICloudPhotosManager", lambda **kwargs: provider)
+
+    scanned = threading.Event()
+    qr = _FakeQRLogin()
+
+    async def wait_for_scan(timeout):
+        if not await asyncio.to_thread(scanned.wait, timeout):
+            raise asyncio.TimeoutError
+
+    qr.wait = wait_for_scan
+    telegram_client = _FakeDayVaultClient()
+    telegram_client.client.qr_login = AsyncMock(return_value=qr)
+    monkeypatch.setattr("dayvault.web_auth.DayVaultTelegramClient", lambda **kwargs: telegram_client)
+
+    def snapshot():
+        return {
+            "state": "idle",
+            "engine": {
+                "icloud_authenticated": app.icloud_auth.snapshot()["state"] == "completed",
+                "telegram_connected": app.telegram_auth.snapshot()["state"] == "completed",
+                "telegram_account": app.telegram_auth.snapshot()["account"],
+            },
+        }
+
+    monkeypatch.setattr(app.coordinator, "snapshot", snapshot)
+    requests = []
+    page.on("request", lambda request: requests.append((request.method, request.url)))
+
+    page.goto(url)
+    expect(page.get_by_role("heading", name="Welcome to DayVault")).to_be_visible()
+    expect(page.locator("#appHeader")).to_be_hidden()
+    page.locator("#setupNameInput").fill(" <Alex> ")
+    page.locator("#setupNameInput").press("Enter")
+    expect(page.locator("#setupPhotosHeading")).to_have_text("Hi <Alex>, where are your photos?")
+    page.reload()
+    expect(page.locator("#setupPhotosHeading")).to_be_visible()
+    expect(page.locator("#setupToTelegramBtn")).to_be_disabled()
+    page.get_by_role("button", name="Skip for now").click()
+    expect(page.locator("#syncNowBtn")).to_be_disabled()
+    expect(page.locator("#resumeSetupBtn")).to_be_visible()
+    assert not app.settings.get()["onboarding_completed"]
+    page.locator("#resumeSetupBtn").click()
+    page.locator("#connectIcloudBtn").click()
+    page.locator("#icAppleIdInput").fill("user@example.com")
+    page.locator("#icPasswordInput").fill("test-password")
+    page.locator("#icPasswordInput").press("Enter")
+    page.locator("#ic2faInput").fill("123 456")
+    expect(page.locator("#icloudAccountStatus")).to_have_text("Connected")
+    provider.submit_2fa_code.assert_called_once_with("123456")
+    try:
+        page.locator("#setupToTelegramBtn").click()
+        expect(page.locator("#tgQrImg")).to_be_visible()
+        page.reload()
+        expect(page.get_by_role("heading", name="Connect your Telegram")).to_be_visible()
+        expect(page.locator("#tgQrImg")).to_be_visible()
+        assert requests.count(("POST", f"{url}/api/auth/telegram/qr")) == 1
+        scanned.set()
+        expect(page.locator("#heroHeading")).to_have_text("Ready to back up your photos")
+        expect(page.locator("#homeGreeting")).to_have_text("Hi, <Alex>")
+        expect(page.locator("#telegramAccountStatus")).to_have_text("Connected · @alice_tg")
+        expect(page.locator("#homeAutoSwitch")).to_have_attribute("aria-checked", "false")
+        assert app.settings.get()["onboarding_completed"]
+        assert not app.settings.get()["auto_sync_enabled"]
+        assert app.settings.get()["media_source"] == "icloud"
+        assert requests.count(("PATCH", f"{url}/api/settings")) == 2
+
+        page.reload()
+        expect(page.locator("#heroHeading")).to_be_visible()
+        expect(page.locator("#onboardingView")).to_be_hidden()
+        page.locator("#homeAutoSwitch").press("Space")
+        expect(page.locator("#homeAutoSwitch")).to_have_attribute("aria-checked", "true")
+        assert app.settings.get()["auto_sync_enabled"]
+    finally:
+        scanned.set()
+
+
+def test_browser_home_backup_settings_gallery_and_keyboard(auth_browser, monkeypatch, tmp_path):
+    from PIL import Image
+
+    page, expect, url, app = auth_browser
+    page.emulate_media(reduced_motion="reduce")
+    app.settings.update({
+        "display_name": "Taylor", "onboarding_completed": True, "media_source": "icloud",
+        "auto_sync_enabled": True, "automation_paused": True, "schedule": "daily_02",
+    })
+    asset = tmp_path / "Trip.jpg"
+    Image.new("RGB", (24, 16), "purple").save(asset)
+    app.tracker.record_upload(
+        uuid="browser-gallery-item",
+        original_filename=asset.name,
+        media_type="photo",
+        format="JPG",
+        source_sha256="a" * 64,
+        capture_date="2025-06-01T12:00:00+00:00",
+        original_filesize=asset.stat().st_size,
+        exported_path=str(asset),
+        telegram_message_id=71,
+        status="uploaded",
+    )
+    app.restore = MagicMock()
+    app.restore.snapshot.return_value = {"state": "idle"}
+    app.restore.start = AsyncMock(return_value={"state": "started"})
+    current = {
+        "state": "idle",
+        "engine": {"icloud_authenticated": True, "telegram_connected": True},
+    }
+
+    def change(state, **progress):
+        current.update(state=state, **progress)
+        app.events.publish("sync_state", {"state": state})
+        return True
+
+    async def start(**kwargs):
+        change("running", items_pending=4, items_processed=1, current_item={"filename": "Trip.jpg"})
+        return current.copy()
+
+    monkeypatch.setattr(app.coordinator, "snapshot", current.copy)
+    monkeypatch.setattr(app.coordinator, "request_start", start, raising=False)
+    monkeypatch.setattr(app.coordinator, "request_pause", lambda: change("paused"), raising=False)
+    monkeypatch.setattr(app.coordinator, "resume", lambda: change("running"), raising=False)
+    monkeypatch.setattr(app.coordinator, "request_cancel", lambda: change("cancelled"), raising=False)
+    page.goto(url)
+    expect(page.locator("html")).to_have_attribute("data-motion", "reduced")
+    expect(page.locator("#heroHeading")).to_have_text("Ready to back up your photos")
+    expect(page.locator("#homeBackupCount")).to_have_text("1")
+    page.get_by_role("button", name="Back Up Now").press("Enter")
+    expect(page.locator("#homeProgressCount")).to_have_text("1 of 4 items")
+    expect(page.locator("#homeProgressFile")).to_have_text("Trip.jpg")
+    page.get_by_role("button", name="Pause", exact=True).click()
+    expect(page.locator("#heroHeading")).to_have_text("Your backup is paused")
+    page.get_by_role("button", name="Resume", exact=True).click()
+    page.get_by_role("button", name="Stop", exact=True).click()
+    expect(page.get_by_role("button", name="Back Up Now")).to_be_enabled()
+
+    change("failed", last_status="failed")
+    expect(page.get_by_role("button", name="Try Again")).to_be_enabled()
+    page.get_by_role("button", name="Try Again").click()
+    change("completed", last_status="completed")
+    expect(page.locator("#heroHeading")).to_have_text("Your backup is up to date")
+
+    page.keyboard.press("/")
+    expect(page.locator("#ledgerSearchInput")).to_be_focused()
+    page.locator("#ledgerSearchInput").fill("missing")
+    expect(page.locator("#ledgerEmptyTitle")).to_have_text("No matching backups")
+    page.locator("#ledgerSearchInput").fill("Trip")
+    expect(page.get_by_role("button", name="Trip.jpg")).to_be_visible()
+
+    page.locator("#openSettingsBtn").press("Enter")
+    expect(page.locator("#closeSettingsBtn")).to_be_focused()
+    expect(page.locator("#setting-display_name")).to_have_value("Taylor")
+    expect(page.locator("#setting-schedule")).to_have_value("daily_02")
+    page.locator("#setting-display_name").fill("Taylor J")
+    page.locator("#settingsTab-general").press("ArrowDown")
+    expect(page.locator("#settingsTab-backup")).to_be_focused()
+    page.locator("#setting-upload_mode").select_option("document")
+    page.locator("#saveSettingsBtn").click()
+    expect(page.locator("#settingsDirtyStatus")).to_have_text("Preferences saved")
+    saved = app.settings.get()
+    assert saved["display_name"] == "Taylor J"
+    assert saved["upload_mode"] == "document"
+    assert saved["schedule"] == "daily_02"
+    assert saved["auto_sync_enabled"] and saved["automation_paused"]
+    assert saved["media_source"] == "icloud" and saved["media_source_chosen"]
+
+    page.locator("#settingsTab-backup").press("ArrowDown")
+    expect(page.get_by_text("Custom Telegram API keys", exact=True)).to_be_visible()
+    expect(page.locator("#connectionPill")).to_be_hidden()
+    page.get_by_text("Custom Telegram API keys", exact=True).click()
+    expect(page.locator("#tgApiIdInput")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#openSettingsBtn")).to_be_focused()
+
+    page.get_by_role("button", name="Gallery", exact=True).press("Enter")
+    expect(page.locator("#galleryView")).to_be_visible()
+    expect(page.locator("#consumerHome")).to_be_hidden()
+    cell = page.locator("#galleryTimeline button").first
+    cell.press("Enter")
+    expect(page.locator("#galleryLightbox")).to_be_visible()
+    page.locator("#galleryLbInfoBtn").click()
+    page.locator("#galleryInfoRestore").click()
+    expect(page.get_by_text("Restore started", exact=True)).to_be_visible()
+    app.restore.start.assert_awaited_once()
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Home", exact=True).press("Enter")
+    expect(page.locator("#heroHeading")).to_be_visible()
+
+    page.locator("#openSettingsBtn").click()
+    page.locator("#rerunSetupBtn").click()
+    expect(page.locator("#setupPhotosHeading")).to_have_text("Hi Taylor J, where are your photos?")
+    expect(page.locator("#icloudAccountStatus")).to_have_text("Connected")
+    assert app.settings.get()["onboarding_completed"]
+
+
+def test_browser_completed_user_with_expired_session_can_reconnect(auth_browser, monkeypatch):
+    page, expect, url, app = auth_browser
+    app.settings.update({"display_name": "Taylor", "onboarding_completed": True, "media_source": "icloud"})
+    monkeypatch.setattr(app.coordinator, "snapshot", lambda: {
+        "state": "failed",
+        "auth_required": "icloud",
+        "started_at": "2025-01-01T00:00:00+00:00",
+        "engine": {"icloud_authenticated": True, "telegram_connected": True},
+    })
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", MagicMock())
+    provider = MagicMock()
+    provider.begin_auth.return_value = {"state": "needs_2fa"}
+    monkeypatch.setattr("dayvault.web_auth.ICloudPhotosManager", lambda **kwargs: provider)
+    page.goto(url)
+    expect(page.locator("#onboardingView")).to_be_hidden()
+    expect(page.locator("#syncNowBtn")).to_be_disabled()
+    expect(page.locator("#icloudAccountStatus")).to_have_text("Not connected")
+    page.locator("#reconnectBtn").click()
+    page.locator("#icAppleIdInput").fill("user@example.com")
+    page.locator("#icPasswordInput").fill("test-password")
+    page.locator("#icPasswordInput").press("Enter")
+    page.locator("#ic2faInput").fill("123456")
+    expect(page.locator("#icloudAccountStatus")).to_have_text("Connected")
+    expect(page.get_by_role("button", name="Try Again")).to_be_enabled()
+    page.reload()
+    expect(page.get_by_role("button", name="Try Again")).to_be_enabled()
+    assert app.settings.get()["media_source"] == "icloud"
+
+
+@pytest.mark.parametrize(
+    ("icloud", "saved_settings", "expected_source"),
+    [
+        (False, {}, "gphotos"),
+        (True, {}, "both"),
+        (True, {"media_source": "icloud"}, "icloud"),
+        (True, {"auto_sync_enabled": True}, "icloud"),
+    ],
+)
+def test_setup_completion_uses_existing_sessions_without_changing_preferences(
+    auth_web_server, monkeypatch, icloud, saved_settings, expected_source,
+):
+    host, port, app = auth_web_server
+    app.settings.update({"display_name": "Alex", **saved_settings})
+    monkeypatch.setattr(app.coordinator, "snapshot", lambda: {
+        "state": "idle",
+        "engine": {
+            "icloud_authenticated": icloud,
+            "gphotos_authenticated": True,
+            "telegram_connected": True,
+        },
+    })
+    status, payload = _http_json(host, port, "PATCH", "/api/settings", {"onboarding_completed": True})
+
+    assert status == 200
+    assert payload["settings"]["onboarding_completed"]
+    assert payload["settings"]["media_source"] == expected_source
+    assert payload["settings"]["auto_sync_enabled"] == saved_settings.get("auto_sync_enabled", False)

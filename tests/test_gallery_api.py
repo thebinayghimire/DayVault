@@ -338,6 +338,12 @@ def test_demo_is_read_only_for_mutations(gallery_env):
         gallery_env["port"], "POST", "/api/settings", body={"max_retries": 1}
     )
     assert response.status == 403
+    response, payload, _, _ = request(
+        gallery_env["port"], "PATCH", "/api/settings", body={"display_name": "Demo"}
+    )
+    assert response.status == 403
+    assert gallery_env["app"].settings.get()["display_name"] == ""
+
 
 
 def test_security_headers_allow_only_local_media(gallery_env):

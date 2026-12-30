@@ -112,8 +112,9 @@
   // ---------------------------------------------------------------------
   function showGallery() {
     const shell = $('galleryView');
-    const dashboard = document.querySelector('main.app-main, main');
+    const dashboard = $('mainContent');
     shell.hidden = false;
+    $('skipContentLink').href = '#galleryView';
     if (dashboard) dashboard.setAttribute('hidden', '');
     document.querySelectorAll('[data-view-target]').forEach((btn) => {
       const active = btn.dataset.viewTarget === 'gallery';
@@ -125,8 +126,9 @@
 
   function showDashboard() {
     const shell = $('galleryView');
-    const dashboard = document.querySelector('main.app-main, main');
+    const dashboard = $('mainContent');
     shell.hidden = true;
+    $('skipContentLink').href = '#mainContent';
     if (dashboard) dashboard.removeAttribute('hidden');
     document.querySelectorAll('[data-view-target]').forEach((btn) => {
       const active = btn.dataset.viewTarget === 'dashboard';
@@ -322,7 +324,7 @@
       cloud.appendChild(tag);
     }
     if (!cloud.children.length) {
-      cloud.innerHTML = '<span class="gallery-place__count" style="width:100%">No tags indexed yet</span>';
+      cloud.innerHTML = '<span class="gallery-place__count gallery-place__count--empty">No tags indexed yet</span>';
     }
   }
 
@@ -838,7 +840,7 @@
       if (search.value.trim()) onSearchInput();
     });
     document.addEventListener('click', (event) => {
-      if (!event.target.closest('.gallery-search-wrap')) hideSuggestions();
+      if (!event.target?.closest?.('.gallery-search-wrap')) hideSuggestions();
     });
     $('gallerySearchClearBtn').addEventListener('click', () => {
       search.value = '';
@@ -847,7 +849,7 @@
     });
 
     $('galleryFilterGroup').addEventListener('click', (event) => {
-      const button = event.target.closest('[data-gallery-kind]');
+      const button = event.target?.closest?.('[data-gallery-kind]');
       if (!button) return;
       document.querySelectorAll('.gallery-filter').forEach((el) => {
         const active = el === button;
@@ -914,7 +916,8 @@
     // Restore toasts from lightbox setDetail
     window.addEventListener('message', () => {});
     document.addEventListener('keydown', (event) => {
-      if (event.key === '/' && document.activeElement.tagName !== 'INPUT' && !$('galleryView').hidden) {
+      if (event.key === '/' && !$('galleryView').hidden && $('settingsModal').hidden &&
+          $('galleryLightbox').hidden && !document.activeElement.matches('input, textarea, select, [contenteditable]')) {
         event.preventDefault();
         search.focus();
       }

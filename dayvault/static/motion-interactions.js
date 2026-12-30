@@ -85,7 +85,7 @@
       'pointerdown',
       (event) => {
         if (event.button !== 0) return;
-        const el = event.target.closest(PRESSABLE);
+        const el = event.target?.closest?.(PRESSABLE);
         if (!el) return;
         press(el, event);
       },
@@ -96,7 +96,7 @@
       document.addEventListener(
         name,
         (event) => {
-          const el = event.target.closest(PRESSABLE);
+          const el = event.target?.closest?.(PRESSABLE);
           if (el) release(el);
         },
         { passive: true }
@@ -105,13 +105,13 @@
 
     document.addEventListener('keydown', (event) => {
       if (event.key !== ' ' && event.key !== 'Enter') return;
-      const el = event.target.closest(PRESSABLE);
+      const el = event.target?.closest?.(PRESSABLE);
       if (el) press(el, null);
     });
 
     document.addEventListener('keyup', (event) => {
       if (event.key !== ' ' && event.key !== 'Enter') return;
-      const el = event.target.closest(PRESSABLE);
+      const el = event.target?.closest?.(PRESSABLE);
       if (el) release(el);
     });
   }
@@ -223,7 +223,7 @@
     document.addEventListener(
       'pointerdown',
       (event) => {
-        const option = event.target.closest('.segmented-pill__option');
+        const option = event.target?.closest?.('.segmented-pill__option');
         if (!option) return;
         const indicator = option.closest('.segmented-pill')?.querySelector('.segmented-pill__indicator');
         if (!indicator) return;
@@ -237,7 +237,7 @@
   function bindGroupKeyboard() {
     document.addEventListener('keydown', (event) => {
       if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-      const group = event.target.closest('[role="radiogroup"], [role="tablist"]');
+      const group = event.target?.closest?.('[role="radiogroup"], [role="tablist"]');
       if (!group) return;
 
       const options = Array.from(
