@@ -162,6 +162,48 @@ def test_gphotos_prepare_profile_reclaims_stale_singleton_lock(tmp_path):
         mgr.close()
 
 
+def test_gphotos_interactive_auth_closes_browser_after_confirming_library(tmp_path):
+    class Page:
+        url = "https://accounts.google.com/"
+
+        def goto(self, *_args, **_kwargs):
+            pass
+
+        def bring_to_front(self):
+            pass
+
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, delay):
+            waits.append(delay)
+            self.url = "https://photos.google.com/"
+
+        def evaluate(self, expression):
+            if "navigator.userAgent" in expression:
+                return "Test browser"
+            checks.append(expression)
+            return True
+
+    class Context:
+        pages = [Page()]
+
+        def close(self):
+            closed.append(True)
+
+    waits, checks, closed = [], [], []
+    mgr = GooglePhotosManager(session_dir=tmp_path / "gphotos", driver_factory=Context)
+    try:
+        assert mgr.authenticate(interactive=True)
+        assert mgr.is_authenticated
+        assert waits == [500, 500]
+        assert len(checks) == 2
+        assert closed == [True]
+        assert mgr._context is None
+    finally:
+        mgr.close()
+
+
 def test_gphotos_interactive_auth_fails_when_window_closed(tmp_path):
     class _ClosedPage:
         def is_closed(self):

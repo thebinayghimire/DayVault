@@ -1022,24 +1022,26 @@ class GooglePhotosManager:
                 page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)
                 deadline = time.monotonic() + max(30, int(timeout_seconds))
                 while time.monotonic() < deadline:
-                    pages = list(getattr(ctx, "pages", None) or [page])
-                    for open_page in pages:
-                        is_closed = getattr(open_page, "is_closed", None)
-                        if callable(is_closed) and is_closed():
-                            raise GooglePhotosAuthError(
-                                "Google Photos sign-in window was closed before completing."
-                            )
-                    if any(self._is_logged_in_page(p) for p in pages):
-                        # Wait briefly for library grid / cookies to settle
-                        page.wait_for_timeout(2000)
-                        self._capture_user_agent(page)
-                        pages = list(getattr(ctx, "pages", None) or [page])
-                        if any(self._is_logged_in_page(p) for p in pages):
-                            self._authenticated = True
-                            self._reset_http_session()
-                            self._harden_permissions()
-                            return True
-                    time.sleep(1.0)
+                    pages = [tab for tab in ctx.pages if not tab.is_closed()]
+                    if not pages:
+                        raise GooglePhotosAuthError(
+                            "Google Photos sign-in window was closed before completing."
+                        )
+                    signed_in_page = next((p for p in pages if self._is_logged_in_page(p)), None)
+                    # Keep Playwright processing page and context events while
+                    # the user signs in and while the library finishes loading.
+                    active_page = signed_in_page or pages[0]
+                    try:
+                        active_page.wait_for_timeout(500)
+                    except Exception:
+                        if active_page.is_closed():
+                            continue
+                        raise
+                    if signed_in_page is not None and self._is_logged_in_page(signed_in_page):
+                        self._capture_user_agent(signed_in_page)
+                        self._authenticated = True
+                        self._reset_http_session()
+                        return True
                 raise GooglePhotosAuthError("Timed out waiting for Google Photos sign-in.")
             except Exception:
                 self._authenticated = False

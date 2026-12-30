@@ -1348,24 +1348,8 @@
       fetchMetrics();
     }
 
-    if (payload.event_type === 'gphotos_auth_started') {
-      state.gphotosAuthInProgress = true;
-      ensureGphotosAuthPolling();
-      renderSourceChooser();
-    }
-
-    if (payload.event_type === 'gphotos_auth_completed') {
-      finishGphotosAuthorization(
-        true,
-        payload.message || 'Google Photos connected and ready for append-only sync.'
-      );
-    }
-
-    if (payload.event_type === 'gphotos_auth_failed') {
-      finishGphotosAuthorization(
-        false,
-        payload.message || 'Google Photos sign-in failed.'
-      );
+    if (['gphotos_auth_started', 'gphotos_auth_completed', 'gphotos_auth_failed'].includes(payload.event_type)) {
+      checkGphotosAuthorization();
     }
 
     if (
@@ -1376,7 +1360,7 @@
       payload.event_type === 'telegram_auth_completed' ||
       payload.event_type === 'telegram_auth_failed'
     ) {
-      refreshTelegramAuthState({ openIfNeeded: true });
+      refreshAuthState(telegramAuth);
       if (payload.event_type === 'telegram_auth_completed') {
         fetchSourcesStatus();
         showToast({
@@ -1395,7 +1379,7 @@
       payload.event_type === 'icloud_auth_completed' ||
       payload.event_type === 'icloud_auth_failed'
     ) {
-      refreshIcloudAuthState({ openIfNeeded: true });
+      refreshAuthState(icloudAuth);
       if (payload.event_type === 'icloud_auth_completed') {
         fetchSourcesStatus();
         showToast({
@@ -1466,129 +1450,126 @@
   }
 
   let gphotosAuthPollTimer = null;
+  let gphotosAuthStartTime = 0;
+  let gphotosAuthLaunching = false;
+  let gphotosAuthPollRequest = null;
+  let gphotosAuthError = '';
 
   function stopGphotosAuthPolling() {
-    if (gphotosAuthPollTimer) {
-      clearInterval(gphotosAuthPollTimer);
-      gphotosAuthPollTimer = null;
+    clearInterval(gphotosAuthPollTimer);
+    gphotosAuthPollTimer = null;
+  }
+
+  function observeGphotosAuthorization(info) {
+    if (gphotosAuthLaunching) return;
+    if (info.gphotos_auth_in_progress) {
+      if (state.gphotosAuthInProgress) return;
+      state.gphotosAuthInProgress = true;
+      gphotosAuthStartTime = Date.now();
+      gphotosAuthError = '';
+      ensureGphotosAuthPolling();
+      return;
     }
+
+    const completed = info.gphotos_auth_last_result === 'completed';
+    const failed = info.gphotos_auth_last_result === 'failed';
+    if (state.gphotosAuthInProgress) {
+      finishGphotosAuthorization(
+        completed || (!failed && Boolean(info.gphotos_authenticated)),
+        info.gphotos_auth_last_message || 'Google Photos sign-in did not complete.'
+      );
+    } else if (completed || failed) {
+      gphotosAuthError = failed ? info.gphotos_auth_last_message || 'Google Photos sign-in did not complete.' : '';
+    }
+  }
+
+  function checkGphotosAuthorization() {
+    if (gphotosAuthLaunching || gphotosAuthPollRequest) return;
+    gphotosAuthPollRequest = fetchSourcesStatus({ syncAuthState: true }).finally(() => {
+      gphotosAuthPollRequest = null;
+    });
   }
 
   function ensureGphotosAuthPolling() {
     if (gphotosAuthPollTimer) return;
-    gphotosAuthPollTimer = setInterval(async () => {
-      if (!state.gphotosAuthInProgress) {
-        stopGphotosAuthPolling();
+    gphotosAuthPollTimer = setInterval(() => {
+      if (Date.now() - gphotosAuthStartTime >= 360000) {
+        finishGphotosAuthorization(false, 'DayVault could not confirm sign-in. Check the Chrome window and try again.');
         return;
       }
-      const info = await fetchSourcesStatus();
-      if (!info) return;
-      if (!info.gphotos_auth_in_progress) {
-        const completed = info.gphotos_auth_last_result === 'completed';
-        const failed = info.gphotos_auth_last_result === 'failed';
-        const success = completed || (!failed && Boolean(info.gphotos_authenticated));
-        finishGphotosAuthorization(
-          success,
-          info.gphotos_auth_last_message ||
-            (success
-              ? 'Google Photos connected and ready for append-only sync.'
-              : info.gphotos_detail || 'Google Photos sign-in did not complete.')
-        );
-      }
-    }, 2500);
+      renderGphotosAuthStatus();
+      checkGphotosAuthorization();
+    }, 1500);
+  }
+
+  function renderGphotosAuthStatus() {
+    const busy = state.gphotosAuthInProgress;
+    const selected = ['gphotos', 'both'].includes(state.sourcesInfo?.media_source);
+    document.getElementById('gphotosAuthStatus').hidden = !busy && !(selected && gphotosAuthError);
+    document.getElementById('gphotosAuthSpinner').hidden = !busy;
+    document.getElementById('gphotosAuthHelp').hidden = !busy || Date.now() - gphotosAuthStartTime < 15000;
+    const message = busy
+      ? (gphotosAuthLaunching
+        ? 'Opening Chrome for Google Photos sign-in…'
+        : 'A Chrome window just opened. Sign in to your Google account there.')
+      : gphotosAuthError;
+    const label = document.getElementById('gphotosAuthMessage');
+    if (label.textContent !== message) label.textContent = message;
   }
 
   function finishGphotosAuthorization(success, message) {
-    const wasPending = state.gphotosAuthInProgress;
     state.gphotosAuthInProgress = false;
+    gphotosAuthError = success ? '' : message;
     stopGphotosAuthPolling();
-    fetchSourcesStatus();
+    renderSourceChooser();
     fetch(DAYVAULT_CONFIG.endpoints.health)
       .then((res) => (res.ok ? res.json() : null))
       .then((health) => {
         if (health) updateHealthUI(health);
       })
       .catch(() => {});
-    if (!wasPending) return;
     showToast({
       title: success ? 'Google Photos connected' : 'Google Photos sign-in failed',
-      message:
-        message ||
-        (success
-          ? 'Google Photos is ready for append-only sync.'
-          : 'Please try again from the Google Photos card.'),
+      message,
       variant: success ? 'success' : 'error',
       duration: success ? 4200 : 6000,
     });
   }
 
-  async function startGphotosAuthorization({ auto = false, quiet = false } = {}) {
-    if (state.gphotosAuthInProgress) {
-      if (!auto && !quiet) {
-        showToast({
-          title: 'Google Photos sign-in already open',
-          message: 'Complete Google login in the local browser window.',
-          variant: 'info',
-          duration: 4200,
-        });
-      }
-      return true;
-    }
-
+  async function startGphotosAuthorization() {
+    if (state.gphotosAuthInProgress) return;
     state.gphotosAuthInProgress = true;
+    gphotosAuthLaunching = true;
+    gphotosAuthError = '';
+    gphotosAuthStartTime = Date.now();
     renderSourceChooser();
     try {
-      const res = await fetch(DAYVAULT_CONFIG.endpoints.gphotosConnect, { method: 'POST' });
-      let data = {};
-      try {
-        data = await res.json();
-      } catch {
-        // Ignore non-JSON error bodies
-      }
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (!state.gphotosAuthInProgress) return true;
-      renderSourceChooser();
+      await apiJson(DAYVAULT_CONFIG.endpoints.gphotosConnect, 'POST');
+      gphotosAuthLaunching = false;
+      renderGphotosAuthStatus();
       ensureGphotosAuthPolling();
-      if (!quiet) {
-        showToast({
-          title: data.already_running
-            ? 'Google Photos sign-in already open'
-            : 'Google Photos sign-in opened',
-          message:
-            data.message ||
-            'Complete Google login in the local browser window; DayVault saves your session locally.',
-          variant: 'info',
-          duration: 6000,
-        });
-      }
-      return true;
+      checkGphotosAuthorization();
     } catch (err) {
-      state.gphotosAuthInProgress = false;
-      stopGphotosAuthPolling();
-      renderSourceChooser();
-      showToast({
-        title: 'Could not launch Google Photos sign-in',
-        message: err.message || 'Verify that the DayVault backend service is reachable.',
-        variant: 'error',
-      });
-      return false;
+      gphotosAuthLaunching = false;
+      finishGphotosAuthorization(false, err.message);
     }
   }
 
+  let sourcesStatusRevision = 0;
+
   async function fetchSourcesStatus({ syncAuthState = false } = {}) {
+    const revision = ++sourcesStatusRevision;
     try {
       const res = await fetch(DAYVAULT_CONFIG.endpoints.sourcesStatus);
       if (!res.ok) return null;
       const info = await res.json();
+      if (revision !== sourcesStatusRevision) return null;
       state.sourcesInfo = info;
-      if (syncAuthState) {
-        state.gphotosAuthInProgress = Boolean(info.gphotos_auth_in_progress);
-        if (state.gphotosAuthInProgress) ensureGphotosAuthPolling();
-      }
+      if (syncAuthState) observeGphotosAuthorization(info);
       renderSourceChooser(info);
       return info;
     } catch {
-      // Ignore if backend is offline
+      // Ignore if backend is offline.
       return null;
     }
   }
@@ -1628,7 +1609,7 @@
     const tgDone = Boolean(info.telegram_connected);
     const icDone = Boolean(info.icloud_authenticated);
     const gpDone = Boolean(info.gphotos_authenticated);
-    const gpBusy = Boolean(state.gphotosAuthInProgress || info.gphotos_auth_in_progress);
+    const gpBusy = state.gphotosAuthInProgress;
     const daemonOn = Boolean(info.daemon_installed && info.daemon_running);
 
     const steps = [
@@ -1650,12 +1631,12 @@
     }
     if (source === 'gphotos' || source === 'both') {
       steps.push({
-        done: gpDone,
+        done: gpDone && !gpBusy,
         html: gpBusy
-          ? '<strong>Google Photos Session:</strong> Browser sign-in window is open. Complete Google login there; this page updates automatically.'
+          ? '<strong>Google Photos:</strong> Waiting for sign-in.'
           : gpDone
-          ? '<strong>Google Photos Session:</strong> Local browser profile connected (append-only).'
-          : '<strong>Google Photos Session:</strong> Click <em>Google Photos</em> above or <em>Connect Google Photos</em> below to open the secure browser sign-in window.',
+          ? '<strong>Google Photos:</strong> Connected.'
+          : '<strong>Google Photos:</strong> Sign-in required.',
       });
     }
     const gpCutoff = info.gphotos_sync_after || '';
@@ -1701,12 +1682,16 @@
       connectBtn.disabled = gpBusy;
       connectBtn.textContent = gpBusy
         ? 'Waiting for Google Sign-In…'
+        : gphotosAuthError
+        ? 'Retry Google Photos'
         : gpDone
         ? 'Reconnect Google Photos'
         : 'Connect Google Photos';
       connectBtn.classList.toggle('btn--primary', !gpDone);
       connectBtn.classList.toggle('btn--ghost', gpDone);
     }
+
+    renderGphotosAuthStatus();
 
     const daemonBtn = document.getElementById('toggleDaemonBtn');
     if (daemonBtn) {
@@ -2022,7 +2007,7 @@
           // scheduler wake triggered by the settings update waits for sign-in
           // instead of opening the browser profile first.
           if (wantsGphotos) {
-            await startGphotosAuthorization({ auto: true, quiet: true });
+            await startGphotosAuthorization();
           }
           const res = await fetch(DAYVAULT_CONFIG.endpoints.settings, {
             method: 'POST',
@@ -2077,20 +2062,33 @@
     bindOnboardingAuthControls();
   }
 
-  let tgPollTimer = null;
-  let icPollTimer = null;
+  const telegramAuth = {
+    snapshot: {},
+    status: DAYVAULT_CONFIG.endpoints.tgStatus,
+    drawer: 'telegramAuthDrawer',
+    feedback: 'tgAuthFeedback',
+    render: renderTelegramAuth,
+    revision: 0,
+  };
+  const icloudAuth = {
+    snapshot: {},
+    status: DAYVAULT_CONFIG.endpoints.icStatus,
+    drawer: 'icloudAuthDrawer',
+    feedback: 'icAuthFeedback',
+    render: renderIcloudAuth,
+    revision: 0,
+  };
+  let telegramMode = null;
+  let editTelegramKeys = false;
 
-  function setDrawerFeedback(el, text, variant = 'info') {
-    if (!el) return;
-    if (!text) {
-      el.hidden = true;
-      el.textContent = '';
-      el.removeAttribute('data-variant');
-      return;
-    }
-    el.hidden = false;
+  function authElement(id) {
+    return document.getElementById(id);
+  }
+
+  function setDrawerFeedback(el, message, variant = 'info') {
+    if (el.textContent !== message) el.textContent = message;
+    el.hidden = !message;
     el.dataset.variant = variant;
-    el.textContent = text;
   }
 
   async function apiJson(url, method = 'GET', payload = null) {
@@ -2104,393 +2102,334 @@
     try {
       data = await res.json();
     } catch {
-      // Ignore non-JSON bodies
+      // Ignore non-JSON bodies.
     }
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
-    }
+    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
     return data;
   }
 
-  function stopTelegramPoll() {
-    if (tgPollTimer) {
-      clearInterval(tgPollTimer);
-      tgPollTimer = null;
-    }
+  function secondsUntil(timestamp) {
+    return Math.max(0, Math.ceil(timestamp - Date.now() / 1000));
   }
 
-  function ensureTelegramPoll() {
-    if (tgPollTimer) return;
-    tgPollTimer = setInterval(() => refreshTelegramAuthState(), 2000);
-  }
-
-  function applyTelegramAuthSnapshot(snap, { openIfNeeded = false } = {}) {
-    const drawer = document.getElementById('telegramAuthDrawer');
-    const keysSection = document.getElementById('tgKeysSection');
-    const loginSection = document.getElementById('tgLoginSection');
-    const qrBox = document.getElementById('tgQrBox');
-    const qrImg = document.getElementById('tgQrImg');
-    const qrStatus = document.getElementById('tgQrStatusText');
-    const phoneBox = document.getElementById('tgPhoneBox');
-    const codeBox = document.getElementById('tgCodeBox');
-    const passwordBox = document.getElementById('tgPasswordBox');
-    const feedback = document.getElementById('tgAuthFeedback');
-
-    if (!drawer) return;
-
+  function renderTelegramAuth(snap, previous) {
     const st = snap.state || 'idle';
-    if (openIfNeeded && ['connecting', 'qr_ready', 'needs_code', 'needs_password'].includes(st)) {
-      drawer.hidden = false;
+    const drawer = authElement(telegramAuth.drawer);
+    const mode = telegramMode || snap.mode || 'qr';
+    const active = snap.mode === mode;
+    const phone = mode === 'phone';
+    const completed = st === 'completed';
+    const qrReady = !phone && active && st === 'qr_ready' && snap.qr_data_uri;
+    const needsCode = phone && active && st === 'needs_code';
+    const needsPassword = active && st === 'needs_password';
+
+    authElement('tgLoginSection').hidden = !snap.has_keys || completed;
+    authElement('tgKeysSection').hidden = snap.has_keys ? !editTelegramKeys : snap.has_keys === undefined;
+    const editBtn = authElement('editTgKeysBtn');
+    editBtn.hidden = !snap.has_keys;
+    editBtn.disabled = Boolean(telegramAuth.busy);
+    editBtn.setAttribute('aria-expanded', String(editTelegramKeys));
+    authElement('saveTgKeysBtn').disabled = Boolean(telegramAuth.busy);
+
+    for (const [id, selected] of [['startTgQrBtn', !phone], ['showTgPhoneBtn', phone]]) {
+      const button = authElement(id);
+      button.setAttribute('aria-pressed', String(selected));
+      button.classList.toggle('btn--primary', selected);
+      button.classList.toggle('btn--ghost', !selected);
+      button.disabled = Boolean(telegramAuth.busy);
     }
 
-    const hasKeys = Boolean(snap.has_keys);
-    if (keysSection && loginSection) {
-      if (!hasKeys) {
-        keysSection.hidden = false;
-        loginSection.hidden = true;
-      } else if (drawer.dataset.forceEditKeys !== 'true') {
-        keysSection.hidden = true;
-        loginSection.hidden = false;
-      }
-    }
-
-    if (qrBox) {
-      qrBox.hidden = !(st === 'qr_ready' && snap.qr_data_uri);
-      if (snap.qr_data_uri && qrImg) {
-        qrImg.src = snap.qr_data_uri;
-      }
-      if (qrStatus) {
-        qrStatus.textContent = snap.message || 'Waiting for scan...';
-      }
-    }
-
-    if (phoneBox) {
-      phoneBox.hidden = drawer.dataset.showPhone !== 'true' || st === 'needs_code' || st === 'needs_password';
-    }
-    if (codeBox) codeBox.hidden = st !== 'needs_code';
-    if (passwordBox) passwordBox.hidden = st !== 'needs_password';
-
-    if (snap.error) {
-      setDrawerFeedback(feedback, snap.error, 'error');
-    } else if (st === 'completed') {
-      setDrawerFeedback(feedback, snap.message || 'Telegram connected.', 'success');
-      stopTelegramPoll();
-      fetchSourcesStatus();
-    } else if (snap.message && st !== 'qr_ready') {
-      setDrawerFeedback(feedback, snap.message, 'info');
+    authElement('tgQrBox').hidden = !qrReady;
+    const image = authElement('tgQrImg');
+    if (qrReady) {
+      if (image.getAttribute('src') !== snap.qr_data_uri) image.src = snap.qr_data_uri;
+      const seconds = secondsUntil(snap.qr_expires_at);
+      authElement('tgQrStatusText').textContent = seconds ? `Refreshes in ${seconds}s` : 'Refreshing QR code…';
     } else {
-      setDrawerFeedback(feedback, '');
+      image.removeAttribute('src');
     }
+    authElement('retryTgQrBtn').hidden = phone || !['idle', 'failed'].includes(st);
+    authElement('retryTgQrBtn').disabled = Boolean(telegramAuth.busy);
+    authElement('tgPhoneBox').hidden = !phone || needsCode || needsPassword;
+    authElement('sendTgPhoneBtn').disabled = Boolean(telegramAuth.busy || (active && st === 'connecting'));
 
-    if (['connecting', 'qr_ready'].includes(st)) {
-      ensureTelegramPoll();
-    } else {
-      stopTelegramPoll();
+    const codeBox = authElement('tgCodeBox');
+    const passwordBox = authElement('tgPasswordBox');
+    const showCode = needsCode && codeBox.hidden;
+    const showPassword = needsPassword && passwordBox.hidden;
+    codeBox.hidden = !needsCode;
+    passwordBox.hidden = !needsPassword;
+    authElement('verifyTgCodeBtn').disabled = Boolean(telegramAuth.busy);
+    authElement('verifyTgPasswordBtn').disabled = Boolean(telegramAuth.busy);
+    if (!drawer.hidden && showCode) authElement('tgCodeInput').focus();
+    if (!drawer.hidden && showPassword) authElement('tgPasswordInput').focus();
+    if (!drawer.hidden && active && st === 'failed' && previous.state === 'needs_code') {
+      authElement('sendTgPhoneBtn').focus();
     }
   }
 
-  async function refreshTelegramAuthState(opts = {}) {
+  function renderIcloudAuth(snap, previous) {
+    const st = snap.state || 'idle';
+    const drawer = authElement(icloudAuth.drawer);
+    const box2fa = authElement('ic2faBox');
+    const box2sa = authElement('ic2saBox');
+    const select = authElement('ic2saDeviceSelect');
+    const show2fa = st === 'needs_2fa' && box2fa.hidden;
+    const show2sa = st === 'needs_2sa' && box2sa.hidden;
+    authElement('icCredsBox').hidden = ['needs_2fa', 'needs_2sa'].includes(st);
+    box2fa.hidden = st !== 'needs_2fa';
+    box2sa.hidden = st !== 'needs_2sa';
+    if (st === 'needs_2sa') {
+      const selected = select.value;
+      const options = (snap.devices || [])
+        .map((device) => new Option(device.name || 'Trusted device', device.index));
+      select.replaceChildren(...options);
+      if (options.some((option) => option.value === selected)) select.value = selected;
+    }
+    const seconds = secondsUntil(snap.retry_at || 0);
+    const countdown = authElement('icRetryCountdown');
+    countdown.hidden = !seconds;
+    if (seconds) {
+      const minutes = Math.floor(seconds / 60);
+      countdown.textContent = `Try again in ${minutes}:${String(seconds % 60).padStart(2, '0')}.`;
+    }
+
+    const busy = Boolean(icloudAuth.busy);
+    authElement('startIcAuthBtn').disabled = busy || st === 'connecting' || seconds > 0;
+    authElement('verifyIc2faBtn').disabled = busy;
+    authElement('sendIc2saBtn').disabled = busy || !select.options.length;
+    authElement('verifyIc2saBtn').disabled = busy || !select.options.length;
+    select.disabled = busy;
+    if (snap.invalid_credentials && !previous.invalid_credentials) {
+      const password = authElement('icPasswordInput');
+      password.value = '';
+      if (!drawer.hidden) password.focus();
+    }
+    if (!drawer.hidden && show2fa) authElement('ic2faInput').focus();
+    if (!drawer.hidden && show2sa) select.focus();
+  }
+
+  function applyAuthSnapshot(auth, snap) {
+    const previous = auth.snapshot;
+    auth.snapshot = snap;
+    auth.render(snap, previous);
+    const message = snap.error || (snap.state === 'qr_ready' ? '' : snap.message) || '';
+    setDrawerFeedback(
+      authElement(auth.feedback),
+      message,
+      snap.error ? 'error' : snap.state === 'completed' ? 'success' : 'info'
+    );
+    if (snap.state === 'completed' && previous.state !== 'completed') fetchSourcesStatus();
+
+    if (['connecting', 'qr_ready'].includes(snap.state) || secondsUntil(snap.retry_at || 0)) {
+      if (!auth.timer) {
+        auth.timer = setInterval(() => {
+          if (auth.snapshot.retry_at) applyAuthSnapshot(auth, auth.snapshot);
+          else if (!auth.busy && !auth.refreshing) refreshAuthState(auth);
+        }, 1000);
+      }
+    } else {
+      clearInterval(auth.timer);
+      auth.timer = null;
+    }
+  }
+
+  async function refreshAuthState(auth) {
+    if (auth.busy) return null;
+    const revision = ++auth.revision;
+    auth.refreshing = true;
     try {
-      const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgStatus);
-      applyTelegramAuthSnapshot(snap, opts);
+      const snap = await apiJson(auth.status);
+      if (revision !== auth.revision) return null;
+      applyAuthSnapshot(auth, snap);
       return snap;
     } catch {
+      return null;
+    } finally {
+      if (revision === auth.revision) auth.refreshing = false;
+    }
+  }
+
+  async function runAuthAction(auth, request, pendingMessage) {
+    if (auth.busy) return null;
+    auth.revision++;
+    auth.refreshing = false;
+    auth.busy = true;
+    auth.render(auth.snapshot, auth.snapshot);
+    if (pendingMessage) setDrawerFeedback(authElement(auth.feedback), pendingMessage);
+    try {
+      const snap = await request();
+      auth.busy = false;
+      applyAuthSnapshot(auth, snap);
+      return snap;
+    } catch (err) {
+      auth.busy = false;
+      auth.render(auth.snapshot, auth.snapshot);
+      setDrawerFeedback(authElement(auth.feedback), err.message, 'error');
       return null;
     }
   }
 
-  function stopIcloudPoll() {
-    if (icPollTimer) {
-      clearInterval(icPollTimer);
-      icPollTimer = null;
-    }
-  }
-
-  function ensureIcloudPoll() {
-    if (icPollTimer) return;
-    icPollTimer = setInterval(() => refreshIcloudAuthState(), 2000);
-  }
-
-  function applyIcloudAuthSnapshot(snap, { openIfNeeded = false } = {}) {
-    const drawer = document.getElementById('icloudAuthDrawer');
-    const credsBox = document.getElementById('icCredsBox');
-    const box2fa = document.getElementById('ic2faBox');
-    const box2sa = document.getElementById('ic2saBox');
-    const select2sa = document.getElementById('ic2saDeviceSelect');
-    const feedback = document.getElementById('icAuthFeedback');
-
-    if (!drawer) return;
-
-    const st = snap.state || 'idle';
-    if (openIfNeeded && ['connecting', 'needs_2fa', 'needs_2sa'].includes(st)) {
-      drawer.hidden = false;
-    }
-
-    if (credsBox) credsBox.hidden = st === 'needs_2fa' || st === 'needs_2sa';
-    if (box2fa) box2fa.hidden = st !== 'needs_2fa';
-    if (box2sa) {
-      box2sa.hidden = st !== 'needs_2sa';
-      if (st === 'needs_2sa' && select2sa) {
-        const devices = Array.isArray(snap.devices) ? snap.devices : [];
-        select2sa.innerHTML = devices
-          .map((d) => `<option value="${Number(d.index)}">${escapeHtml(d.name || 'Trusted Device')}</option>`)
-          .join('');
+  function bindAuthForm(formId, auth, endpoint, payload, { codeId, digits, pending, restoreFocus } = {}) {
+    const form = authElement(formId);
+    const codeInput = codeId && authElement(codeId);
+    const button = form.querySelector('button[type="submit"]');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (auth.busy || button.disabled) return;
+      if (digits && codeInput.value.length !== digits) {
+        setDrawerFeedback(authElement(auth.feedback), `Enter the ${digits}-digit verification code.`, 'error');
+        codeInput.focus();
+        return;
       }
-    }
-
-    if (snap.error) {
-      setDrawerFeedback(feedback, snap.error, 'error');
-    } else if (st === 'completed') {
-      setDrawerFeedback(feedback, snap.message || 'iCloud connected.', 'success');
-      stopIcloudPoll();
-      fetchSourcesStatus();
-    } else if (snap.message) {
-      setDrawerFeedback(feedback, snap.message, 'info');
-    } else {
-      setDrawerFeedback(feedback, '');
-    }
-
-    if (st === 'connecting') {
-      ensureIcloudPoll();
-    } else {
-      stopIcloudPoll();
-    }
-  }
-
-  async function refreshIcloudAuthState(opts = {}) {
-    try {
-      const snap = await apiJson(DAYVAULT_CONFIG.endpoints.icStatus);
-      applyIcloudAuthSnapshot(snap, opts);
-      return snap;
-    } catch {
-      return null;
+      const body = payload();
+      if (codeInput) codeInput.value = '';
+      const snap = await runAuthAction(auth, () => apiJson(endpoint, 'POST', body), pending);
+      const input = codeInput || (restoreFocus && authElement(restoreFocus));
+      if (input && (!snap || snap.error) && input.getClientRects().length) input.focus();
+    });
+    if (digits) {
+      codeInput.addEventListener('input', () => {
+        codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, digits);
+        if (codeInput.value.length === digits && !button.disabled) form.requestSubmit(button);
+      });
     }
   }
 
   function bindOnboardingAuthControls() {
-    const tgDrawer = document.getElementById('telegramAuthDrawer');
-    const icDrawer = document.getElementById('icloudAuthDrawer');
-    const connectTgBtn = document.getElementById('connectTelegramBtn');
-    const closeTgBtn = document.getElementById('closeTelegramDrawerBtn');
-    const pasteInput = document.getElementById('tgKeysPasteInput');
-    const apiIdInput = document.getElementById('tgApiIdInput');
-    const apiHashInput = document.getElementById('tgApiHashInput');
-    const saveKeysBtn = document.getElementById('saveTgKeysBtn');
-    const editKeysBtn = document.getElementById('editTgKeysBtn');
-    const startQrBtn = document.getElementById('startTgQrBtn');
-    const showPhoneBtn = document.getElementById('showTgPhoneBtn');
-    const sendPhoneBtn = document.getElementById('sendTgPhoneBtn');
-    const verifyCodeBtn = document.getElementById('verifyTgCodeBtn');
-    const verifyPwdBtn = document.getElementById('verifyTgPasswordBtn');
-    const tgFeedback = document.getElementById('tgAuthFeedback');
+    const endpoints = DAYVAULT_CONFIG.endpoints;
+    const tgDrawer = authElement(telegramAuth.drawer);
+    const icDrawer = authElement(icloudAuth.drawer);
+    const value = (id) => authElement(id).value;
+    const startQr = () => runAuthAction(
+      telegramAuth,
+      () => apiJson(endpoints.tgQr, 'POST', { send_ping: true }),
+      'Generating Telegram QR code…'
+    );
+    const closeDrawer = (drawer, connectId) => {
+      drawer.hidden = true;
+      authElement(connectId).focus();
+    };
 
-    if (pasteInput && apiIdInput && apiHashInput) {
-      pasteInput.addEventListener('input', () => {
-        const text = pasteInput.value || '';
-        const hashMatch = text.match(/\b([a-fA-F0-9]{32})\b/);
-        if (hashMatch && !apiHashInput.value) {
-          apiHashInput.value = hashMatch[1].toLowerCase();
+    authElement('connectTelegramBtn').addEventListener('click', async () => {
+      icDrawer.hidden = true;
+      tgDrawer.hidden = !tgDrawer.hidden;
+      if (tgDrawer.hidden) return;
+      telegramMode = null;
+      editTelegramKeys = false;
+      const snap = await refreshAuthState(telegramAuth);
+      if (tgDrawer.hidden || telegramAuth.busy) return;
+      if (!snap) {
+        setDrawerFeedback(authElement(telegramAuth.feedback), 'Could not load Telegram sign-in. Close this panel and try again.', 'error');
+      } else if (snap.has_keys && ['idle', 'failed', 'completed'].includes(snap.state)) {
+        telegramMode = 'qr';
+        await startQr();
+      } else if (snap.state === 'needs_code') {
+        authElement('tgCodeInput').focus();
+      } else if (snap.state === 'needs_password') {
+        authElement('tgPasswordInput').focus();
+      }
+    });
+    authElement('closeTelegramDrawerBtn').addEventListener('click', () => {
+      closeDrawer(tgDrawer, 'connectTelegramBtn');
+    });
+    authElement('startTgQrBtn').addEventListener('click', () => {
+      const snap = telegramAuth.snapshot;
+      if ((telegramMode || snap.mode) === 'qr' && ['connecting', 'qr_ready', 'needs_password'].includes(snap.state)) return;
+      telegramMode = 'qr';
+      startQr();
+    });
+    authElement('retryTgQrBtn').addEventListener('click', startQr);
+    authElement('showTgPhoneBtn').addEventListener('click', async () => {
+      const snap = telegramAuth.snapshot;
+      if ((telegramMode || snap.mode) === 'phone') return;
+      telegramMode = 'phone';
+      if (snap.mode === 'qr' && ['connecting', 'qr_ready', 'needs_password', 'failed'].includes(snap.state)) {
+        const cancelled = await runAuthAction(telegramAuth, () => apiJson(endpoints.tgCancel, 'POST', {}));
+        if (!cancelled) {
+          telegramMode = 'qr';
+          telegramAuth.render(snap, snap);
+          return;
         }
-        const stripped = text.replace(/\b[a-fA-F0-9]{32}\b/g, ' ');
-        const idMatch = stripped.match(/\b(\d{5,12})\b/);
-        if (idMatch && !apiIdInput.value) {
-          apiIdInput.value = idMatch[1];
-        }
-      });
-    }
+      } else {
+        telegramAuth.render(snap, snap);
+      }
+      if (!tgDrawer.hidden) authElement('tgPhoneInput').focus();
+    });
+    authElement('editTgKeysBtn').addEventListener('click', () => {
+      editTelegramKeys = !editTelegramKeys;
+      telegramAuth.render(telegramAuth.snapshot, telegramAuth.snapshot);
+      if (editTelegramKeys) authElement('tgKeysPasteInput').focus();
+    });
+    authElement('tgKeysPasteInput').addEventListener('input', (event) => {
+      const text = event.target.value;
+      const hash = text.match(/\b([a-fA-F0-9]{32})\b/);
+      const id = text.replace(/\b[a-fA-F0-9]{32}\b/g, ' ').match(/\b(\d{5,12})\b/);
+      if (hash && !value('tgApiHashInput')) authElement('tgApiHashInput').value = hash[1].toLowerCase();
+      if (id && !value('tgApiIdInput')) authElement('tgApiIdInput').value = id[1];
+    });
+    authElement('saveTgKeysBtn').addEventListener('click', async () => {
+      const snap = await runAuthAction(telegramAuth, () => apiJson(endpoints.tgKeys, 'POST', {
+        api_id: value('tgApiIdInput'),
+        api_hash: value('tgApiHashInput'),
+        raw_text: value('tgKeysPasteInput'),
+      }), 'Saving API keys to macOS Keychain…');
+      if (!snap) return;
+      for (const id of ['tgApiIdInput', 'tgApiHashInput', 'tgKeysPasteInput']) authElement(id).value = '';
+      editTelegramKeys = false;
+      telegramMode = 'qr';
+      await startQr();
+    });
+    bindAuthForm('tgPhoneForm', telegramAuth, endpoints.tgPhone, () => ({
+      phone: value('tgPhoneInput'), send_ping: true,
+    }), { pending: 'Requesting a Telegram code…' });
+    bindAuthForm('tgCodeForm', telegramAuth, endpoints.tgCode, () => ({
+      code: value('tgCodeInput'),
+    }), { codeId: 'tgCodeInput', digits: 5, pending: 'Checking Telegram code…' });
+    bindAuthForm('tgPasswordForm', telegramAuth, endpoints.tgPassword, () => {
+      const password = value('tgPasswordInput');
+      authElement('tgPasswordInput').value = '';
+      return { password };
+    }, { pending: 'Checking Telegram password…', restoreFocus: 'tgPasswordInput' });
 
-    if (connectTgBtn && tgDrawer) {
-      connectTgBtn.addEventListener('click', async () => {
-        if (icDrawer) icDrawer.hidden = true;
-        tgDrawer.hidden = !tgDrawer.hidden;
-        if (!tgDrawer.hidden) {
-          tgDrawer.dataset.forceEditKeys = 'false';
-          const snap = await refreshTelegramAuthState();
-          if (snap && snap.has_keys && snap.state === 'idle') {
-            try {
-              const qrSnap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
-              applyTelegramAuthSnapshot(qrSnap, { openIfNeeded: true });
-            } catch (err) {
-              setDrawerFeedback(tgFeedback, err.message, 'error');
-            }
-          }
-        }
-      });
-    }
-
-    if (closeTgBtn && tgDrawer) {
-      closeTgBtn.addEventListener('click', () => {
-        tgDrawer.hidden = true;
-      });
-    }
-
-    if (editKeysBtn && tgDrawer) {
-      editKeysBtn.addEventListener('click', () => {
-        const keysSection = document.getElementById('tgKeysSection');
-        const loginSection = document.getElementById('tgLoginSection');
-        tgDrawer.dataset.forceEditKeys = 'true';
-        if (keysSection) keysSection.hidden = false;
-        if (loginSection) loginSection.hidden = false;
-      });
-    }
-
-    if (saveKeysBtn && tgDrawer) {
-      saveKeysBtn.addEventListener('click', async () => {
-        try {
-          setDrawerFeedback(tgFeedback, 'Saving API keys to macOS Keychain...', 'info');
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgKeys, 'POST', {
-            api_id: apiIdInput?.value || '',
-            api_hash: apiHashInput?.value || '',
-            raw_text: pasteInput?.value || '',
-          });
-          tgDrawer.dataset.forceEditKeys = 'false';
-          applyTelegramAuthSnapshot(snap);
-          setDrawerFeedback(tgFeedback, 'Keys saved to macOS Keychain. Generating QR code...', 'success');
-          const qrSnap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
-          applyTelegramAuthSnapshot(qrSnap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(tgFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (startQrBtn && tgDrawer) {
-      startQrBtn.addEventListener('click', async () => {
-        try {
-          tgDrawer.dataset.showPhone = 'false';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgQr, 'POST', { send_ping: true });
-          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(tgFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (showPhoneBtn && tgDrawer) {
-      showPhoneBtn.addEventListener('click', () => {
-        tgDrawer.dataset.showPhone = 'true';
-        const phoneBox = document.getElementById('tgPhoneBox');
-        const qrBox = document.getElementById('tgQrBox');
-        if (phoneBox) phoneBox.hidden = false;
-        if (qrBox) qrBox.hidden = true;
-      });
-    }
-
-    if (sendPhoneBtn) {
-      sendPhoneBtn.addEventListener('click', async () => {
-        try {
-          const phone = document.getElementById('tgPhoneInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgPhone, 'POST', { phone, send_ping: true });
-          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(tgFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (verifyCodeBtn) {
-      verifyCodeBtn.addEventListener('click', async () => {
-        try {
-          const code = document.getElementById('tgCodeInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgCode, 'POST', { code });
-          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(tgFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (verifyPwdBtn) {
-      verifyPwdBtn.addEventListener('click', async () => {
-        try {
-          const password = document.getElementById('tgPasswordInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.tgPassword, 'POST', { password });
-          applyTelegramAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(tgFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    const connectIcBtn = document.getElementById('connectIcloudBtn');
-    const closeIcBtn = document.getElementById('closeIcloudDrawerBtn');
-    const startIcBtn = document.getElementById('startIcAuthBtn');
-    const verifyIc2faBtn = document.getElementById('verifyIc2faBtn');
-    const sendIc2saBtn = document.getElementById('sendIc2saBtn');
-    const verifyIc2saBtn = document.getElementById('verifyIc2saBtn');
-    const icFeedback = document.getElementById('icAuthFeedback');
-
-    if (connectIcBtn && icDrawer) {
-      connectIcBtn.addEventListener('click', async () => {
-        if (tgDrawer) tgDrawer.hidden = true;
-        icDrawer.hidden = !icDrawer.hidden;
-        if (!icDrawer.hidden) {
-          await refreshIcloudAuthState();
-        }
-      });
-    }
-
-    if (closeIcBtn && icDrawer) {
-      closeIcBtn.addEventListener('click', () => {
-        icDrawer.hidden = true;
-      });
-    }
-
-    if (startIcBtn) {
-      startIcBtn.addEventListener('click', async () => {
-        try {
-          const appleId = document.getElementById('icAppleIdInput')?.value || '';
-          const password = document.getElementById('icPasswordInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.icStart, 'POST', {
-            apple_id: appleId,
-            password,
-          });
-          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(icFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (verifyIc2faBtn) {
-      verifyIc2faBtn.addEventListener('click', async () => {
-        try {
-          const code = document.getElementById('ic2faInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2fa, 'POST', { code });
-          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(icFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (sendIc2saBtn) {
-      sendIc2saBtn.addEventListener('click', async () => {
-        try {
-          const deviceIndex = Number(document.getElementById('ic2saDeviceSelect')?.value || 0);
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2saSend, 'POST', { device_index: deviceIndex });
-          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(icFeedback, err.message, 'error');
-        }
-      });
-    }
-
-    if (verifyIc2saBtn) {
-      verifyIc2saBtn.addEventListener('click', async () => {
-        try {
-          const deviceIndex = Number(document.getElementById('ic2saDeviceSelect')?.value || 0);
-          const code = document.getElementById('ic2saCodeInput')?.value || '';
-          const snap = await apiJson(DAYVAULT_CONFIG.endpoints.ic2saVerify, 'POST', {
-            device_index: deviceIndex,
-            code,
-          });
-          applyIcloudAuthSnapshot(snap, { openIfNeeded: true });
-        } catch (err) {
-          setDrawerFeedback(icFeedback, err.message, 'error');
-        }
-      });
-    }
+    authElement('connectIcloudBtn').addEventListener('click', async () => {
+      tgDrawer.hidden = true;
+      icDrawer.hidden = !icDrawer.hidden;
+      if (icDrawer.hidden) return;
+      const snap = await refreshAuthState(icloudAuth);
+      if (icDrawer.hidden || icloudAuth.busy) return;
+      if (!snap) {
+        setDrawerFeedback(authElement(icloudAuth.feedback), 'Could not load iCloud sign-in. Close this panel and try again.', 'error');
+      } else if (snap.state === 'needs_2fa') {
+        authElement('ic2faInput').focus();
+      } else if (snap.state === 'needs_2sa') {
+        authElement('ic2saDeviceSelect').focus();
+      } else {
+        authElement(snap.invalid_credentials ? 'icPasswordInput' : 'icAppleIdInput').focus();
+      }
+    });
+    authElement('closeIcloudDrawerBtn').addEventListener('click', () => {
+      closeDrawer(icDrawer, 'connectIcloudBtn');
+      authElement('icPasswordInput').value = '';
+    });
+    bindAuthForm('icCredentialsForm', icloudAuth, endpoints.icStart, () => {
+      const password = value('icPasswordInput');
+      authElement('icPasswordInput').value = '';
+      return { apple_id: value('icAppleIdInput'), password };
+    }, { pending: 'Signing in to Apple…', restoreFocus: 'icPasswordInput' });
+    bindAuthForm('ic2faForm', icloudAuth, endpoints.ic2fa, () => ({
+      code: value('ic2faInput'),
+    }), { codeId: 'ic2faInput', digits: 6, pending: 'Checking Apple code…' });
+    const trustedDevice = () => Number(value('ic2saDeviceSelect'));
+    authElement('sendIc2saBtn').addEventListener('click', async () => {
+      const snap = await runAuthAction(icloudAuth, () => apiJson(endpoints.ic2saSend, 'POST', {
+        device_index: trustedDevice(),
+      }), 'Sending Apple verification code…');
+      if (snap && !snap.error && !icDrawer.hidden) authElement('ic2saCodeInput').focus();
+    });
+    bindAuthForm('ic2saForm', icloudAuth, endpoints.ic2saVerify, () => ({
+      device_index: trustedDevice(), code: value('ic2saCodeInput'),
+    }), { codeId: 'ic2saCodeInput', pending: 'Checking Apple code…' });
 
     const daemonBtn = document.getElementById('toggleDaemonBtn');
     if (daemonBtn) {

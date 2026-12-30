@@ -15,6 +15,7 @@ import asyncio
 import base64
 from io import BytesIO
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -48,6 +49,26 @@ logger = logging.getLogger("dayvault.web_auth")
 
 MAX_QR_REFRESHES = 6
 QR_STEP_SECONDS = 30.0
+ICLOUD_RETRY_SECONDS = 120
+
+
+def _telegram_auth_error(exc: Exception, fallback: str) -> str:
+    if isinstance(exc, FloodWaitError):
+        return f"Too many attempts. Please wait {exc.seconds} seconds and try again."
+    return sanitize_error(exc, 200) or fallback
+
+
+def _is_icloud_throttle(exc: BaseException) -> bool:
+    current: Optional[BaseException] = exc
+    while current is not None:
+        if str(getattr(current, "code", "")) in {"503", "-900007"}:
+            return True
+        if getattr(getattr(current, "response", None), "status_code", None) == 503:
+            return True
+        if re.search(r"(?<!\d)(?:503|-900007)(?!\d)", str(current)):
+            return True
+        current = current.__cause__
+    return False
 
 
 def render_qr_data_uri(url: str) -> str:
@@ -188,6 +209,26 @@ class TelegramWebAuthManager:
             "Telegram API keys are not configured yet. Paste your API ID and API Hash from my.telegram.org first."
         )
 
+    @staticmethod
+    def _new_auth_client(
+        api_id: int,
+        api_hash: str,
+        factory: Optional[Callable[[int, str], DayVaultTelegramClient]],
+    ) -> DayVaultTelegramClient:
+        client = (
+            factory(api_id, api_hash)
+            if factory is not None
+            else DayVaultTelegramClient(
+                api_id=api_id,
+                api_hash=api_hash,
+                allow_media_upload=False,
+                prompt_if_missing=False,
+            )
+        )
+        # Surface rate limits immediately in the dashboard.
+        client.client.flood_sleep_threshold = 0
+        return client
+
     async def _cleanup_client(self, client: Optional[DayVaultTelegramClient] = None) -> None:
         with self._lock:
             target = client or self._client
@@ -281,20 +322,11 @@ class TelegramWebAuthManager:
         async def _run_qr() -> None:
             if old_client is not None:
                 await self._cleanup_client(old_client)
-            client = (
-                client_factory(api_id, api_hash)
-                if client_factory is not None
-                else DayVaultTelegramClient(
-                    api_id=api_id,
-                    api_hash=api_hash,
-                    allow_media_upload=False,
-                    prompt_if_missing=False,
-                )
-            )
-            with self._lock:
-                self._client = client
-
+            client = None
             try:
+                client = self._new_auth_client(api_id, api_hash, client_factory)
+                with self._lock:
+                    self._client = client
                 authorized = await client.connect()
                 if authorized:
                     await self._finalize_authorized(client, events, on_success=on_success)
@@ -349,11 +381,13 @@ class TelegramWebAuthManager:
                             )
                         return
             except asyncio.CancelledError:
-                await self._cleanup_client(client)
+                if client is not None:
+                    await self._cleanup_client(client)
                 raise
             except Exception as exc:
-                msg = sanitize_error(exc, 200) or "Telegram QR authentication failed."
-                await self._cleanup_client(client)
+                msg = _telegram_auth_error(exc, "Telegram QR authentication failed.")
+                if client is not None:
+                    await self._cleanup_client(client)
                 with self._lock:
                     self._state = "failed"
                     self._qr_data_uri = None
@@ -404,20 +438,11 @@ class TelegramWebAuthManager:
         async def _run_phone() -> None:
             if old_client is not None:
                 await self._cleanup_client(old_client)
-            client = (
-                client_factory(api_id, api_hash)
-                if client_factory is not None
-                else DayVaultTelegramClient(
-                    api_id=api_id,
-                    api_hash=api_hash,
-                    allow_media_upload=False,
-                    prompt_if_missing=False,
-                )
-            )
-            with self._lock:
-                self._client = client
-
+            client = None
             try:
+                client = self._new_auth_client(api_id, api_hash, client_factory)
+                with self._lock:
+                    self._client = client
                 authorized = await client.connect()
                 if authorized:
                     await self._finalize_authorized(client, events, on_success=on_success)
@@ -430,18 +455,10 @@ class TelegramWebAuthManager:
                     self._message = "Enter the verification code sent to your Telegram app or SMS."
                 if events is not None:
                     events.publish("telegram_auth_needs_code", {"message": self._message})
-            except FloodWaitError as exc:
-                msg = f"Telegram asked to wait {exc.seconds} seconds before requesting another code."
-                await self._cleanup_client(client)
-                with self._lock:
-                    self._state = "failed"
-                    self._error = msg
-                    self._message = msg
-                if events is not None:
-                    events.publish("telegram_auth_failed", {"message": msg}, level="error")
             except Exception as exc:
-                msg = sanitize_error(exc, 200) or "Could not send Telegram login code."
-                await self._cleanup_client(client)
+                msg = _telegram_auth_error(exc, "Could not send Telegram login code.")
+                if client is not None:
+                    await self._cleanup_client(client)
                 with self._lock:
                     self._state = "failed"
                     self._error = msg
@@ -469,7 +486,7 @@ class TelegramWebAuthManager:
         with self._lock:
             client = self._client
             phone = self._phone
-            if client is None or not phone:
+            if self._state != "needs_code" or client is None or not phone:
                 raise RuntimeError("No Telegram phone sign-in is waiting for a code.")
 
         async def _verify_code() -> Dict[str, Any]:
@@ -486,16 +503,16 @@ class TelegramWebAuthManager:
             except PhoneCodeInvalidError:
                 with self._lock:
                     self._state = "needs_code"
-                    self._error = "Invalid verification code. Check your Telegram app and try again."
+                    self._error = "That code didn't match. Please check Telegram or your SMS and try again."
                     self._message = self._error
             except PhoneCodeExpiredError:
                 await self._cleanup_client(client)
                 with self._lock:
                     self._state = "failed"
-                    self._error = "That verification code expired. Request a new code."
+                    self._error = "That code expired. Click 'Send Code' to get a fresh one."
                     self._message = self._error
             except Exception as exc:
-                msg = sanitize_error(exc, 200) or "Verification code check failed."
+                msg = _telegram_auth_error(exc, "Verification code check failed.")
                 with self._lock:
                     self._state = "needs_code"
                     self._error = msg
@@ -519,7 +536,7 @@ class TelegramWebAuthManager:
 
         with self._lock:
             client = self._client
-            if client is None:
+            if self._state != "needs_password" or client is None:
                 raise RuntimeError("No Telegram sign-in is waiting for a password.")
 
         async def _verify_password() -> Dict[str, Any]:
@@ -532,7 +549,7 @@ class TelegramWebAuthManager:
                     self._error = "Incorrect Telegram 2FA password. Please try again."
                     self._message = self._error
             except Exception as exc:
-                msg = sanitize_error(exc, 200) or "2FA password verification failed."
+                msg = _telegram_auth_error(exc, "2FA password verification failed.")
                 with self._lock:
                     self._state = "needs_password"
                     self._error = msg
@@ -569,6 +586,8 @@ class ICloudWebAuthManager:
         self._devices: List[Dict[str, Any]] = []
         self._message: str = ""
         self._error: Optional[str] = None
+        self._invalid_credentials = False
+        self._retry_at: Optional[float] = None
         self._mgr: Optional[ICloudPhotosManager] = None
 
     def snapshot(self) -> Dict[str, Any]:
@@ -580,6 +599,8 @@ class ICloudWebAuthManager:
                 "devices": list(self._devices),
                 "message": self._message,
                 "error": self._error,
+                "invalid_credentials": self._invalid_credentials,
+                "retry_at": self._retry_at,
                 **readiness,
             }
 
@@ -601,7 +622,7 @@ class ICloudWebAuthManager:
 
         masked = mask_secret(clean_id, show_last=6)
         with self._lock:
-            if self._state == "connecting":
+            if self._state == "connecting" or (self._retry_at and time.time() < self._retry_at):
                 return self.snapshot()
             if self._mgr is not None:
                 try:
@@ -613,6 +634,8 @@ class ICloudWebAuthManager:
             self._apple_id_masked = masked
             self._devices = []
             self._error = None
+            self._invalid_credentials = False
+            self._retry_at = None
             self._message = f"Connecting to Apple iCloud for {masked}..."
 
         if events is not None:
@@ -665,18 +688,22 @@ class ICloudWebAuthManager:
                     events.publish("icloud_auth_completed", {"message": self._message}, level="success")
             except ICloudAuthError as exc:
                 mgr.close()
-                raw_msg = str(exc)
-                if "Invalid email/password" in raw_msg:
+                raw_msg = str(exc).lower()
+                throttled = _is_icloud_throttle(exc)
+                invalid_credentials = not throttled and "invalid email/password" in raw_msg
+                if throttled:
+                    friendly = "Apple is temporarily limiting sign-in attempts."
+                elif invalid_credentials:
                     clear_apple_credentials()
-                    friendly = "Invalid Apple ID or password. Saved credentials were cleared so you can retry."
-                elif "503" in raw_msg or "-900007" in raw_msg:
-                    friendly = "Apple temporarily throttled login requests. Wait 2-3 minutes and try again."
+                    friendly = "Apple ID or password didn't match."
                 else:
                     friendly = sanitize_error(exc, 220) or "Apple iCloud authentication failed."
                 with self._lock:
                     self._mgr = None
                     self._state = "failed"
                     self._error = friendly
+                    self._invalid_credentials = invalid_credentials
+                    self._retry_at = time.time() + ICLOUD_RETRY_SECONDS if throttled else None
                     self._message = friendly
                 if events is not None:
                     events.publish("icloud_auth_failed", {"message": friendly}, level="error")
@@ -723,7 +750,7 @@ class ICloudWebAuthManager:
             if events is not None:
                 events.publish("icloud_auth_completed", {"message": self._message}, level="success")
         except ICloudAuthError as exc:
-            friendly = sanitize_error(exc, 200) or "Apple 2FA code was rejected."
+            friendly = sanitize_text(exc, 200) or "Apple 2FA code was rejected."
             with self._lock:
                 self._error = friendly
                 self._message = friendly
@@ -770,7 +797,7 @@ class ICloudWebAuthManager:
             if events is not None:
                 events.publish("icloud_auth_completed", {"message": self._message}, level="success")
         except ICloudAuthError as exc:
-            friendly = sanitize_error(exc, 200) or "Apple 2SA code was rejected."
+            friendly = sanitize_text(exc, 200) or "Apple 2SA code was rejected."
             with self._lock:
                 self._error = friendly
                 self._message = friendly
@@ -783,6 +810,7 @@ class ICloudWebAuthManager:
             self._state = "idle"
             self._devices = []
             self._error = None
+            self._invalid_credentials = False
             self._message = ""
         if mgr is not None:
             try:

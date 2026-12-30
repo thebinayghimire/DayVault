@@ -10,13 +10,21 @@ Tests for beginner onboarding flows:
 import asyncio
 import http.client
 import json
+import re
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import SessionPasswordNeededError
+from pyicloud.exceptions import PyiCloudAPIResponseException
+from telethon.errors import (
+    FloodWaitError,
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+)
 
 from dayvault.events import EventBus
 from dayvault.icloud import ICloudAuthError
@@ -262,11 +270,77 @@ def test_icloud_web_auth_2fa_and_invalid_password_cleanup():
         )
         assert _wait_until(lambda: mgr.snapshot()["state"] == "failed")
         mock_clear.assert_called_once()
-        assert "Invalid Apple ID or password" in (mgr.snapshot()["error"] or "")
+        assert mgr.snapshot()["invalid_credentials"] is True
+        assert mgr.snapshot()["error"] == "Apple ID or password didn't match."
+
+
+def test_icloud_web_auth_throttle_reports_and_enforces_retry_deadline(monkeypatch):
+    events = EventBus()
+    manager = ICloudWebAuthManager()
+    provider = MagicMock()
+    throttled = ICloudAuthError("Failed to initiate Apple sign-in")
+    throttled.__cause__ = PyiCloudAPIResponseException("Service unavailable", "-900007")
+    provider.begin_auth.side_effect = [throttled, {"state": "needs_2fa"}]
+    factory = MagicMock(return_value=provider)
+    now = 1000
+    monkeypatch.setattr("dayvault.web_auth.time.time", lambda: now)
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    clear_credentials = MagicMock()
+    monkeypatch.setattr("dayvault.web_auth.clear_apple_credentials", clear_credentials)
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", MagicMock())
+
+    def start():
+        return manager.start(
+            events, apple_id="user@example.com", password="password", manager_factory=factory
+        )
+
+    start()
+    assert _wait_until(lambda: manager.snapshot()["state"] == "failed")
+    assert manager.snapshot()["retry_at"] == 1120
+    assert manager.snapshot()["invalid_credentials"] is False
+    assert start()["state"] == "failed"
+    factory.assert_called_once()
+    clear_credentials.assert_not_called()
+
+    now = 1120
+    start()
+    assert _wait_until(lambda: manager.snapshot()["state"] == "needs_2fa")
+    assert manager.snapshot()["retry_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("exception", "state", "message"),
+    [
+        (PhoneCodeInvalidError(None), "needs_code",
+         "That code didn't match. Please check Telegram or your SMS and try again."),
+        (PhoneCodeExpiredError(None), "failed",
+         "That code expired. Click 'Send Code' to get a fresh one."),
+        (FloodWaitError(None, capture=12), "needs_code",
+         "Too many attempts. Please wait 12 seconds and try again."),
+    ],
+)
+def test_telegram_code_errors_keep_the_correct_retry_path(auth_web_server, monkeypatch, exception, state, message):
+    host, port, _app = auth_web_server
+    client = _FakeDayVaultClient()
+    client.client.sign_in = AsyncMock(side_effect=exception)
+    monkeypatch.setattr("dayvault.web_auth.DayVaultTelegramClient", lambda **kwargs: client)
+    monkeypatch.setattr("dayvault.web_auth.telegram_readiness", lambda: {"has_keys": True})
+    monkeypatch.setattr("dayvault.web_auth.TelegramWebAuthManager._resolve_api_keys", lambda self: (12345, "fake"))
+
+    prefix = "/api/auth/telegram"
+    assert _http_json(host, port, "POST", f"{prefix}/phone", {"phone": "+14155550123"})[0] == 202
+    assert _wait_until(lambda: _http_json(host, port, "GET", f"{prefix}/status")[1]["state"] == "needs_code")
+    status, snap = _http_json(host, port, "POST", f"{prefix}/code", {"code": "12345"})
+    assert status == 200
+    assert snap["state"] == state
+    assert snap["error"] == message
+    assert client.client.flood_sleep_threshold == 0
+    assert client.disconnected is (state == "failed")
 
 
 @pytest.fixture
-def auth_web_server(tmp_path):
+def auth_web_server(tmp_path, monkeypatch):
+    monkeypatch.setattr("dayvault.sources.gphotos_source.DEFAULT_GPHOTOS_SESSION_DIR", tmp_path / "gphotos")
     tracker = UploadTracker(db_path=tmp_path / "dayvault.db")
     settings = SettingsStore(path=tmp_path / "settings.json")
     events = EventBus(history_size=50)
@@ -376,3 +450,234 @@ def test_installer_and_bundler_scripts_exist_and_executable():
         script = root / rel
         assert script.exists(), f"{rel} missing"
         assert script.stat().st_mode & 0o111, f"{rel} not executable"
+
+
+@pytest.fixture
+def auth_browser(auth_web_server):
+    playwright = pytest.importorskip("playwright.sync_api")
+    host, port, app = auth_web_server
+    with playwright.sync_playwright() as driver:
+        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if chrome.exists():
+            browser = driver.chromium.launch(executable_path=str(chrome))
+        elif Path(driver.chromium.executable_path).is_file():
+            browser = driver.chromium.launch()
+        else:
+            pytest.skip("Chrome or Playwright Chromium is required for browser auth tests")
+        try:
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            yield page, playwright.expect, f"http://{host}:{port}", app
+            assert errors == []
+        finally:
+            browser.close()
+
+
+def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatch):
+    page, expect, url, app = auth_browser
+    monkeypatch.setattr("dayvault.web_auth.QR_STEP_SECONDS", 2)
+    monkeypatch.setattr("dayvault.web_auth.telegram_readiness", lambda: {"has_keys": True})
+    monkeypatch.setattr("dayvault.web_auth.TelegramWebAuthManager._resolve_api_keys", lambda self: (12345, "fake"))
+    monkeypatch.setattr("dayvault.web_auth.enforce_session_permissions", lambda: None)
+    monkeypatch.setattr("dayvault.web_auth.audit_session_permissions", lambda: None)
+
+    qr = _FakeQRLogin()
+
+    async def wait_for_scan(timeout):
+        await asyncio.sleep(timeout)
+        raise asyncio.TimeoutError
+
+    qr.wait = wait_for_scan
+    qr_client = _FakeDayVaultClient()
+    qr_client.client.qr_login = AsyncMock(return_value=qr)
+    phone_client = _FakeDayVaultClient()
+    phone_client.client.sign_in = AsyncMock(side_effect=[
+        PhoneCodeInvalidError(None),
+        SessionPasswordNeededError(None),
+        PasswordHashInvalidError(None),
+        None,
+    ])
+    clients = iter([qr_client, phone_client])
+    monkeypatch.setattr("dayvault.web_auth.DayVaultTelegramClient", lambda **kwargs: next(clients))
+
+    requests = []
+    page.on("request", lambda request: requests.append(request.url) if request.method == "POST" else None)
+    page.goto(url)
+    page.locator("#connectTelegramBtn").click()
+    expect(page.locator("#tgQrImg")).to_be_visible()
+    expect(page.locator("#tgQrStatusText")).to_contain_text("Refreshes in")
+    first_qr = page.locator("#tgQrImg").get_attribute("src")
+    expect(page.locator("#tgQrImg")).not_to_have_attribute("src", first_qr)
+    assert requests.count(f"{url}/api/auth/telegram/qr") == 1
+    expect(page.locator("#tgKeysSection")).to_be_hidden()
+    page.locator("#editTgKeysBtn").click()
+    expect(page.locator("#tgKeysSection")).to_be_visible()
+    page.locator("#editTgKeysBtn").click()
+
+    page.locator("#showTgPhoneBtn").click()
+    expect(page.locator("#tgQrBox")).to_be_hidden()
+    expect(page.locator("#tgPhoneInput")).to_be_focused()
+    page.locator("#tgPhoneInput").fill("+977 9812345678")
+    page.locator("#sendTgPhoneBtn").click()
+    expect(page.locator("#tgCodeInput")).to_be_focused()
+    page.locator("#tgCodeInput").fill("123 45")
+    expect(page.locator("#tgAuthFeedback")).to_contain_text("That code didn't match.")
+    expect(page.locator("#tgCodeInput")).to_be_focused()
+    assert requests.count(f"{url}/api/auth/telegram/code") == 1
+
+    page.locator("#tgCodeInput").fill("54321")
+    expect(page.locator("#tgPasswordInput")).to_be_focused()
+    page.locator("#tgPasswordInput").fill("wrong")
+    page.locator("#verifyTgPasswordBtn").click()
+    expect(page.locator("#tgAuthFeedback")).to_contain_text("Incorrect Telegram 2FA password.")
+    page.locator("#tgPasswordInput").fill("correct")
+    page.locator("#tgPasswordInput").press("Enter")
+    expect(page.locator("#tgAuthFeedback")).to_contain_text("Connected to Telegram")
+    assert app.telegram_auth.snapshot()["state"] == "completed"
+    assert qr_client.disconnected
+    assert phone_client.client.sent_phones == ["+9779812345678"]
+
+
+def test_browser_icloud_recovers_from_bad_credentials_and_throttling(auth_browser, monkeypatch):
+    from types import SimpleNamespace
+
+    page, expect, url, app = auth_browser
+    now = time.time()
+    monkeypatch.setattr("dayvault.web_auth.time", SimpleNamespace(time=lambda: now))
+    provider = MagicMock()
+    provider.begin_auth.side_effect = [
+        ICloudAuthError("Invalid email/password combination."),
+        ICloudAuthError("Apple returned 503 (-900007)"),
+        {"state": "needs_2fa"},
+    ]
+    provider.submit_2fa_code.side_effect = [ICloudAuthError("Code was rejected."), None]
+    monkeypatch.setattr("dayvault.web_auth.ICloudPhotosManager", lambda **kwargs: provider)
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", MagicMock())
+    monkeypatch.setattr("dayvault.web_auth.clear_apple_credentials", MagicMock())
+
+    page.clock.install()
+    page.goto(url)
+    page.locator("#connectIcloudBtn").click()
+    expect(page.locator("#icAppleIdInput")).to_be_focused()
+    page.locator("#icAppleIdInput").fill("user@example.com")
+    password = page.locator("#icPasswordInput")
+    password.fill("wrong")
+    password.press("Enter")
+    expect(page.locator("#icAuthFeedback")).to_have_text("Apple ID or password didn't match.")
+    expect(password).to_have_value("")
+    expect(password).to_be_focused()
+
+    password.fill("correct")
+    page.locator("#startIcAuthBtn").click()
+    expect(page.locator("#icRetryCountdown")).to_have_text(re.compile(r"Try again in [12]:\d{2}\."))
+    expect(page.locator("#startIcAuthBtn")).to_be_disabled()
+    now += 121
+    page.clock.fast_forward(121000)
+    expect(page.locator("#startIcAuthBtn")).to_be_enabled()
+
+    password.fill("correct")
+    page.locator("#startIcAuthBtn").click()
+    code = page.locator("#ic2faInput")
+    expect(code).to_be_focused()
+    code.fill("123 456")
+    expect(page.locator("#icAuthFeedback")).to_have_text("Code was rejected.")
+    provider.submit_2fa_code.assert_called_once_with("123456")
+    expect(code).to_be_focused()
+    code.fill("654321")
+    expect(page.locator("#icAuthFeedback")).to_contain_text("Apple 2FA verified.")
+    assert app.icloud_auth.snapshot()["state"] == "completed"
+
+
+def test_browser_icloud_legacy_verification_preserves_device_choice(auth_browser, monkeypatch):
+    page, expect, url, app = auth_browser
+    provider = MagicMock()
+    provider.begin_auth.return_value = {
+        "state": "needs_2sa",
+        "devices": [{"index": 0, "name": "Home"}, {"index": 1, "name": "Mobile"}],
+    }
+    monkeypatch.setattr("dayvault.web_auth.ICloudPhotosManager", lambda **kwargs: provider)
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", MagicMock())
+
+    page.goto(url)
+    page.locator("#connectIcloudBtn").click()
+    page.locator("#icAppleIdInput").fill("user@example.com")
+    page.locator("#icPasswordInput").fill("correct")
+    page.locator("#startIcAuthBtn").click()
+    select = page.locator("#ic2saDeviceSelect")
+    expect(select).to_be_focused()
+    select.select_option("1")
+    page.locator("#sendIc2saBtn").click()
+    code = page.locator("#ic2saCodeInput")
+    expect(code).to_be_focused()
+    expect(select).to_have_value("1")
+    code.fill("9876")
+    page.locator("#verifyIc2saBtn").click()
+    expect(page.locator("#icAuthFeedback")).to_contain_text("Apple 2SA verified.")
+    provider.send_2sa_code.assert_called_once_with(1)
+    provider.submit_2sa_code.assert_called_once_with(1, "9876")
+    assert app.icloud_auth.snapshot()["state"] == "completed"
+
+
+@pytest.mark.parametrize("use_sse", [True, False])
+def test_browser_google_sign_in_feedback_and_retry(auth_browser, monkeypatch, use_sse):
+    from dayvault.sources.gphotos_source import GooglePhotosAuthError
+
+    page, expect, url, app = auth_browser
+    app.settings.update({"media_source": "gphotos"})
+    finish = threading.Event()
+    retry = threading.Event()
+    connected = threading.Event()
+    calls = []
+
+    class FakeGooglePhotos:
+        def authenticate(self, interactive=False):
+            calls.append(interactive)
+            if len(calls) == 1:
+                finish.wait(20)
+                raise GooglePhotosAuthError("Google Photos sign-in window was closed before completing.")
+            if not retry.wait(20):
+                raise GooglePhotosAuthError("Test sign-in did not finish.")
+            connected.set()
+            return True
+
+        def _profile_has_cookies(self):
+            return connected.is_set()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("dayvault.sources.gphotos_source.GooglePhotosManager", FakeGooglePhotos)
+    if not use_sse:
+        page.route("**/api/events", lambda route: route.abort())
+
+    page.clock.install()
+    page.goto(url)
+    button = page.locator("#connectGphotosBtn")
+    button.click()
+    try:
+        expect(button).to_be_disabled()
+        expect(page.locator("#gphotosAuthSpinner")).to_be_visible()
+        expect(page.locator("#gphotosAuthMessage")).to_contain_text("Sign in to your Google account there.")
+        expect(page.locator("#gphotosAuthHelp")).to_be_hidden()
+        page.clock.fast_forward(16000)
+        expect(page.locator("#gphotosAuthHelp")).to_contain_text("bring the sign-in window forward")
+
+        if use_sse:
+            # Keep the fallback interval from firing while the provider finishes.
+            page.clock.pause_at(page.evaluate("Date.now() + 200"))
+        finish.set()
+        expect(button).to_have_text("Retry Google Photos")
+        expect(page.locator("#gphotosAuthMessage")).to_contain_text("window was closed")
+        button.click()
+        expect(button).to_be_disabled()
+        retry.set()
+        expect(button).to_have_text("Reconnect Google Photos")
+        expect(page.locator("#sourceStepsList")).to_contain_text("Google Photos: Connected.")
+        expect(page.locator("#gphotosAuthStatus")).to_be_hidden()
+        assert calls == [True, True]
+    finally:
+        finish.set()
+        retry.set()

@@ -259,6 +259,14 @@
           <button type="button" class="btn btn--ghost btn--sm" id="toggleDaemonBtn">Enable Background Start</button>
         </div>
 
+        <div class="gphotos-auth" id="gphotosAuthStatus" hidden>
+          <div class="gphotos-auth__row" role="status">
+            <span class="auth-spinner" id="gphotosAuthSpinner" aria-hidden="true" hidden></span>
+            <span id="gphotosAuthMessage"></span>
+          </div>
+          <p class="auth-drawer__hint" id="gphotosAuthHelp" hidden>Still waiting? Select Chrome in the Dock to bring the sign-in window forward. If the window is closed, use Retry Google Photos.</p>
+        </div>
+
         <!-- Inline Telegram Onboarding Drawer -->
         <div class="auth-drawer" id="telegramAuthDrawer" hidden>
           <div class="auth-drawer__head">
@@ -269,32 +277,10 @@
             <button type="button" class="btn btn--ghost btn--sm" id="closeTelegramDrawerBtn">Close</button>
           </div>
 
-          <div class="auth-drawer__section" id="tgKeysSection">
-            <div class="auth-drawer__hint">
-              <span>Need Telegram API keys?</span>
-              <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" class="auth-link">Open my.telegram.org</a>
-              <span>&rarr; <em>API development tools</em> &rarr; paste both values below:</span>
-            </div>
-            <textarea
-              class="auth-input auth-textarea"
-              id="tgKeysPasteInput"
-              rows="2"
-              placeholder="Paste api_id and api_hash (or the copied snippet from my.telegram.org)..."
-              autocomplete="off"
-              spellcheck="false"
-            ></textarea>
-            <div class="auth-row">
-              <input type="text" class="auth-input" id="tgApiIdInput" placeholder="App api_id (numbers)" inputmode="numeric" autocomplete="off" />
-              <input type="password" class="auth-input" id="tgApiHashInput" placeholder="App api_hash (32 chars)" autocomplete="off" />
-              <button type="button" class="btn btn--primary btn--sm" id="saveTgKeysBtn">Save Keys</button>
-            </div>
-          </div>
-
           <div class="auth-drawer__section" id="tgLoginSection" hidden>
             <div class="auth-mode-tabs">
-              <button type="button" class="btn btn--primary btn--sm" id="startTgQrBtn">Scan QR Code (Fastest)</button>
-              <button type="button" class="btn btn--ghost btn--sm" id="showTgPhoneBtn">Use Phone Number</button>
-              <button type="button" class="btn btn--ghost btn--sm" id="editTgKeysBtn">Change API Keys</button>
+              <button type="button" class="btn btn--primary btn--sm" id="startTgQrBtn" aria-pressed="true">Scan QR Code (Fastest)</button>
+              <button type="button" class="btn btn--ghost btn--sm" id="showTgPhoneBtn" aria-pressed="false">Use Phone Number</button>
             </div>
 
             <div class="auth-qr-box" id="tgQrBox" hidden>
@@ -302,33 +288,58 @@
               <div class="auth-qr-copy">
                 <strong>Scan with Telegram on your phone</strong>
                 <p>Open Telegram &rarr; <em>Settings</em> &rarr; <em>Devices</em> &rarr; <em>Link Desktop Device</em>.</p>
-                <p class="auth-status-text" id="tgQrStatusText">Waiting for scan...</p>
+                <p class="auth-status-text" id="tgQrStatusText"></p>
               </div>
             </div>
 
+            <button type="button" class="btn btn--ghost btn--sm auth-qr-retry" id="retryTgQrBtn" hidden>Generate QR Code</button>
+
             <div class="auth-subpanel" id="tgPhoneBox" hidden>
-              <div class="auth-row">
-                <input type="tel" class="auth-input" id="tgPhoneInput" placeholder="+14155550123 (international format)" autocomplete="tel" />
-                <button type="button" class="btn btn--primary btn--sm" id="sendTgPhoneBtn">Send Code</button>
-              </div>
+              <p class="auth-drawer__hint" id="tgPhoneHint">Include the country code, for example +1 or +977.</p>
+              <form class="auth-row" id="tgPhoneForm">
+                <input type="tel" class="auth-input" id="tgPhoneInput" aria-label="Phone number" aria-describedby="tgPhoneHint" placeholder="+14155550123" autocomplete="tel" />
+                <button type="submit" class="btn btn--primary btn--sm" id="sendTgPhoneBtn">Send Code</button>
+              </form>
             </div>
 
             <div class="auth-subpanel" id="tgCodeBox" hidden>
-              <div class="auth-row">
-                <input type="text" class="auth-input" id="tgCodeInput" placeholder="Telegram verification code" inputmode="numeric" autocomplete="one-time-code" />
-                <button type="button" class="btn btn--primary btn--sm" id="verifyTgCodeBtn">Verify Code</button>
-              </div>
+              <form class="auth-row" id="tgCodeForm">
+                <input type="text" class="auth-input" id="tgCodeInput" aria-label="5-digit Telegram code" placeholder="Telegram verification code" inputmode="numeric" autocomplete="one-time-code" />
+                <button type="submit" class="btn btn--primary btn--sm" id="verifyTgCodeBtn">Verify Code</button>
+              </form>
             </div>
 
             <div class="auth-subpanel" id="tgPasswordBox" hidden>
-              <div class="auth-row">
-                <input type="password" class="auth-input" id="tgPasswordInput" placeholder="Telegram 2FA cloud password" autocomplete="current-password" />
-                <button type="button" class="btn btn--primary btn--sm" id="verifyTgPasswordBtn">Unlock Account</button>
-              </div>
+              <form class="auth-row" id="tgPasswordForm">
+                <input type="password" class="auth-input" id="tgPasswordInput" aria-label="Telegram cloud password" placeholder="Telegram 2FA cloud password" autocomplete="current-password" />
+                <button type="submit" class="btn btn--primary btn--sm" id="verifyTgPasswordBtn">Unlock Account</button>
+              </form>
             </div>
           </div>
 
-          <p class="auth-feedback" id="tgAuthFeedback" hidden></p>
+          <button type="button" class="btn btn--ghost btn--sm auth-advanced" id="editTgKeysBtn" aria-expanded="false" aria-controls="tgKeysSection" hidden>Use custom Telegram API keys (Advanced)</button>
+          <div class="auth-drawer__section" id="tgKeysSection" hidden>
+            <div class="auth-drawer__hint">
+              <span>Need Telegram API keys?</span>
+              <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer" class="auth-link">Open my.telegram.org</a>
+              <span>&rarr; <em>API development tools</em> &rarr; paste both values below:</span>
+            </div>
+            <textarea
+              class="auth-input auth-textarea"
+              id="tgKeysPasteInput" aria-label="Telegram API credentials"
+              rows="2"
+              placeholder="Paste api_id and api_hash (or the copied snippet from my.telegram.org)..."
+              autocomplete="off"
+              spellcheck="false"
+            ></textarea>
+            <div class="auth-row">
+              <input type="text" class="auth-input" id="tgApiIdInput" aria-label="Telegram API ID" placeholder="App api_id (numbers)" inputmode="numeric" autocomplete="off" />
+              <input type="password" class="auth-input" id="tgApiHashInput" aria-label="Telegram API hash" placeholder="App api_hash (32 chars)" autocomplete="off" />
+              <button type="button" class="btn btn--primary btn--sm" id="saveTgKeysBtn">Save Keys</button>
+            </div>
+          </div>
+
+          <p class="auth-feedback" id="tgAuthFeedback" role="status" hidden></p>
         </div>
 
         <!-- Inline Apple iCloud Onboarding Drawer -->
@@ -336,40 +347,41 @@
           <div class="auth-drawer__head">
             <div>
               <strong class="auth-drawer__title">Connect Apple iCloud Photos</strong>
-              <p class="auth-drawer__sub">Stored securely in your macOS Keychain; 2FA runs directly on this Mac.</p>
+              <p class="auth-drawer__sub">DayVault saves your credentials in your Mac’s Keychain and uses them to sign in to Apple.</p>
             </div>
             <button type="button" class="btn btn--ghost btn--sm" id="closeIcloudDrawerBtn">Close</button>
           </div>
 
           <div class="auth-drawer__section" id="icCredsBox">
-            <div class="auth-row">
-              <input type="email" class="auth-input" id="icAppleIdInput" placeholder="Apple ID (email)" autocomplete="email" />
-              <input type="password" class="auth-input" id="icPasswordInput" placeholder="Apple ID password" autocomplete="current-password" />
-              <button type="button" class="btn btn--primary btn--sm" id="startIcAuthBtn">Sign In</button>
-            </div>
+            <form class="auth-row" id="icCredentialsForm">
+              <input type="email" class="auth-input" id="icAppleIdInput" aria-label="Apple ID email" placeholder="Apple ID (email)" autocomplete="email" />
+              <input type="password" class="auth-input" id="icPasswordInput" aria-label="Apple ID password" placeholder="Apple ID password" autocomplete="current-password" />
+              <button type="submit" class="btn btn--primary btn--sm" id="startIcAuthBtn">Continue</button>
+            </form>
           </div>
 
           <div class="auth-subpanel" id="ic2faBox" hidden>
             <p class="auth-drawer__hint">Enter the 6-digit verification code sent to your Apple devices:</p>
-            <div class="auth-row">
-              <input type="text" class="auth-input" id="ic2faInput" placeholder="6-digit Apple code" inputmode="numeric" maxlength="10" autocomplete="one-time-code" />
-              <button type="button" class="btn btn--primary btn--sm" id="verifyIc2faBtn">Verify 2FA</button>
-            </div>
+            <form class="auth-row" id="ic2faForm">
+              <input type="text" class="auth-input" id="ic2faInput" aria-label="6-digit Apple code" placeholder="6-digit Apple code" inputmode="numeric" autocomplete="one-time-code" />
+              <button type="submit" class="btn btn--primary btn--sm" id="verifyIc2faBtn">Verify 2FA</button>
+            </form>
           </div>
 
           <div class="auth-subpanel" id="ic2saBox" hidden>
             <p class="auth-drawer__hint">Choose a trusted device for Apple Two-Step Authentication:</p>
             <div class="auth-row">
-              <select class="auth-input" id="ic2saDeviceSelect"></select>
+              <select class="auth-input" id="ic2saDeviceSelect" aria-label="Trusted Apple device"></select>
               <button type="button" class="btn btn--ghost btn--sm" id="sendIc2saBtn">Send Code</button>
             </div>
-            <div class="auth-row">
-              <input type="text" class="auth-input" id="ic2saCodeInput" placeholder="2SA verification code" inputmode="numeric" autocomplete="one-time-code" />
-              <button type="button" class="btn btn--primary btn--sm" id="verifyIc2saBtn">Verify Code</button>
-            </div>
+            <form class="auth-row" id="ic2saForm">
+              <input type="text" class="auth-input" id="ic2saCodeInput" aria-label="Apple two-step verification code" placeholder="2SA verification code" inputmode="numeric" autocomplete="one-time-code" />
+              <button type="submit" class="btn btn--primary btn--sm" id="verifyIc2saBtn">Verify Code</button>
+            </form>
           </div>
 
-          <p class="auth-feedback" id="icAuthFeedback" hidden></p>
+          <p class="auth-feedback" id="icAuthFeedback" role="status" hidden></p>
+          <p class="auth-status-text auth-drawer__hint" id="icRetryCountdown" hidden></p>
         </div>
       </div>
     </section>

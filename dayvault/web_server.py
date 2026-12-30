@@ -437,15 +437,13 @@ class WebApp:
     ) -> None:
         from dayvault.sources.gphotos_source import end_interactive_gphotos_auth
 
-        was_in_progress = False
         with self._gphotos_auth_lock:
-            was_in_progress = self._gphotos_auth_in_progress
+            if self._gphotos_auth_in_progress:
+                end_interactive_gphotos_auth()
             self._gphotos_auth_in_progress = False
             if result is not None:
                 self._gphotos_auth_last_result = result
                 self._gphotos_auth_last_message = message
-        if was_in_progress:
-            end_interactive_gphotos_auth()
 
     def gphotos_auth_in_progress(self) -> bool:
         with self._gphotos_auth_lock:
@@ -454,6 +452,14 @@ class WebApp:
     def gphotos_auth_last_result(self) -> Tuple[Optional[str], str]:
         with self._gphotos_auth_lock:
             return self._gphotos_auth_last_result, self._gphotos_auth_last_message
+
+    def gphotos_auth_status(self) -> Tuple[bool, Optional[str], str]:
+        with self._gphotos_auth_lock:
+            return (
+                self._gphotos_auth_in_progress,
+                self._gphotos_auth_last_result,
+                self._gphotos_auth_last_message,
+            )
 
     def inventory(self) -> Dict[str, Any]:
         with self._inventory_lock:
@@ -1909,7 +1915,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         engine = status.get("sync", {}).get("engine", {})
         settings = status.get("settings", {})
         gphotos = self._gphotos_health_summary(engine)
-        last_result, last_message = app.gphotos_auth_last_result()
+        auth_in_progress, last_result, last_message = app.gphotos_auth_status()
 
         tg_ready: Dict[str, Any] = {}
         ic_ready: Dict[str, Any] = {}
@@ -1945,7 +1951,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             "gphotos_append_only": bool(settings.get("gphotos_append_only", True)),
             "gphotos_include_older": bool(settings.get("gphotos_include_older", False)),
             "gphotos_sync_after": settings.get("gphotos_sync_after") or "",
-            "gphotos_auth_in_progress": app.gphotos_auth_in_progress(),
+            "gphotos_auth_in_progress": auth_in_progress,
             "gphotos_auth_last_result": last_result,
             "gphotos_auth_last_message": last_message,
             "telegram_connected": telegram_connected,
@@ -2104,6 +2110,8 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, **snap})
 
     def _cancel_telegram_auth(self) -> None:
+        if self.headers.get("Content-Length") not in (None, "0"):
+            self._read_json()
         snap = self.app.telegram_auth.cancel(self.app.loop)
         self.send_json(200, {"ok": True, **snap})
 
@@ -2260,7 +2268,11 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 final_message = "Google Photos connected and ready for append-only sync."
             except Exception as exc:
                 success = False
-                error_message = sanitize_error(exc, 240)
+                error_message = (
+                    sanitize_text(exc, 240)
+                    if isinstance(exc, GooglePhotosAuthError)
+                    else sanitize_error(exc, 240)
+                )
                 final_message = error_message or "Google Photos sign-in failed."
             finally:
                 if owns_manager and mgr is not None:
