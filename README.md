@@ -20,11 +20,15 @@ Paste this single command into Terminal on macOS:
 curl -fsSL https://raw.githubusercontent.com/thebinayghimire/DayVault/main/install.sh | bash
 ```
 
-The installer sets up Python and an isolated environment in `~/.dayvault/app`. It starts DayVault as a macOS background service and opens the dashboard once it is ready. DayVault keeps running after Terminal closes and starts again when you log in after restarting your Mac.
+The installer sets up DayVault in `~/.dayvault/app`, starts its macOS background service, and opens the dashboard. You can close Terminal after installation. DayVault starts again when you log in after a Mac restart.
 
 1. Enter your name and connect **Apple iCloud Photos**, **Google Photos**, or both.
 2. Connect **Telegram** by scanning the QR code or signing in with your phone number.
 3. Turn on **Auto-Backup** to back up automatically while your Mac is awake and online.
+
+**Already using DayVault?** Rerun the same command to upgrade the default GitHub installation and move a Terminal-run dashboard to the background service. Your settings, connected accounts, and backup history are preserved.
+
+To check for new media about once a minute, choose **Near real time** under **Settings → General → Backup schedule**. New installs use this schedule by default. An upgrade keeps your saved schedule.
 
 Run `dayvault` anytime to reopen the dashboard, or build a clickable macOS `DayVault.app` or `DayVault.dmg` with `./packaging/build_app.sh`.
 
@@ -167,7 +171,7 @@ dayvault test
 dayvault web
 ```
 
-Open [http://127.0.0.1:8080](http://127.0.0.1:8080) in your browser. Automatic synchronization starts **off** by default until you enable it in the dashboard's **Schedule** settings.
+Open the dashboard URL printed in Terminal, usually [http://127.0.0.1:8080](http://127.0.0.1:8080). Automatic backups begin when you enable **Auto-Backup** on Home or in **Settings → General**.
 
 ---
 
