@@ -8,7 +8,8 @@ set -euo pipefail
 
 REPO_SLUG="${DAYVAULT_REPO_SLUG:-thebinayghimire/DayVault}"
 REPO_URL="${DAYVAULT_REPO_URL:-https://github.com/$REPO_SLUG.git}"
-TARBALL_URL="${DAYVAULT_TARBALL_URL:-https://github.com/$REPO_SLUG/archive/refs/heads/main.tar.gz}"
+REPO_REF="${DAYVAULT_REPO_REF:-}"
+TARBALL_URL="${DAYVAULT_TARBALL_URL:-https://github.com/$REPO_SLUG/archive/refs/heads/${REPO_REF:-main}.tar.gz}"
 INSTALL_DIR="${DAYVAULT_INSTALL_DIR:-$HOME/.dayvault/app}"
 BIN_DIR="${DAYVAULT_BIN_DIR:-$HOME/.local/bin}"
 NO_LAUNCH="${DAYVAULT_NO_LAUNCH:-0}"
@@ -71,15 +72,38 @@ find_uv() {
 mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
 
 # 1. Obtain DayVault source without requiring git / Xcode Command Line Tools.
-if [[ -f "./pyproject.toml" && -d "./dayvault" ]]; then
+if [[ -z "$REPO_REF" && -f "./pyproject.toml" && -d "./dayvault" ]]; then
   echo "==> Installing DayVault from current directory..."
   INSTALL_DIR="$(pwd)"
 elif [[ -d "$INSTALL_DIR/.git" ]] && has_xcode_clt && command -v git >/dev/null 2>&1; then
   echo "==> Updating DayVault in $INSTALL_DIR..."
-  git -C "$INSTALL_DIR" pull --ff-only --quiet || true
+  if [[ -n "$REPO_REF" ]]; then
+    remote_ref="refs/remotes/origin/$REPO_REF"
+    if ! git -C "$INSTALL_DIR" config --get-all remote.origin.fetch | grep -Fxq \
+      -e '+refs/heads/*:refs/remotes/origin/*' -e 'refs/heads/*:refs/remotes/origin/*' \
+      -e "+refs/heads/$REPO_REF:$remote_ref" -e "refs/heads/$REPO_REF:$remote_ref"; then
+      git -C "$INSTALL_DIR" remote set-branches --add origin "$REPO_REF"
+    fi
+    git -C "$INSTALL_DIR" fetch --quiet origin "refs/heads/$REPO_REF:$remote_ref"
+    if [[ "$(git -C "$INSTALL_DIR" branch --show-current)" != "$REPO_REF" ]]; then
+      if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/heads/$REPO_REF"; then
+        git -C "$INSTALL_DIR" checkout --quiet "$REPO_REF"
+      else
+        git -C "$INSTALL_DIR" checkout --quiet -b "$REPO_REF" "$remote_ref"
+      fi
+    fi
+    git -C "$INSTALL_DIR" merge --ff-only --quiet "$remote_ref"
+    git -C "$INSTALL_DIR" branch --quiet --set-upstream-to="origin/$REPO_REF" "$REPO_REF"
+  else
+    git -C "$INSTALL_DIR" pull --ff-only --quiet
+  fi
 elif has_xcode_clt && command -v git >/dev/null 2>&1 && [[ ! -d "$INSTALL_DIR" ]]; then
   echo "==> Downloading DayVault to $INSTALL_DIR..."
-  git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+  if [[ -n "$REPO_REF" ]]; then
+    git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR"
+  else
+    git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+  fi
 else
   echo "==> Downloading DayVault archive to $INSTALL_DIR..."
   TMP_DIR="$(mktemp -d)"
@@ -93,6 +117,8 @@ else
   fi
   rm -rf "$INSTALL_DIR"
   mv "$EXTRACTED_DIR" "$INSTALL_DIR"
+  rm -rf "$TMP_DIR"
+  trap - EXIT
 fi
 
 cd "$INSTALL_DIR"
@@ -148,5 +174,5 @@ if [[ "$NO_LAUNCH" == "1" ]]; then
   exit 0
 fi
 
-echo "Opening DayVault in your browser..."
-exec "$INSTALL_DIR/.venv/bin/dayvault" web --open
+echo "==> Starting DayVault in the background..."
+exec "$INSTALL_DIR/.venv/bin/dayvault" install-daemon --open

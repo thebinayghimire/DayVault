@@ -10,11 +10,14 @@ available. No credentials or secrets are ever written to the plist or logs.
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +27,8 @@ DEFAULT_LABEL = "com.dayvault.web"
 DEFAULT_PORT = 8080
 DEFAULT_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{DEFAULT_LABEL}.plist"
 DEFAULT_LOG_DIR = Path.home() / ".dayvault" / "logs"
+WEB_LOCK_PATH = Path.home() / ".dayvault" / "web.lock"
+DASHBOARD_ADDRESS_PATH = WEB_LOCK_PATH.with_name("web-address.json")
 
 
 class DaemonError(Exception):
@@ -42,6 +47,7 @@ def build_plist(
     port: int = DEFAULT_PORT,
     log_dir: Optional[str | Path] = None,
     environment: Optional[Dict[str, str]] = None,
+    allow_port_fallback: bool = False,
 ) -> Dict[str, Any]:
     """Return a plist dictionary for the DayVault web service."""
     python = str(python_executable or sys.executable)
@@ -55,17 +61,12 @@ def build_plist(
     if environment:
         env.update({str(key): str(value) for key, value in environment.items()})
 
+    arguments = [python, "-m", "dayvault", "web", "--daemon", "--port", str(int(port))]
+    if allow_port_fallback:
+        arguments.append("--port-fallback")
     return {
         "Label": label,
-        "ProgramArguments": [
-            python,
-            "-m",
-            "dayvault",
-            "web",
-            "--daemon",
-            "--port",
-            str(int(port)),
-        ],
+        "ProgramArguments": arguments,
         "WorkingDirectory": str(workdir),
         "EnvironmentVariables": env,
         "RunAtLoad": True,
@@ -140,12 +141,13 @@ def install_agent(
     log_dir: Optional[str | Path] = None,
     runner=subprocess.run,
     force: bool = False,
+    take_over_dashboard: bool = False,
 ) -> Dict[str, Any]:
     """
     Install and load the LaunchAgent.
 
-    This is an explicit user action (``dayvault install-daemon``); it is never
-    called automatically by the app.
+    The GitHub installer can hand an existing foreground dashboard over to
+    launchd before loading the service.
     """
     target = Path(plist_path or DEFAULT_PLIST_PATH).expanduser()
     logs = Path(log_dir or DEFAULT_LOG_DIR).expanduser()
@@ -163,6 +165,8 @@ def install_agent(
     # Unload an existing instance first to make reinstall deterministic.
     if target.exists():
         _run(["launchctl", "bootout", launch_domain(), str(target)], runner=runner)
+    if take_over_dashboard:
+        stop_running_dashboard()
 
     plist = build_plist(
         label=label,
@@ -170,6 +174,7 @@ def install_agent(
         working_directory=working_directory,
         port=port,
         log_dir=logs,
+        allow_port_fallback=take_over_dashboard,
     )
     written = write_plist(plist, target)
 
@@ -206,7 +211,7 @@ def uninstall_agent(
     """Unload and remove the LaunchAgent."""
     target = Path(plist_path or DEFAULT_PLIST_PATH).expanduser()
     _run(
-        ["launchctl", "bootout", launch_domain(), label],
+        ["launchctl", "bootout", f"{launch_domain()}/{label}"],
         runner=runner,
     )
     removed = False
@@ -301,3 +306,78 @@ def agent_status(
 def executable_available() -> bool:
     """Return True when launchctl exists on this Mac."""
     return shutil.which("launchctl") is not None
+
+
+def publish_dashboard_address(port: int) -> None:
+    """Publish the actual listener address while the web server owns its lock."""
+    path = DASHBOARD_ADDRESS_PATH
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    try:
+        temporary.write_text(json.dumps({"pid": os.getpid(), "port": port}), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def managed_dashboard_url(*, label: str = DEFAULT_LABEL) -> Optional[str]:
+    """Return the dashboard URL when the current LaunchAgent has opened its listener."""
+    try:
+        address = json.loads(DASHBOARD_ADDRESS_PATH.read_text(encoding="utf-8"))
+        pid, port = address["pid"], address["port"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if type(pid) is not int or pid <= 0 or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    status = agent_status(label=label)
+    if not status["running"] or status["pid"] != pid:
+        return None
+    return f"http://127.0.0.1:{port}"
+
+
+def wait_for_managed_dashboard(timeout: float = 45) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        url = managed_dashboard_url()
+        if url:
+            return url
+        time.sleep(0.25)
+    raise DaemonError(f"DayVault did not become ready. Check {DEFAULT_LOG_DIR / 'web.err.log'}.")
+
+
+def reopen_managed_dashboard() -> Optional[str]:
+    if url := managed_dashboard_url():
+        return url
+    if not DEFAULT_PLIST_PATH.exists():
+        return None
+    status = agent_status()
+    if not status["loaded"]:
+        return None
+    if not status["running"]:
+        _run(["launchctl", "kickstart", f"{launch_domain()}/{DEFAULT_LABEL}"])
+    return wait_for_managed_dashboard()
+
+
+def stop_running_dashboard(timeout: float = 45) -> None:
+    """Stop a dashboard that still has its web lock open, including older installs."""
+    try:
+        pid = int(WEB_LOCK_PATH.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return
+    if pid <= 0 or _run(
+        ["/usr/sbin/lsof", "-a", "-p", str(pid), "-t", str(WEB_LOCK_PATH)]
+    ).returncode:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.25)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        raise DaemonError(f"Could not stop the running dashboard: {sanitize_error(exc, 200)}") from exc
+    raise DaemonError("DayVault is still shutting down. Run the installer again once it has stopped.")

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from dayvault import daemon
 from dayvault.daemon import (
     DaemonError,
     agent_status,
@@ -81,6 +82,34 @@ def test_install_agent_runs_bootstrap(tmp_path):
     assert runner.calls[0][3].endswith("com.dayvault.web.plist")
 
 
+def test_installer_agent_replaces_foreground_dashboard_and_allows_port_fallback(tmp_path, monkeypatch):
+    actions = []
+
+    def run_launchctl(args, **kwargs):
+        actions.append(args[1])
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(daemon, "stop_running_dashboard", lambda: actions.append("stop-dashboard"))
+    target = tmp_path / "agent.plist"
+    write_plist(build_plist(), target)
+    install_agent(plist_path=target, log_dir=tmp_path / "logs", runner=run_launchctl, take_over_dashboard=True)
+
+    assert actions == ["bootout", "stop-dashboard", "bootstrap"]
+    assert "--port-fallback" in plistlib.loads(target.read_bytes())["ProgramArguments"]
+
+
+def test_managed_dashboard_address_must_belong_to_running_agent(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "DASHBOARD_ADDRESS_PATH", tmp_path / "web-address.json")
+    monkeypatch.setattr(daemon, "agent_status", lambda **kwargs: {"running": True, "pid": 130})
+    monkeypatch.setattr(daemon.os, "getpid", lambda: 129)
+    daemon.publish_dashboard_address(8181)
+    assert daemon.managed_dashboard_url() is None
+
+    monkeypatch.setattr(daemon.os, "getpid", lambda: 130)
+    daemon.publish_dashboard_address(8182)
+    assert daemon.managed_dashboard_url() == "http://127.0.0.1:8182"
+
+
 def test_install_agent_failure_removes_plist(tmp_path):
     runner = RecordingRunner(returncode=1, stderr="Bootstrap failed")
     target = tmp_path / "com.dayvault.web.plist"
@@ -118,7 +147,7 @@ def test_uninstall_agent_boots_out_and_removes(tmp_path):
     assert result["removed"] is True
     assert result["installed"] is False
     assert not target.exists()
-    assert runner.calls[0][:3] == ["launchctl", "bootout", f"gui/{__import__('os').getuid()}"]
+    assert runner.calls[0] == ["launchctl", "bootout", f"{daemon.launch_domain()}/{daemon.DEFAULT_LABEL}"]
 
 
 def test_parse_launchctl_status():

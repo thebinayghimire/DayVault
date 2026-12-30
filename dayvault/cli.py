@@ -1099,6 +1099,22 @@ def cmd_web(args):
     if getattr(args, "demo", False):
         return _cmd_web_demo(args)
 
+    from dayvault.daemon import (
+        DASHBOARD_ADDRESS_PATH,
+        DaemonError,
+        publish_dashboard_address,
+        reopen_managed_dashboard,
+    )
+
+    open_browser = getattr(args, "open", False) and sys.platform == "darwin"
+    if open_browser and not args.daemon and not args.no_scheduler and args.port is None:
+        try:
+            if url := reopen_managed_dashboard():
+                _open_dashboard(url)
+                return
+        except DaemonError as exc:
+            raise SystemExit(str(exc)) from exc
+
     from dayvault.coordinator import DayVaultEngine, SyncCoordinator
     from dayvault.events import EventBus
     from dayvault.notifications import Notifier
@@ -1256,26 +1272,23 @@ def cmd_web(args):
         if settings_store.get().get("fsevents_enabled", True):
             wal_watcher.start()
 
-        print(f"DayVault dashboard: http://{host}:{port}", file=sys.stderr)
-        if getattr(args, "open", False) and sys.platform == "darwin":
-            try:
-                import subprocess as _sp
-
-                _sp.Popen(
-                    ["open", f"http://{host}:{port}"],
-                    stdout=_sp.DEVNULL,
-                    stderr=_sp.DEVNULL,
-                )
-            except OSError:
-                pass
-        if args.daemon:
-            print("Running under launchd (no fork).", file=sys.stderr)
-        else:
-            print("Press Ctrl+C to stop.", file=sys.stderr)
-
         try:
+            url = f"http://{host}:{port}"
+            print(f"DayVault dashboard: {url}", file=sys.stderr)
+            if args.daemon:
+                publish_dashboard_address(port)
+                print("Running under launchd (no fork).", file=sys.stderr)
+            else:
+                print("Press Ctrl+C to stop.", file=sys.stderr)
+            if open_browser:
+                _open_dashboard(url)
             await stop_event.wait()
         finally:
+            if args.daemon:
+                try:
+                    DASHBOARD_ADDRESS_PATH.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("Could not remove the saved dashboard address.")
             wal_watcher.stop()
             web.stop()
             try:
@@ -1302,12 +1315,23 @@ def cmd_web(args):
         web.stop()
 
 
-def cmd_install_daemon(args):
-    """Install and load the DayVault LaunchAgent (explicit user action)."""
-    from dayvault.daemon import DaemonError, install_agent
+def _open_dashboard(url: str) -> None:
+    import subprocess
 
     try:
-        result = install_agent(port=args.port, force=args.force)
+        subprocess.run(["open", url], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        print(f"Open {url} in your browser.", file=sys.stderr)
+
+
+def cmd_install_daemon(args):
+    """Install and load the DayVault LaunchAgent (explicit user action)."""
+    from dayvault.daemon import DaemonError, install_agent, wait_for_managed_dashboard
+
+    open_browser = getattr(args, "open", False)
+    try:
+        result = install_agent(port=args.port, force=args.force, take_over_dashboard=open_browser)
+        url = wait_for_managed_dashboard() if open_browser else f"http://127.0.0.1:{args.port}"
     except DaemonError as exc:
         print(f"LaunchAgent installation failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -1316,9 +1340,12 @@ def cmd_install_daemon(args):
     print(f"  Label: {result['label']}")
     print(f"  Plist: {result['plist']}")
     print(f"  Logs:  {result['logs']}")
-    print(f"  URL:   http://127.0.0.1:{args.port}")
+    print(f"  URL:   {url}")
     print()
     print("Remove it later with: dayvault uninstall-daemon")
+    if open_browser:
+        print("Opening DayVault in your browser...")
+        _open_dashboard(url)
 
 
 def cmd_uninstall_daemon(args):
@@ -1519,6 +1546,7 @@ def main():
     parser_web = subparsers.add_parser("web", help="Run the local dashboard, scheduler, and sync service")
     parser_web.add_argument("--port", type=int, default=None, help="Loopback HTTP port (default: 8080; auto-selects a free port if busy)")
     parser_web.add_argument("--daemon", action="store_true", help="Run as a launchd-managed service (no fork)")
+    parser_web.add_argument("--port-fallback", action="store_true", help=argparse.SUPPRESS)
     parser_web.add_argument("--no-scheduler", action="store_true", help="Start the dashboard without automatic scheduling")
     parser_web.add_argument("--demo", action="store_true", help="Serve the isolated synthetic gallery demo (no Telegram or Photos access)")
     parser_web.add_argument("--open", action="store_true", help="Open the local dashboard in your default browser on startup")
@@ -1556,6 +1584,7 @@ def main():
     parser_install = subparsers.add_parser("install-daemon", help="Install and load the DayVault LaunchAgent")
     parser_install.add_argument("--port", type=int, default=8080, help="Loopback HTTP port (default: 8080)")
     parser_install.add_argument("--force", action="store_true", help="Replace an existing installation")
+    parser_install.add_argument("--open", action="store_true", help="Replace a foreground dashboard and open the background service in your browser")
     parser_install.set_defaults(func=cmd_install_daemon)
 
     parser_uninstall = subparsers.add_parser("uninstall-daemon", help="Unload and remove the DayVault LaunchAgent")

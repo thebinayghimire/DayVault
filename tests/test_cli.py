@@ -74,7 +74,35 @@ def test_installer_dashboard_launch(tmp_path, no_launch):
         assert "dayvault arg:" not in result.stdout
     else:
         assert result.stdout.splitlines()[-3:] == [
-            "Opening DayVault in your browser...",
-            "dayvault arg: web",
+            "==> Starting DayVault in the background...",
+            "dayvault arg: install-daemon",
             "dayvault arg: --open",
         ]
+
+
+def test_installer_cli_opens_actual_background_address(monkeypatch):
+    install = Mock(return_value={"label": "com.dayvault.web", "plist": "agent.plist", "logs": "logs"})
+    ready = Mock(return_value="http://127.0.0.1:8082")
+    browser = Mock()
+    monkeypatch.setattr("dayvault.daemon.install_agent", install)
+    monkeypatch.setattr("dayvault.daemon.wait_for_managed_dashboard", ready)
+    monkeypatch.setattr(cli, "_open_dashboard", browser)
+    monkeypatch.setattr(sys, "argv", ["dayvault", "install-daemon", "--open"])
+
+    cli.main()
+
+    install.assert_called_once_with(port=8080, force=False, take_over_dashboard=True)
+    ready.assert_called_once_with()
+    browser.assert_called_once_with("http://127.0.0.1:8082")
+
+
+def test_bare_cli_opens_running_background_dashboard(monkeypatch):
+    browser = Mock()
+    monkeypatch.setattr("dayvault.daemon.reopen_managed_dashboard", lambda: "http://127.0.0.1:8083")
+    monkeypatch.setattr(cli, "_open_dashboard", browser)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "argv", ["dayvault"])
+
+    cli.main()
+
+    browser.assert_called_once_with("http://127.0.0.1:8083")

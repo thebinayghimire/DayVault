@@ -20,13 +20,13 @@ Paste this single command into Terminal on macOS:
 curl -fsSL https://raw.githubusercontent.com/thebinayghimire/DayVault/main/install.sh | bash
 ```
 
-It checks for Python 3.10+ (installing via Homebrew if needed), sets up an isolated environment in `~/.dayvault/app`, and opens **http://127.0.0.1:8080** in your browser where you can:
+The installer sets up Python and an isolated environment in `~/.dayvault/app`. It starts DayVault as a macOS background service and opens the dashboard once it is ready. DayVault keeps running after Terminal closes and starts again when you log in after restarting your Mac.
 
-1. **Connect Telegram:** Click **Connect Telegram** and scan a **QR code** with the Telegram app on your phone (custom `my.telegram.org` keys are optional).
-2. **Connect your photos:** Sign in to **Apple iCloud Photos** (with 2FA in the dashboard), **Google Photos** (local browser sign-in), or both.
-3. **Turn on Auto-Sync & Background Start:** One click each—no extra Terminal commands needed.
+1. Enter your name and connect **Apple iCloud Photos**, **Google Photos**, or both.
+2. Connect **Telegram** by scanning the QR code or signing in with your phone number.
+3. Turn on **Auto-Backup** to back up automatically while your Mac is awake and online.
 
-After installation, start DayVault anytime by running `dayvault` (with no arguments), or build a clickable macOS `DayVault.app` / `DayVault.dmg` with `./packaging/build_app.sh`.
+Run `dayvault` anytime to reopen the dashboard, or build a clickable macOS `DayVault.app` or `DayVault.dmg` with `./packaging/build_app.sh`.
 
 ---
 
@@ -171,17 +171,16 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080) in your browser. Automatic s
 
 ---
 
-## Optional: Run automatically in the background (`launchd`)
+## Manage the background service
 
-Once you have verified `dayvault web` works in the foreground, you can install a macOS LaunchAgent so DayVault starts automatically at login:
+The GitHub installer registers a per-user macOS LaunchAgent. For a manual installation, use `dayvault install-daemon --open` to start the background service and open its dashboard.
 
 ```bash
-dayvault install-daemon          # writes and loads ~/Library/LaunchAgents/com.dayvault.web.plist
 dayvault daemon-status           # shows installed, loaded, and running PID state
 dayvault uninstall-daemon        # unloads and removes the LaunchAgent
 ```
 
-The LaunchAgent runs `python -m dayvault web --daemon --port 8080`, writes logs to `~/.dayvault/logs/`, and contains no secrets or credentials.
+The installer uses port `8080` when available and opens the actual dashboard address if it needs a different port. Background service logs are in `~/.dayvault/logs/`.
 
 ---
 
@@ -307,7 +306,7 @@ tests/                Automated pytest suite (mocked services, isolated temp DBs
 | `dayvault set-credentials` | Update Telegram API credentials in macOS Keychain |
 | `dayvault clear-credentials` | Remove Telegram credentials from macOS Keychain |
 | `dayvault web [--port 8080] [--no-scheduler] [--daemon] [--demo] [--open]` | Start the local web dashboard and sync scheduler |
-| `dayvault install-daemon [--port 8080] [--force]` | Install and load the `com.dayvault.web` LaunchAgent |
+| `dayvault install-daemon [--port 8080] [--force] [--open]` | Install and load the LaunchAgent. `--open` hands off a foreground dashboard and opens the background one. |
 | `dayvault daemon-status [--json]` | Inspect LaunchAgent installation and running state |
 | `dayvault uninstall-daemon` | Unload and remove the `com.dayvault.web` LaunchAgent |
 | `dayvault icloud-discover [--type all\|photos\|videos] [--limit 20]` | Inspect iCloud Photos items without downloading |
