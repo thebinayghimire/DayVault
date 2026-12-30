@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -631,6 +632,125 @@ def test_settings_get_and_update(web_env):
     )
     assert response.status == 400
     assert "schedule" in payload["error"]
+
+
+def test_onboarding_settings_are_available_in_status(web_env, monkeypatch):
+    monkeypatch.setattr(
+        "dayvault.web_server.DayVaultRequestHandler._gphotos_health_summary",
+        lambda self, engine: {"authenticated": False},
+    )
+    port = web_env["port"]
+    response, payload, _ = http_request(port, "GET", "/api/sources/status")
+    assert response.status == 200
+    assert payload["display_name"] == ""
+    assert payload["onboarding_completed"] is False
+
+    response, payload, _ = http_request(
+        port, "PATCH", "/api/settings",
+        body={"display_name": "  Alex  ", "onboarding_completed": True},
+    )
+    assert response.status == 200
+    assert payload["settings"]["display_name"] == "Alex"
+    assert payload["settings"]["onboarding_completed"] is True
+
+    response, payload, _ = http_request(
+        port, "PATCH", "/api/settings",
+        body={"display_name": "Changed", "onboarding_completed": 1},
+    )
+    assert response.status == 400
+    assert "onboarding_completed" in payload["error"]
+
+    response, payload, _ = http_request(port, "GET", "/api/sources/status")
+    assert response.status == 200
+    assert payload["display_name"] == "Alex"
+    assert payload["onboarding_completed"] is True
+    response, payload, _ = http_request(port, "GET", "/api/status")
+    assert response.status == 200
+    assert payload["settings"]["display_name"] == "Alex"
+    assert payload["settings"]["onboarding_completed"] is True
+
+
+@pytest.mark.parametrize(
+    ("first", "apple_state", "verification_route"),
+    [
+        ("icloud", "completed", None),
+        ("gphotos", "needs_2fa", "/api/auth/icloud/2fa"),
+        ("icloud", "needs_2sa", "/api/auth/icloud/2sa/verify"),
+    ],
+)
+def test_source_selection_follows_successful_web_auth(
+    web_env, monkeypatch, first, apple_state, verification_route
+):
+    app = web_env["app"]
+    port = web_env["port"]
+    # Keep engine readiness empty so the callbacks have to record successful
+    # connections before the engine picks them up.
+    coordinator_snapshot = app.coordinator.snapshot
+
+    def snapshot():
+        return {**coordinator_snapshot(), "engine": {}}
+
+    monkeypatch.setattr(app.coordinator, "snapshot", snapshot)
+    monkeypatch.setattr("dayvault.web_auth.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.web_auth.store_apple_credentials", Mock())
+    apple = Mock()
+    apple.begin_auth.return_value = {"state": apple_state}
+    monkeypatch.setattr("dayvault.web_auth.ICloudPhotosManager", Mock(return_value=apple))
+    google = Mock()
+    google._profile_has_cookies.return_value = False
+    google.authenticate.return_value = True
+    monkeypatch.setattr(
+        "dayvault.sources.gphotos_source.GooglePhotosManager", Mock(return_value=google)
+    )
+
+    published = app.events.publish
+    auth_events = {
+        name: threading.Event()
+        for name in (
+            "icloud_auth_completed", "icloud_auth_needs_2fa", "icloud_auth_needs_2sa",
+            "gphotos_auth_completed", "gphotos_auth_failed",
+        )
+    }
+
+    def publish(event_type, *args, **kwargs):
+        published(event_type, *args, **kwargs)
+        if event_type in auth_events:
+            auth_events[event_type].set()
+
+    monkeypatch.setattr(app.events, "publish", publish)
+    sources = ("icloud", "gphotos") if first == "icloud" else ("gphotos", "icloud")
+    for source in sources:
+        if source == "icloud":
+            before_auth = app.settings.get()
+            response, _, _ = http_request(
+                port, "POST", "/api/auth/icloud/start",
+                body={"apple_id": "photos@example.com", "password": "test-password"},
+            )
+            assert response.status == 202
+            if verification_route:
+                assert auth_events[f"icloud_auth_{apple_state}"].wait(3)
+                assert app.settings.get() == before_auth
+                response, payload, _ = http_request(
+                    port, "POST", verification_route, body={"code": "123456"},
+                )
+                assert response.status == 200
+                assert payload["state"] == "completed"
+        else:
+            before_auth = app.settings.get()
+            google.authenticate.return_value = False
+            response, _, _ = http_request(port, "POST", "/api/gphotos/connect")
+            assert response.status == 202
+            assert auth_events["gphotos_auth_failed"].wait(3)
+            assert app.settings.get() == before_auth
+            google.authenticate.return_value = True
+            response, _, _ = http_request(port, "POST", "/api/gphotos/connect")
+            assert response.status == 202
+
+        assert auth_events[f"{source}_auth_completed"].wait(3)
+        response, payload, _ = http_request(port, "GET", "/api/sources/status")
+        assert response.status == 200
+        assert payload["media_source"] == (first if source == first else "both")
+        assert payload["media_source_chosen"] is True
 
 
 def test_settings_requires_json_and_limits_body(web_env):

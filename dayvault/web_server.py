@@ -1938,6 +1938,8 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
 
         return {
             "ok": True,
+            "display_name": settings.get("display_name", ""),
+            "onboarding_completed": settings.get("onboarding_completed", False),
             "media_source": settings.get("media_source", "icloud"),
             "media_source_chosen": bool(settings.get("media_source_chosen", False)),
             "gphotos_append_only": bool(settings.get("gphotos_append_only", True)),
@@ -1974,7 +1976,35 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _warm_engine_icloud(self) -> None:
+    def _record_photo_connection(self, source: str) -> None:
+        app = self.app
+        other_connected = False
+        try:
+            engine = app.coordinator.snapshot().get("engine", {})
+            if source == "icloud":
+                other_connected = bool(engine.get("gphotos_authenticated"))
+                if not other_connected and not app.gphotos_auth_in_progress():
+                    last_result, _ = app.gphotos_auth_last_result()
+                    if last_result != "failed":
+                        other_connected = self._gphotos_health_summary(engine)["authenticated"]
+            else:
+                other_connected = bool(engine.get("icloud_authenticated"))
+                if not other_connected:
+                    icloud = app.icloud_auth.snapshot()
+                    other_connected = icloud["state"] == "completed" or (
+                        icloud["state"] == "idle" and bool(icloud.get("has_session"))
+                    )
+        except Exception as exc:
+            logger.warning("Could not check the other photo source: %s", type(exc).__name__)
+
+        try:
+            app.settings.record_photo_connection(source, other_connected=other_connected)
+        except Exception as exc:
+            # Settings failures must not turn a successful provider login into a failure.
+            logger.warning("Could not save photo source settings: %s", type(exc).__name__)
+
+    def _on_icloud_connected(self) -> None:
+        self._record_photo_connection("icloud")
         app = self.app
         engine = getattr(app, "engine", None)
         loop = getattr(app, "loop", None)
@@ -2084,7 +2114,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 self.app.events,
                 apple_id=body.get("apple_id"),
                 password=body.get("password"),
-                on_success=self._warm_engine_icloud,
+                on_success=self._on_icloud_connected,
             )
         except ValueError as exc:
             raise RequestError(400, str(exc)) from exc
@@ -2098,7 +2128,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             snap = self.app.icloud_auth.submit_2fa(
                 self.app.events,
                 body.get("code") or "",
-                on_success=self._warm_engine_icloud,
+                on_success=self._on_icloud_connected,
             )
         except (ValueError, RuntimeError) as exc:
             raise RequestError(400, str(exc)) from exc
@@ -2125,7 +2155,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 self.app.events,
                 device_index,
                 body.get("code") or "",
-                on_success=self._warm_engine_icloud,
+                on_success=self._on_icloud_connected,
             )
         except (ValueError, TypeError, RuntimeError) as exc:
             raise RequestError(400, str(exc)) from exc
@@ -2174,7 +2204,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             raise RequestError(500, sanitize_error(exc, 200)) from exc
 
     def _start_gphotos_connect(self) -> None:
-        from dayvault.sources.gphotos_source import GooglePhotosManager
+        from dayvault.sources.gphotos_source import GooglePhotosAuthError, GooglePhotosManager
 
         app = self.app
         if not app.begin_gphotos_auth():
@@ -2223,22 +2253,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                     "gphotos_auth_started",
                     {"message": "Opened local browser window for Google Photos sign-in."},
                 )
-                mgr.authenticate(interactive=True)
-                try:
-                    current_settings = app.settings.get()
-                    if (
-                        not current_settings.get("gphotos_include_older", False)
-                        and not current_settings.get("gphotos_sync_after")
-                    ):
-                        app.settings.update(
-                            {
-                                "gphotos_sync_after": _dt.datetime.now(
-                                    _dt.timezone.utc
-                                ).isoformat(timespec="seconds")
-                            }
-                        )
-                except Exception:
-                    pass
+                if not mgr.authenticate(interactive=True):
+                    raise GooglePhotosAuthError("Google Photos sign-in did not complete.")
+                self._record_photo_connection("gphotos")
                 success = True
                 final_message = "Google Photos connected and ready for append-only sync."
             except Exception as exc:

@@ -148,5 +148,5 @@ if [[ "$NO_LAUNCH" == "1" ]]; then
   exit 0
 fi
 
-echo "==> Starting DayVault dashboard..."
+echo "Opening DayVault in your browser..."
 exec "$INSTALL_DIR/.venv/bin/dayvault" web --open

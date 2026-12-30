@@ -43,9 +43,13 @@ SCHEDULE_VALUES = {option["value"] for option in SCHEDULE_OPTIONS}
 UPLOAD_MODES = ("preview", "document")
 MEDIA_TYPES = ("all", "photos", "videos")
 MEDIA_SOURCES = ("icloud", "gphotos", "both")
+_INFERRED_SOURCE_KEY = "_media_source_inferred"
 
 DEFAULTS: Dict[str, Any] = {
     "settings_version": SETTINGS_VERSION,
+    # Onboarding
+    "display_name": "",
+    "onboarding_completed": False,
     # Source
     "media_source": "icloud",
     "media_source_chosen": False,
@@ -189,6 +193,13 @@ def validate_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             continue
         if isinstance(DEFAULTS[key], bool):
             cleaned[key] = _require_bool(key, value)
+        elif key == "display_name":
+            if not isinstance(value, str):
+                raise SettingsValidationError("display_name must be a string", key)
+            name = value.strip()
+            if len(name) > 60:
+                raise SettingsValidationError("display_name must be at most 60 characters", key)
+            cleaned[key] = name
         elif key == "schedule":
             cleaned[key] = _require_choice(key, value, SCHEDULE_VALUES)
         elif key == "upload_mode":
@@ -326,7 +337,9 @@ class SettingsStore:
     # ------------------------------------------------------------------
     def get(self) -> Dict[str, Any]:
         with self._lock:
-            return copy.deepcopy(self._data)
+            return copy.deepcopy(
+                {key: value for key, value in self._data.items() if key != _INFERRED_SOURCE_KEY}
+            )
 
     def public(self) -> Dict[str, Any]:
         """Settings plus UI option metadata (never contains secrets)."""
@@ -334,16 +347,46 @@ class SettingsStore:
 
     def update(self, patch: Mapping[str, Any]) -> Dict[str, Any]:
         cleaned = validate_patch(patch)
+        if "media_source_chosen" in cleaned:
+            cleaned[_INFERRED_SOURCE_KEY] = False
         with self._lock:
-            previous = copy.deepcopy(self._data)
-            self._data.update(cleaned)
-            self._data["settings_version"] = SETTINGS_VERSION
-            try:
-                self._save_locked()
-            except Exception:
-                self._data = previous
-                raise
-            return copy.deepcopy(self._data)
+            self._apply_patch_locked(cleaned)
+            return self.get()
+
+    def record_photo_connection(self, source: str, *, other_connected: bool) -> None:
+        """Infer the initial source and keep Google's append-only cutoff."""
+        _require_choice("source", source, ("icloud", "gphotos"))
+        with self._lock:
+            current = self._data
+            inferred = current.get(_INFERRED_SOURCE_KEY, False)
+            patch: Dict[str, Any] = {}
+            if (
+                (inferred or not current["media_source_chosen"])
+                and not current["onboarding_completed"]
+                and not current["auto_sync_enabled"]
+            ):
+                # Keep sources already inferred so simultaneous completions can
+                # add both even before either provider reports a ready session.
+                selected = source
+                if other_connected or (inferred and current["media_source"] != source):
+                    selected = "both"
+                if not inferred or selected != current["media_source"]:
+                    patch.update(
+                        media_source=selected,
+                        media_source_chosen=True,
+                    )
+                    patch[_INFERRED_SOURCE_KEY] = True
+
+            if (
+                (source == "gphotos" or patch.get("media_source") == "both")
+                and not current["gphotos_include_older"]
+                and not current["gphotos_sync_after"]
+            ):
+                patch["gphotos_sync_after"] = datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                )
+            if patch:
+                self._apply_patch_locked(patch)
 
     def replace(self, values: Mapping[str, Any]) -> Dict[str, Any]:
         """Replace every user-configurable value (used by tests/imports)."""
@@ -377,6 +420,16 @@ class SettingsStore:
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
+    def _apply_patch_locked(self, patch: Mapping[str, Any]) -> None:
+        previous = copy.deepcopy(self._data)
+        self._data.update(patch)
+        self._data["settings_version"] = SETTINGS_VERSION
+        try:
+            self._save_locked()
+        except Exception:
+            self._data = previous
+            raise
+
     def _load(self) -> None:
         with self._lock:
             if not self.path.exists():
@@ -391,11 +444,18 @@ class SettingsStore:
                 for key, value in loaded.items():
                     if key == "settings_version":
                         continue
+                    if key == _INFERRED_SOURCE_KEY:
+                        patch[key] = value is True
+                        continue
                     if key not in DEFAULTS:
                         logger.warning("Ignoring unknown persisted setting: %s", key)
                         continue
                     try:
-                        patch.update(validate_patch({key: value}))
+                        field_patch = {key: value}
+                        chosen = loaded.get("media_source_chosen")
+                        if key == "media_source" and type(chosen) is bool:
+                            field_patch["media_source_chosen"] = chosen
+                        patch.update(validate_patch(field_patch))
                     except SettingsValidationError as exc:
                         logger.warning("Ignoring invalid persisted setting %s: %s", key, exc)
                 self._data.update(patch)

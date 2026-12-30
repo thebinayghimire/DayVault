@@ -44,6 +44,73 @@ def test_update_persists_and_roundtrips(tmp_path):
     assert reloaded["battery_threshold"] == 33
 
 
+def test_onboarding_settings_roundtrip_from_legacy_file(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"settings_version": 1, "schedule": "every_6h"}))
+    settings = store(tmp_path)
+    assert settings.get()["display_name"] == ""
+    assert settings.get()["onboarding_completed"] is False
+
+    name = "é" * 60
+    settings.update({"display_name": f"  {name}\n", "onboarding_completed": True})
+    reloaded = store(tmp_path).get()
+    assert reloaded["display_name"] == name
+    assert reloaded["onboarding_completed"] is True
+    assert reloaded["schedule"] == "every_6h"
+    assert validate_patch({"display_name": " \t "}) == {"display_name": ""}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("display_name", "x" * 61),
+        ("display_name", 123),
+        ("display_name", None),
+        ("onboarding_completed", "true"),
+        ("onboarding_completed", 1),
+        ("onboarding_completed", None),
+    ],
+)
+def test_invalid_onboarding_settings_have_field_errors(field, value):
+    with pytest.raises(SettingsValidationError) as error:
+        validate_patch({field: value})
+    assert error.value.field == field
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_inferred_source_can_expand_after_restart_until_explicitly_selected(tmp_path, override):
+    settings = store(tmp_path)
+    settings.update({"schedule": "every_6h", "automation_paused": True})
+    settings = store(tmp_path)
+    assert settings.get()["media_source_chosen"] is False
+    settings.record_photo_connection("gphotos", other_connected=False)
+    inferred = settings.get()
+    assert inferred["media_source"] == "gphotos"
+    assert inferred["media_source_chosen"] is True
+    cutoff = inferred["gphotos_sync_after"]
+    assert cutoff
+
+    settings = store(tmp_path)
+    if override:
+        settings.update({"media_source": "gphotos"})
+        settings = store(tmp_path)
+    settings.record_photo_connection("icloud", other_connected=True)
+    reloaded = store(tmp_path).get()
+    assert reloaded["media_source"] == ("gphotos" if override else "both")
+    assert reloaded["gphotos_sync_after"] == cutoff
+    assert reloaded["auto_sync_enabled"] is False
+    assert reloaded["automation_paused"] is True
+    assert reloaded["schedule"] == "every_6h"
+
+
+@pytest.mark.parametrize("setting", ["onboarding_completed", "auto_sync_enabled"])
+def test_photo_connections_preserve_prepared_install_settings(tmp_path, setting):
+    settings = store(tmp_path)
+    saved = settings.update({setting: True, "gphotos_include_older": True})
+    settings.record_photo_connection("gphotos", other_connected=True)
+    assert settings.get() == saved
+
+
 def test_settings_file_is_private_and_atomic(tmp_path):
     settings = store(tmp_path)
     settings.update({"max_retries": 4})
