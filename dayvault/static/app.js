@@ -73,6 +73,7 @@
     status: {},
     syncActionPending: false,
     autoActionPending: false,
+    gphotosScopePending: false,
     accountsOnline: false,
     gphotosAuthInProgress: false,
   };
@@ -1382,6 +1383,15 @@
         : key === 'gphotos' && gphotosAuthError ? 'Retry Google Photos'
         : `${connected ? 'Reconnect' : 'Connect'} ${key === 'icloud' ? 'iCloud' : provider.name}`;
     }
+    const includeOlder = authElement('includeOlderGphotos');
+    includeOlder.checked = Boolean(state.profile?.gphotos_include_older);
+    includeOlder.disabled = !state.profile || state.gphotosScopePending || Boolean(info.demo);
+    authElement('gphotosBackupScope').hidden = !info.gphotos_authenticated || Boolean(info.demo);
+    const cutoff = info.gphotos_sync_after ? formatDateTime(info.gphotos_sync_after) : '';
+    authElement('gphotosBackupScopeHint').textContent = includeOlder.checked
+      ? 'Backups can include photos and videos already in your Google Photos library.'
+      : cutoff ? `Backups only include Google Photos taken on or after ${cutoff}.`
+      : 'Backups only include Google Photos taken after you connect.';
     authElement('toggleDaemonBtn').setAttribute('aria-checked', String(Boolean(info.daemon_installed)));
     authElement('toggleDaemonBtn').disabled = Boolean(info.demo);
     authElement('rerunSetupBtn').disabled = Boolean(info.demo);
@@ -1435,8 +1445,15 @@
         : 'Try again to pick up the items that still need a backup.';
       action = 'Try Again';
     } else if (state.systemState === 'completed' && lastResult === 'completed') {
-      title = 'Your backup is up to date';
-      message = 'The last backup finished successfully.';
+      if (sync.items_uploaded === 0) {
+        title = 'No items backed up';
+        message = ['gphotos', 'both'].includes(info.media_source) && !state.profile?.gphotos_include_older
+          ? 'To back up older items, turn on Include existing Google Photos in the Google Photos card, then select Back Up Now.'
+          : 'The last run did not upload any items.';
+      } else {
+        title = 'Your backup is up to date';
+        message = 'The last backup finished successfully.';
+      }
     } else if (state.systemState === 'cancelled') {
       message = 'Your last backup stopped. You can start again whenever you’re ready.';
     }
@@ -1634,6 +1651,21 @@
       runSyncControl(path);
     });
     dom.cancelSyncBtn.addEventListener('click', () => runSyncControl(endpoints.syncCancel));
+    authElement('includeOlderGphotos').addEventListener('change', async (event) => {
+      const includeOlder = event.currentTarget;
+      const requested = includeOlder.checked;
+      state.gphotosScopePending = true;
+      includeOlder.disabled = true;
+      try {
+        const updated = await apiJson(endpoints.settings, 'PATCH', { gphotos_include_older: requested });
+        state.profile = updated.settings;
+      } catch (error) {
+        showToast({ title: 'Could not update Google Photos backup settings', message: error.message, variant: 'error' });
+      } finally {
+        state.gphotosScopePending = false;
+        renderSourceChooser();
+      }
+    });
     authElement('homeAutoSwitch').addEventListener('click', async (event) => {
       const enabled = event.currentTarget.getAttribute('aria-checked') === 'true';
       state.autoActionPending = true;
@@ -1990,6 +2022,10 @@
     const showPassword = needsPassword && passwordBox.hidden;
     codeBox.hidden = !needsCode;
     passwordBox.hidden = !needsPassword;
+    const codeInput = authElement('tgCodeInput');
+    const codeLabel = snap.code_length ? `${snap.code_length}-digit Telegram code` : 'Telegram verification code';
+    codeInput.placeholder = codeLabel;
+    codeInput.setAttribute('aria-label', codeLabel);
     authElement('verifyTgCodeBtn').disabled = Boolean(telegramAuth.busy);
     authElement('verifyTgPasswordBtn').disabled = Boolean(telegramAuth.busy);
     if (!drawer.hidden && showCode) authElement('tgCodeInput').focus();
@@ -2104,12 +2140,15 @@
   function bindAuthForm(formId, auth, endpoint, payload, { codeId, digits, pending, restoreFocus } = {}) {
     const form = authElement(formId);
     const codeInput = codeId && authElement(codeId);
+    const codeLength = () => typeof digits === 'function' ? digits() : digits;
     const button = form.querySelector('button[type="submit"]');
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (auth.busy || button.disabled) return;
-      if (digits && codeInput.value.length !== digits) {
-        setDrawerFeedback(authElement(auth.feedback), `Enter the ${digits}-digit verification code.`, 'error');
+      const length = codeLength();
+      if (digits && (!codeInput.value || (length && codeInput.value.length !== length))) {
+        const hint = length ? `Enter the ${length}-digit verification code.` : 'Enter the verification code.';
+        setDrawerFeedback(authElement(auth.feedback), hint, 'error');
         codeInput.focus();
         return;
       }
@@ -2121,8 +2160,9 @@
     });
     if (digits) {
       codeInput.addEventListener('input', () => {
-        codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, digits);
-        if (codeInput.value.length === digits && !button.disabled) form.requestSubmit(button);
+        codeInput.value = codeInput.value.replace(/\D/g, '');
+        const length = codeLength();
+        if (length && codeInput.value.length === length && !button.disabled) form.requestSubmit(button);
       });
     }
   }
@@ -2226,7 +2266,7 @@
     }), { pending: 'Requesting a Telegram code…' });
     bindAuthForm('tgCodeForm', telegramAuth, endpoints.tgCode, () => ({
       code: value('tgCodeInput'),
-    }), { codeId: 'tgCodeInput', digits: 5, pending: 'Checking Telegram code…' });
+    }), { codeId: 'tgCodeInput', digits: () => telegramAuth.snapshot.code_length, pending: 'Checking Telegram code…' });
     bindAuthForm('tgPasswordForm', telegramAuth, endpoints.tgPassword, () => {
       const password = value('tgPasswordInput');
       authElement('tgPasswordInput').value = '';

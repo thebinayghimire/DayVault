@@ -183,6 +183,10 @@
                 <h3>Google Photos</h3>
                 <p id="gphotosAccountStatus">Not connected</p>
                 <button type="button" class="btn btn--ghost btn--sm" id="connectGphotosBtn">Connect Google Photos</button>
+                <div class="gphotos-backup-scope" id="gphotosBackupScope" hidden>
+                  <label><input type="checkbox" id="includeOlderGphotos" aria-describedby="gphotosBackupScopeHint"> Include existing Google Photos</label>
+                  <p id="gphotosBackupScopeHint"></p>
+                </div>
               </article>
               <article class="consumer-card account-card" id="telegramAccountCard">
                 <h3>Telegram</h3>
@@ -235,7 +239,7 @@
 
                   <div class="auth-subpanel" id="tgCodeBox" hidden>
                     <form class="auth-row" id="tgCodeForm">
-                      <input type="text" class="auth-input" id="tgCodeInput" aria-label="5-digit Telegram code" placeholder="Telegram verification code" inputmode="numeric" autocomplete="one-time-code" />
+                      <input type="text" class="auth-input" id="tgCodeInput" aria-label="Telegram verification code" placeholder="Telegram verification code" inputmode="numeric" autocomplete="one-time-code" />
                       <button type="submit" class="btn btn--primary btn--sm" id="verifyTgCodeBtn">Verify Code</button>
                     </form>
                   </div>

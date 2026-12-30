@@ -1437,6 +1437,7 @@ async def test_coordinator_auto_sets_gphotos_cutoff_and_skips_older_photos(tmp_p
         def __init__(self):
             self.uploaded = []
             self.received_after = None
+            self.items = [old_gp, future_gp]
 
         async def ensure_telegram(self):
             return {"connected": True}
@@ -1446,7 +1447,7 @@ async def test_coordinator_auto_sets_gphotos_cutoff_and_skips_older_photos(tmp_p
 
         async def discover_gphotos_media(self, _media_type, after_date=None):
             self.received_after = after_date
-            return [old_gp, future_gp]
+            return self.items
 
         async def upload_item(self, item, upload_mode, **_kwargs):
             self.uploaded.append((item.id, upload_mode))
@@ -1486,6 +1487,18 @@ async def test_coordinator_auto_sets_gphotos_cutoff_and_skips_older_photos(tmp_p
     assert engine.received_after is not None
     assert settings.get()["gphotos_sync_after"] != ""
     assert [item_id for item_id, _ in engine.uploaded] == ["gphotos:new-future"]
+
+    engine.items = [old_gp]
+    await coordinator.request_start(trigger="manual")
+    await coordinator.wait()
+    assert coordinator.snapshot()["items_uploaded"] == 0
+
+    settings.update({"gphotos_include_older": True})
+    await coordinator.request_start(trigger="manual")
+    await coordinator.wait()
+    assert engine.received_after is None
+    assert coordinator.snapshot()["items_uploaded"] == 1
+    assert [item_id for item_id, _ in engine.uploaded] == ["gphotos:new-future", "gphotos:old-2025"]
 
 
 async def test_cross_source_dedup_remembers_alias_and_matches_reencoded_metadata(tmp_path):

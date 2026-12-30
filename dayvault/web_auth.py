@@ -140,6 +140,7 @@ class TelegramWebAuthManager:
         self._qr_expires_at: Optional[float] = None
         self._phone: Optional[str] = None
         self._phone_masked: Optional[str] = None
+        self._code_length: Optional[int] = None
         self._account: Optional[str] = None
         self._message: str = ""
         self._error: Optional[str] = None
@@ -156,6 +157,7 @@ class TelegramWebAuthManager:
                 "qr_data_uri": self._qr_data_uri,
                 "qr_expires_at": self._qr_expires_at,
                 "phone_masked": self._phone_masked,
+                "code_length": self._code_length if self._state == "needs_code" else None,
                 "account": self._account,
                 "message": self._message,
                 "error": self._error,
@@ -428,6 +430,7 @@ class TelegramWebAuthManager:
             self._qr_expires_at = None
             self._phone = clean_phone
             self._phone_masked = masked
+            self._code_length = None
             self._error = None
             self._send_ping = bool(send_ping)
             self._message = f"Sending login code to {masked}..."
@@ -448,8 +451,10 @@ class TelegramWebAuthManager:
                     await self._finalize_authorized(client, events, on_success=on_success)
                     return
 
-                await client.client.send_code_request(clean_phone)
+                sent_code = await client.client.send_code_request(clean_phone)
+                length = getattr(getattr(sent_code, "type", None), "length", None)
                 with self._lock:
+                    self._code_length = length if type(length) is int and length > 0 else None
                     self._state = "needs_code"
                     self._error = None
                     self._message = "Enter the verification code sent to your Telegram app or SMS."

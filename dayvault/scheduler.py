@@ -151,6 +151,7 @@ class Scheduler:
         self._wake: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stopping = False
+        self._first_schedule_at: Optional[_dt.datetime] = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -252,7 +253,23 @@ class Scheduler:
         now: Optional[_dt.datetime] = None,
     ) -> Optional[_dt.datetime]:
         values = settings or self.settings.get()
-        return compute_next_run(values, now or self._now(), self._last_started())
+        now = now or self._now()
+        if not values.get("auto_sync_enabled") or values.get("schedule") == "disabled":
+            self._first_schedule_at = None
+            return None
+        if values.get("automation_paused"):
+            return None
+
+        last_started = self._last_started()
+        if last_started is not None:
+            self._first_schedule_at = None
+            return compute_next_run(values, now, last_started)
+
+        # Before any sync has run, keep the first deadline stable across ticks.
+        if self._first_schedule_at is None:
+            self._first_schedule_at = now
+        first_run = compute_next_run(values, self._first_schedule_at)
+        return max(now, first_run) if first_run is not None else None
 
     def _refresh_next_run(self, now: Optional[_dt.datetime] = None) -> Optional[_dt.datetime]:
         next_run = self._compute(now=now)
@@ -282,6 +299,7 @@ class Scheduler:
         now = self._now()
         settings = self.settings.get()
         self._set_status(last_tick_at=now.isoformat())
+        next_run = self._compute(settings, now=now)
 
         if not settings.get("auto_sync_enabled"):
             self._set_status(next_run_at=None, last_action="disabled", last_skip_reason=None)
@@ -294,8 +312,11 @@ class Scheduler:
             return "disabled"
 
         if self.coordinator.is_running():
-            self._refresh_next_run()
-            self._set_status(last_action="busy", last_skip_reason="A sync session is already running.")
+            self._set_status(
+                next_run_at=next_run.isoformat() if next_run else None,
+                last_action="busy",
+                last_skip_reason="A sync session is already running.",
+            )
             return "busy"
 
         block = self._environment_block(settings)
@@ -311,7 +332,6 @@ class Scheduler:
             )
             return "environment_blocked"
 
-        next_run = self._compute(settings, now=now)
         self._set_status(next_run_at=next_run.isoformat() if next_run else None)
         if next_run is None or next_run > now:
             self._set_status(last_action="waiting", last_skip_reason=None)

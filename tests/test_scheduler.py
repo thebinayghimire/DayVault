@@ -188,6 +188,15 @@ async def test_tick_waits_when_first_run_is_in_future(tracker, settings, events)
     assert snapshot["next_run_at"] is not None
     assert snapshot["next_run_in_seconds"] == 3600
 
+    clock[0] += timedelta(minutes=55)
+    assert await scheduler.tick() == "waiting"
+    assert scheduler.snapshot()["next_run_at"] == snapshot["next_run_at"]
+    assert scheduler.snapshot()["next_run_in_seconds"] == 300
+
+    clock[0] += timedelta(minutes=5)
+    assert await scheduler.tick() == "started"
+    assert coordinator.starts == ["scheduled"]
+
 
 @pytest.mark.asyncio
 async def test_tick_starts_due_session(tracker, settings, events):

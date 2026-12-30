@@ -3566,6 +3566,15 @@ html[data-theme="light"] .auth-feedback[data-variant="success"] {
   overflow-wrap: anywhere;
 }
 
+.gphotos-backup-scope {
+  margin-top: 0.75rem;
+  font-size: 0.85rem;
+}
+
+.gphotos-backup-scope p {
+  margin-bottom: 0;
+}
+
 .home-summary span {
   color: var(--text-secondary);
   font-size: 0.9rem;

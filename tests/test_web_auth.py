@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -474,7 +475,8 @@ def auth_browser(auth_web_server):
             browser.close()
 
 
-def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatch):
+@pytest.mark.parametrize("code_length", [5, 6, None])
+def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatch, code_length):
     page, expect, url, app = auth_browser
     app.settings.update({"display_name": "Alex", "onboarding_completed": True})
     monkeypatch.setattr("dayvault.web_auth.QR_STEP_SECONDS", 2)
@@ -493,6 +495,14 @@ def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatc
     qr_client = _FakeDayVaultClient()
     qr_client.client.qr_login = AsyncMock(return_value=qr)
     phone_client = _FakeDayVaultClient()
+    send_code_request = phone_client.client.send_code_request
+
+    async def send_sized_code(phone):
+        await send_code_request(phone)
+        if code_length is not None:
+            return SimpleNamespace(type=SimpleNamespace(length=code_length))
+
+    phone_client.client.send_code_request = send_sized_code
     phone_client.client.sign_in = AsyncMock(side_effect=[
         PhoneCodeInvalidError(None),
         SessionPasswordNeededError(None),
@@ -518,14 +528,26 @@ def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatc
     expect(page.locator("#tgPhoneInput")).to_be_focused()
     page.locator("#tgPhoneInput").fill("+977 9812345678")
     page.locator("#sendTgPhoneBtn").click()
-    expect(page.locator("#tgCodeInput")).to_be_focused()
-    page.locator("#tgCodeInput").fill("123 45")
+    code_input = page.locator("#tgCodeInput")
+    expect(code_input).to_be_focused()
+    code_label = f"{code_length}-digit Telegram code" if code_length else "Telegram verification code"
+    expect(code_input).to_have_attribute("placeholder", code_label)
+    wrong_code = "012345"[:code_length]
+    code_input.fill(f"{wrong_code[:3]} {wrong_code[3:]}")
+    if code_length is None:
+        assert requests.count(f"{url}/api/auth/telegram/code") == 0
+        code_input.press("Enter")
     expect(page.locator("#tgAuthFeedback")).to_contain_text("That code didn't match.")
-    expect(page.locator("#tgCodeInput")).to_be_focused()
+    expect(code_input).to_be_focused()
     assert requests.count(f"{url}/api/auth/telegram/code") == 1
+    assert phone_client.client.sign_in.await_args.kwargs["code"] == wrong_code
 
-    page.locator("#tgCodeInput").fill("54321")
+    correct_code = "543210"[:code_length]
+    code_input.fill(correct_code)
+    if code_length is None:
+        code_input.press("Enter")
     expect(page.locator("#tgPasswordInput")).to_be_focused()
+    assert phone_client.client.sign_in.await_args.kwargs["code"] == correct_code
     page.locator("#tgPasswordInput").fill("wrong")
     page.locator("#verifyTgPasswordBtn").click()
     expect(page.locator("#tgAuthFeedback")).to_contain_text("Incorrect Telegram 2FA password.")
@@ -535,6 +557,41 @@ def test_browser_telegram_qr_refresh_and_phone_fallback(auth_browser, monkeypatc
     assert app.telegram_auth.snapshot()["state"] == "completed"
     assert qr_client.disconnected
     assert phone_client.client.sent_phones == ["+9779812345678"]
+
+
+def test_browser_google_empty_backup_explains_cutoff_and_can_include_existing(auth_browser, monkeypatch):
+    page, expect, url, app = auth_browser
+    app.settings.update({
+        "display_name": "Alex", "onboarding_completed": True, "media_source": "gphotos",
+        "media_source_chosen": True, "gphotos_sync_after": "2026-12-30T10:00:00+00:00",
+    })
+    current = {
+        "state": "completed", "last_status": "completed", "items_uploaded": 0,
+        "engine": {"gphotos_authenticated": True, "telegram_connected": True},
+    }
+    monkeypatch.setattr(app.coordinator, "snapshot", current.copy)
+
+    async def start(**_kwargs):
+        assert app.settings.get()["gphotos_include_older"] is True
+        current["items_uploaded"] = 1
+        return current.copy()
+
+    start_backup = AsyncMock(side_effect=start)
+    monkeypatch.setattr(app.coordinator, "request_start", start_backup, raising=False)
+    page.goto(url)
+    expect(page.locator("#heroHeading")).to_have_text("No items backed up")
+    expect(page.locator("#heroSubtitle")).to_contain_text("Include existing Google Photos")
+    scope = page.get_by_role("checkbox", name="Include existing Google Photos")
+    expect(scope).not_to_be_checked()
+    with page.expect_response(lambda response: response.request.method == "PATCH" and response.ok):
+        scope.check()
+    expect(scope).to_be_checked()
+    assert app.settings.get()["gphotos_include_older"] is True
+    assert app.settings.get()["auto_sync_enabled"] is False
+    start_backup.assert_not_awaited()
+    page.get_by_role("button", name="Back Up Now").click()
+    expect(page.locator("#heroHeading")).to_have_text("Your backup is up to date")
+    start_backup.assert_awaited_once()
 
 
 def test_browser_icloud_recovers_from_bad_credentials_and_throttling(auth_browser, monkeypatch):
