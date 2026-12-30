@@ -37,8 +37,7 @@ def test_compute_next_run_disabled_states():
 
 def test_compute_next_run_hourly():
     now = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
-    # First-ever run waits one interval rather than uploading immediately.
-    assert compute_next_run(BASE_SETTINGS, now=now) == now + timedelta(hours=1)
+    assert compute_next_run(BASE_SETTINGS, now=now) == now
 
     recent = now - timedelta(minutes=20)
     assert compute_next_run(BASE_SETTINGS, now=now, last_started=recent) == recent + timedelta(hours=1)
@@ -49,16 +48,17 @@ def test_compute_next_run_hourly():
 
 def test_compute_next_run_intervals():
     now = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
+    recent = now - timedelta(minutes=5)
     assert compute_next_run(
-        {**BASE_SETTINGS, "schedule": "every_6h"}, now=now
-    ) == now + timedelta(hours=6)
+        {**BASE_SETTINGS, "schedule": "every_6h"}, now=now, last_started=recent
+    ) == recent + timedelta(hours=6)
     assert compute_next_run(
-        {**BASE_SETTINGS, "schedule": "every_12h"}, now=now
-    ) == now + timedelta(hours=12)
+        {**BASE_SETTINGS, "schedule": "every_12h"}, now=now, last_started=recent
+    ) == recent + timedelta(hours=12)
     assert compute_next_run(
         {**BASE_SETTINGS, "schedule": "continuous", "continuous_interval_minutes": 20},
-        now=now,
-    ) == now + timedelta(minutes=20)
+        now=now, last_started=recent,
+    ) == recent + timedelta(minutes=20)
     # Realtime runs immediately on first start
     assert compute_next_run(
         {**BASE_SETTINGS, "schedule": "realtime", "realtime_interval_seconds": 45},
@@ -74,8 +74,8 @@ def test_compute_next_run_intervals():
 
 
 def test_compute_next_run_daily_boundary_is_local_2am():
-    now = datetime(2026, 11, 14, 10, 0, tzinfo=timezone.utc)
-    result = compute_next_run({**BASE_SETTINGS, "schedule": "daily_02"}, now=now)
+    now = datetime(2026, 11, 14, 1, 0).astimezone()
+    result = compute_next_run({**BASE_SETTINGS, "schedule": "daily_02"}, now=now, last_started=now)
     assert result is not None
     assert result.astimezone().hour == 2
     assert result.astimezone().minute == 0
@@ -84,8 +84,7 @@ def test_compute_next_run_daily_boundary_is_local_2am():
 def test_compute_next_run_daily_catch_up_and_tomorrow():
     now = datetime(2026, 11, 14, 12, 0).astimezone()
     boundary = compute_next_run({**BASE_SETTINGS, "schedule": "daily_02"}, now=now)
-    # The next boundary is always in the future when nothing has run.
-    assert boundary > now
+    assert boundary == now
 
     # If a run happened shortly after today's boundary, wait until tomorrow.
     today_local = now.astimezone().replace(hour=2, minute=5, second=0, microsecond=0)
@@ -168,21 +167,23 @@ def build_scheduler(tracker, settings, events, clock):
     return scheduler, coordinator, monitor
 
 
-def record_past_session(tracker, started_at):
-    tracker.create_sync_session("old-sync", "scheduled", "preview", "all", started_at=started_at.isoformat())
-    tracker.finish_sync_session("old-sync", "completed")
+def record_past_session(tracker, started_at, trigger="scheduled"):
+    session_id = f"{trigger}-{started_at.isoformat()}"
+    tracker.create_sync_session(session_id, trigger, "preview", "all", started_at=started_at.isoformat())
+    tracker.finish_sync_session(session_id, "completed")
 
 
 @pytest.mark.asyncio
-async def test_tick_waits_when_first_run_is_in_future(tracker, settings, events):
+async def test_tick_starts_first_backup_immediately_then_waits_for_schedule(tracker, settings, events):
     clock = [datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
     settings.update({"auto_sync_enabled": True, "schedule": "hourly"})
     scheduler, coordinator, _ = build_scheduler(tracker, settings, events, clock)
 
-    action = await scheduler.tick()
-
-    assert action == "waiting"
-    assert coordinator.starts == []
+    assert await scheduler.tick() == "started"
+    assert coordinator.starts == ["scheduled"]
+    record_past_session(tracker, clock[0])
+    assert await scheduler.tick() == "waiting"
     snapshot = scheduler.snapshot()
     assert snapshot["auto_sync_enabled"] is True
     assert snapshot["next_run_at"] is not None
@@ -195,7 +196,38 @@ async def test_tick_waits_when_first_run_is_in_future(tracker, settings, events)
 
     clock[0] += timedelta(minutes=5)
     assert await scheduler.tick() == "started"
+    assert coordinator.starts == ["scheduled", "scheduled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"gphotos_include_older": True}, {"schedule": "realtime"}])
+async def test_applying_backup_changes_runs_after_restart(tracker, settings, events, change):
+    clock = [datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
+    initial_schedule = "hourly" if "schedule" in change else "realtime"
+    settings.update({"auto_sync_enabled": True, "media_source": "gphotos", "schedule": initial_schedule})
+    record_past_session(tracker, clock[0], trigger="manual")
+    scheduler, _, _ = build_scheduler(tracker, settings, events, clock)
+    assert await scheduler.tick() == "waiting"
+
+    clock[0] += timedelta(seconds=10)
+    settings.update(change)
+    clock[0] += timedelta(seconds=1)
+    record_past_session(tracker, clock[0], trigger="realtime")
+    scheduler, coordinator, monitor = build_scheduler(tracker, SettingsStore(settings.path), events, clock)
+    coordinator.running = True
+    assert await scheduler.tick() == "busy"
+    coordinator.running = False
+    monitor.network = "offline"
+    assert await scheduler.tick() == "environment_blocked"
+    monitor.network = "online"
+    assert await scheduler.tick() == "started"
     assert coordinator.starts == ["scheduled"]
+    record_past_session(tracker, clock[0])
+    assert await scheduler.tick() == "waiting"
+    clock[0] += timedelta(seconds=60)
+    assert await scheduler.tick() == "started"
+    assert coordinator.starts == ["scheduled", "realtime"]
 
 
 @pytest.mark.asyncio
@@ -275,7 +307,9 @@ async def test_scheduler_lifecycle_start_stop(tracker, settings, events):
 @pytest.mark.asyncio
 async def test_wake_recalculates_schedule(tracker, settings, events):
     clock = [datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
     settings.update({"auto_sync_enabled": True, "schedule": "hourly"})
+    record_past_session(tracker, clock[0])
     scheduler, _, _ = build_scheduler(tracker, settings, events, clock)
 
     await scheduler.wake()

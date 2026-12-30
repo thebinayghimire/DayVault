@@ -358,10 +358,10 @@ class DayVaultEngine:
                 known_ids = set(self.tracker.get_successful_uuids(source_provider="gphotos"))
                 known_ids |= set(self.tracker.get_successful_uuids())
                 kwargs["known_ids"] = known_ids
+            if "stop_after_known_streak" in params:
+                kwargs["stop_after_known_streak"] = 0
             if after_date is not None and "after_date" in params:
                 kwargs["after_date"] = after_date
-                if "stop_after_known_streak" in params:
-                    kwargs["stop_after_known_streak"] = 0
             items = await asyncio.to_thread(gphotos.discover_media, **kwargs)
         except GooglePhotosAuthError as exc:
             raise GooglePhotosReauthRequired(GPHOTOS_AUTH_MESSAGE) from exc
@@ -731,7 +731,7 @@ class SyncCoordinator:
     # ------------------------------------------------------------------
     async def _run(self, trigger: str, retry_only: bool = False) -> None:
         started = self._monotonic()
-        started_at = _utc_now()
+        started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
         session_id = _new_session_id()
         settings = self.settings.get()
         upload_mode = settings.get("upload_mode", "preview")
@@ -829,9 +829,7 @@ class SyncCoordinator:
                 self._check_cancel()
                 self._set_state(SyncState.RUNNING)
                 inventory: List[Any] = []
-                is_realtime = trigger != "manual" and (
-                    trigger == "realtime" or settings.get("schedule") == "realtime"
-                )
+                is_realtime = trigger in ("realtime", "fsevents")
                 if use_icloud:
                     self.events.publish(
                         "sync_preflight",

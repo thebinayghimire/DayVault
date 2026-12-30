@@ -167,6 +167,7 @@
             <button type="button" class="btn btn--ghost" id="reconnectBtn" hidden>Reconnect account</button>
             <button type="button" class="btn btn--ghost home-auto" role="switch" id="homeAutoSwitch" aria-checked="false" aria-label="Auto-Backup" disabled>Auto-Backup <span id="homeAutoState" aria-hidden="true">Off</span></button>
           </div>
+          <p id="autoBackupStatus" hidden></p>
         </div>
         <div class="home-hero__art" aria-hidden="true"><span></span></div>
       </section>
@@ -729,7 +730,7 @@
             <div class="setting-row">
               <div class="setting-row__copy">
                 <label class="setting-row__label" for="setting-auto_sync_enabled">Auto-Backup</label>
-                <p class="setting-row__desc">Run backups automatically on your schedule.</p>
+                <p class="setting-row__desc">Start a backup when enabled, then run on your schedule.</p>
               </div>
               <button type="button" class="os-switch" role="switch" aria-checked="false" aria-label="Auto-Backup" id="setting-auto_sync_enabled" data-setting-key="auto_sync_enabled"><span class="os-switch__thumb"></span></button>
             </div>
@@ -738,6 +739,7 @@
                 <label class="setting-row__label" for="setting-schedule">Backup schedule</label>
               </div>
               <select class="os-select" id="setting-schedule" data-setting-key="schedule">
+                <option value="realtime">Near real time (about every minute)</option>
                 <option value="hourly">Every hour</option>
                 <option value="every_6h">Every 6 hours</option>
                 <option value="daily_08">Once a day (8 AM)</option>

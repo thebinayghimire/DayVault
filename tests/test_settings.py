@@ -23,7 +23,7 @@ def test_defaults_are_safe(tmp_path):
     data = store(tmp_path).get()
     assert data["auto_sync_enabled"] is False
     assert data["automation_paused"] is False
-    assert data["schedule"] == "hourly"
+    assert data["schedule"] == "realtime"
     assert data["upload_mode"] == "preview"
     assert data["dry_run"] is False
     assert data["max_retries"] == 3
@@ -216,8 +216,8 @@ def test_reset_restores_defaults(tmp_path):
     settings.update({"auto_sync_enabled": True, "schedule": "continuous"})
     restored = settings.reset()
     assert restored["auto_sync_enabled"] is False
-    assert restored["schedule"] == "hourly"
-    assert store(tmp_path).get()["schedule"] == "hourly"
+    assert restored["schedule"] == "realtime"
+    assert store(tmp_path).get()["schedule"] == "realtime"
 
 
 def test_replace_resets_unspecified_values(tmp_path):

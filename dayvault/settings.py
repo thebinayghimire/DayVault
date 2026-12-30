@@ -29,7 +29,7 @@ DEFAULT_SETTINGS_PATH = Path.home() / ".dayvault" / "settings.json"
 SETTINGS_VERSION = 1
 
 SCHEDULE_OPTIONS = [
-    {"value": "realtime", "label": "Realtime (every 60s)"},
+    {"value": "realtime", "label": "Near real time (about every minute)"},
     {"value": "hourly", "label": "Every hour"},
     {"value": "every_6h", "label": "Every 6 hours"},
     {"value": "every_12h", "label": "Every 12 hours"},
@@ -44,6 +44,7 @@ UPLOAD_MODES = ("preview", "document")
 MEDIA_TYPES = ("all", "photos", "videos")
 MEDIA_SOURCES = ("icloud", "gphotos", "both")
 _INFERRED_SOURCE_KEY = "_media_source_inferred"
+_AUTO_BACKUP_REQUEST_KEY = "_auto_backup_requested_at"
 
 DEFAULTS: Dict[str, Any] = {
     "settings_version": SETTINGS_VERSION,
@@ -59,7 +60,7 @@ DEFAULTS: Dict[str, Any] = {
     # Automation
     "auto_sync_enabled": False,
     "automation_paused": False,
-    "schedule": "hourly",
+    "schedule": "realtime",
     "realtime_interval_seconds": 60,
     "continuous_interval_minutes": 15,
     "fsevents_enabled": True,
@@ -338,8 +339,12 @@ class SettingsStore:
     def get(self) -> Dict[str, Any]:
         with self._lock:
             return copy.deepcopy(
-                {key: value for key, value in self._data.items() if key != _INFERRED_SOURCE_KEY}
+                {key: value for key, value in self._data.items() if not key.startswith("_")}
             )
+
+    def get_auto_backup_settings(self) -> tuple[Dict[str, Any], Optional[str]]:
+        with self._lock:
+            return self.get(), self._data.get(_AUTO_BACKUP_REQUEST_KEY)
 
     def public(self) -> Dict[str, Any]:
         """Settings plus UI option metadata (never contains secrets)."""
@@ -424,6 +429,25 @@ class SettingsStore:
         previous = copy.deepcopy(self._data)
         self._data.update(patch)
         self._data["settings_version"] = SETTINGS_VERSION
+        current = self._data
+        if not current["auto_sync_enabled"] or current["schedule"] == "disabled":
+            current.pop(_AUTO_BACKUP_REQUEST_KEY, None)
+        elif not current["automation_paused"]:
+            just_enabled = (
+                not previous["auto_sync_enabled"] or previous["automation_paused"]
+                or previous["schedule"] == "disabled"
+            )
+            switched_to_realtime = current["schedule"] == "realtime" and previous["schedule"] != "realtime"
+            changed_scope = any(current[key] != previous[key] for key in ("media_source", "media_type"))
+            if current["media_source"] in ("gphotos", "both"):
+                changed_scope |= current["gphotos_include_older"] and not previous["gphotos_include_older"]
+                changed_scope |= (
+                    not current["gphotos_include_older"]
+                    and bool(previous["gphotos_sync_after"])
+                    and current["gphotos_sync_after"] != previous["gphotos_sync_after"]
+                )
+            if just_enabled or switched_to_realtime or changed_scope or (previous["dry_run"] and not current["dry_run"]):
+                current[_AUTO_BACKUP_REQUEST_KEY] = self._clock()
         try:
             self._save_locked()
         except Exception:
@@ -447,6 +471,10 @@ class SettingsStore:
                     if key == _INFERRED_SOURCE_KEY:
                         patch[key] = value is True
                         continue
+                    if key == _AUTO_BACKUP_REQUEST_KEY:
+                        if isinstance(value, str):
+                            patch[key] = value
+                        continue
                     if key not in DEFAULTS:
                         logger.warning("Ignoring unknown persisted setting: %s", key)
                         continue
@@ -458,6 +486,8 @@ class SettingsStore:
                         patch.update(validate_patch(field_patch))
                     except SettingsValidationError as exc:
                         logger.warning("Ignoring invalid persisted setting %s: %s", key, exc)
+                if "schedule" not in patch:
+                    patch["schedule"] = "hourly"
                 self._data.update(patch)
                 self._data["settings_version"] = SETTINGS_VERSION
             except Exception as exc:

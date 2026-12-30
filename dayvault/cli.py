@@ -1172,7 +1172,11 @@ def cmd_web(args):
     from dayvault.watcher import PhotosWALWatcher
 
     def on_wal_change(trigger="fsevents"):
-        if settings_store.get().get("auto_sync_enabled", False):
+        settings = settings_store.get()
+        if (
+            settings["auto_sync_enabled"] and not settings["automation_paused"]
+            and settings["schedule"] != "disabled" and settings["media_source"] in ("icloud", "both")
+        ):
             if app.loop and app.loop.is_running() and not coordinator.is_running():
                 asyncio.run_coroutine_threadsafe(
                     coordinator.request_start(trigger="fsevents"),

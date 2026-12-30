@@ -1493,12 +1493,25 @@ async def test_coordinator_auto_sets_gphotos_cutoff_and_skips_older_photos(tmp_p
     await coordinator.wait()
     assert coordinator.snapshot()["items_uploaded"] == 0
 
-    settings.update({"gphotos_include_older": True})
-    await coordinator.request_start(trigger="manual")
-    await coordinator.wait()
-    assert engine.received_after is None
-    assert coordinator.snapshot()["items_uploaded"] == 1
-    assert [item_id for item_id, _ in engine.uploaded] == ["gphotos:new-future", "gphotos:old-2025"]
+    from dayvault.scheduler import Scheduler
+
+    async def wait_for_automatic_start():
+        while coordinator.snapshot()["trigger"] != "scheduled":
+            await asyncio.sleep(0.01)
+
+    scheduler = Scheduler(coordinator, tracker, settings, events, coordinator.monitor)
+    await scheduler.start()
+    try:
+        settings.update({"auto_sync_enabled": True, "gphotos_include_older": True})
+        scheduler.prompt_wake()
+        await asyncio.wait_for(wait_for_automatic_start(), timeout=3)
+        await coordinator.wait()
+        assert engine.received_after is None
+        assert coordinator.snapshot()["trigger"] == "scheduled"
+        assert coordinator.snapshot()["items_uploaded"] == 1
+        assert [item_id for item_id, _ in engine.uploaded] == ["gphotos:new-future", "gphotos:old-2025"]
+    finally:
+        await scheduler.stop()
 
 
 async def test_cross_source_dedup_remembers_alias_and_matches_reencoded_metadata(tmp_path):

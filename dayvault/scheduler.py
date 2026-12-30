@@ -37,6 +37,7 @@ INTERVAL_OPTIONS = {
 DAILY_TIMES = {"daily_02": (2, 0), "daily_08": (8, 0)}
 RETRY_SOON_SECONDS = 300
 MAX_IDLE_SECONDS = 300
+BUSY_RECHECK_SECONDS = 5
 
 
 def _now_utc() -> _dt.datetime:
@@ -84,13 +85,15 @@ def compute_next_run(
     last_started = (
         last_started.astimezone(_dt.timezone.utc) if last_started else None
     )
+    if last_started is None:
+        return now
 
     if schedule in DAILY_TIMES:
         hour, minute = DAILY_TIMES[schedule]
         boundary = _local_boundary(now, hour, minute).astimezone(_dt.timezone.utc)
         if boundary > now:
             return boundary
-        if last_started is not None and last_started < boundary - _dt.timedelta(minutes=1):
+        if last_started < boundary - _dt.timedelta(minutes=1):
             return now
         return _local_boundary(
             now + _dt.timedelta(days=1), hour, minute
@@ -106,11 +109,6 @@ def compute_next_run(
         )
     else:
         interval = INTERVAL_OPTIONS.get(schedule, _dt.timedelta(hours=1))
-
-    if last_started is None:
-        if schedule == "realtime":
-            return now
-        return now + interval
 
     candidate = last_started + interval
     if candidate <= now:
@@ -151,7 +149,6 @@ class Scheduler:
         self._wake: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stopping = False
-        self._first_schedule_at: Optional[_dt.datetime] = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -238,41 +235,42 @@ class Scheduler:
             status["next_run_in_seconds"] = None
         return status
 
-    def _last_started(self) -> Optional[_dt.datetime]:
+    def _last_started(self, *, full_scan_only: bool = False) -> Optional[_dt.datetime]:
         try:
-            session = self.tracker.get_last_sync_session()
+            session = self.tracker.get_last_sync_session(full_scan_only=full_scan_only)
         except Exception:
             return None
         if not session:
             return None
         return _parse_iso(session.get("started_at"))
 
-    def _compute(
+    def _next_run(
         self,
-        settings: Optional[Dict[str, Any]] = None,
-        now: Optional[_dt.datetime] = None,
-    ) -> Optional[_dt.datetime]:
-        values = settings or self.settings.get()
-        now = now or self._now()
-        if not values.get("auto_sync_enabled") or values.get("schedule") == "disabled":
-            self._first_schedule_at = None
-            return None
-        if values.get("automation_paused"):
-            return None
+        settings: Dict[str, Any],
+        requested_at: Optional[str],
+        now: _dt.datetime,
+    ) -> tuple[Optional[_dt.datetime], str]:
+        trigger = "realtime" if settings.get("schedule") == "realtime" else "scheduled"
+        if (
+            not settings.get("auto_sync_enabled")
+            or settings.get("automation_paused")
+            or settings.get("schedule") == "disabled"
+        ):
+            return None, trigger
 
         last_started = self._last_started()
-        if last_started is not None:
-            self._first_schedule_at = None
-            return compute_next_run(values, now, last_started)
-
-        # Before any sync has run, keep the first deadline stable across ticks.
-        if self._first_schedule_at is None:
-            self._first_schedule_at = now
-        first_run = compute_next_run(values, self._first_schedule_at)
-        return max(now, first_run) if first_run is not None else None
+        if last_started is None:
+            return now, "scheduled"
+        request = _parse_iso(requested_at)
+        if request is not None:
+            last_full_scan = self._last_started(full_scan_only=True)
+            if last_full_scan is None or last_full_scan < request:
+                return now, "scheduled"
+        return compute_next_run(settings, now, last_started), trigger
 
     def _refresh_next_run(self, now: Optional[_dt.datetime] = None) -> Optional[_dt.datetime]:
-        next_run = self._compute(now=now)
+        settings, requested_at = self.settings.get_auto_backup_settings()
+        next_run, _ = self._next_run(settings, requested_at, now or self._now())
         self._set_status(next_run_at=next_run.isoformat() if next_run else None)
         return next_run
 
@@ -297,9 +295,9 @@ class Scheduler:
     async def tick(self) -> str:
         """Evaluate the schedule once. Returns the action taken."""
         now = self._now()
-        settings = self.settings.get()
+        settings, requested_at = self.settings.get_auto_backup_settings()
         self._set_status(last_tick_at=now.isoformat())
-        next_run = self._compute(settings, now=now)
+        next_run, trigger = self._next_run(settings, requested_at, now)
 
         if not settings.get("auto_sync_enabled"):
             self._set_status(next_run_at=None, last_action="disabled", last_skip_reason=None)
@@ -337,7 +335,6 @@ class Scheduler:
             self._set_status(last_action="waiting", last_skip_reason=None)
             return "waiting"
 
-        trigger = "realtime" if settings.get("schedule") == "realtime" else "scheduled"
         try:
             await self.coordinator.request_start(trigger=trigger)
         except SyncBusyError:
@@ -355,16 +352,22 @@ class Scheduler:
     def _idle_delay(self) -> float:
         with self._lock:
             next_run_at = self._status.get("next_run_at")
+            busy = self._status.get("last_action") == "busy"
         next_run = _parse_iso(next_run_at)
         if next_run is None:
             return MAX_IDLE_SECONDS
         remaining = (next_run - self._now()).total_seconds()
-        return min(MAX_IDLE_SECONDS, max(1.0, remaining))
+        minimum = BUSY_RECHECK_SECONDS if busy else 1.0
+        return min(MAX_IDLE_SECONDS, max(minimum, remaining))
 
     async def _loop_run(self) -> None:
         logger.info("Scheduler loop started.")
         try:
             while not self._stopping:
+                event = self._wake
+                if event is None:
+                    return
+                event.clear()
                 try:
                     await self.tick()
                 except asyncio.CancelledError:
@@ -372,16 +375,12 @@ class Scheduler:
                 except Exception:
                     logger.exception("Scheduler tick failed")
 
-                event = self._wake
-                if event is None:
-                    return
                 try:
                     await asyncio.wait_for(event.wait(), timeout=self._idle_delay())
                 except asyncio.TimeoutError:
                     pass
                 except asyncio.CancelledError:
                     raise
-                event.clear()
         finally:
             self._set_status(running=False)
             logger.info("Scheduler loop stopped.")

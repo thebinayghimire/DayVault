@@ -1072,12 +1072,13 @@
     if (type === 'file_complete' || type === 'session_complete' || type === 'sync_failed') {
       fetchLedger();
     }
-    if (type?.startsWith('sync_') || ['file_complete', 'session_complete'].includes(type)) {
+    if (type?.startsWith('sync_') || type?.startsWith('scheduler_') || ['file_complete', 'session_complete'].includes(type)) {
       queueStatusRefresh();
     }
     if (type === 'settings_updated') {
       refreshProfile();
       fetchSourcesStatus();
+      queueStatusRefresh();
     }
     if (type === 'sync_failed') {
       refreshStatus();
@@ -1409,6 +1410,8 @@
     const sync = state.status.sync || {};
     const active = activeBackupStates.has(state.systemState);
     const ready = backupReady(info);
+    const schedule = state.profile?.schedule;
+    const enabled = Boolean(state.profile?.auto_sync_enabled && !state.profile.automation_paused && schedule !== 'disabled');
     const missing = missingAccounts(info);
     const lastResult = sync.last_status || state.status.last_session?.status;
     const completedWithErrors = lastResult === 'completed_with_errors';
@@ -1447,9 +1450,12 @@
     } else if (state.systemState === 'completed' && lastResult === 'completed') {
       if (sync.items_uploaded === 0) {
         title = 'No items backed up';
-        message = ['gphotos', 'both'].includes(info.media_source) && !state.profile?.gphotos_include_older
-          ? 'To back up older items, turn on Include existing Google Photos in the Google Photos card, then select Back Up Now.'
-          : 'The last run did not upload any items.';
+        message = 'The last run did not upload any items.';
+        if (['gphotos', 'both'].includes(info.media_source) && !state.profile?.gphotos_include_older) {
+          message = enabled
+            ? 'Turn on Include existing Google Photos in the Google Photos card to queue an automatic backup.'
+            : 'To back up older items, turn on Include existing Google Photos in the Google Photos card, then select Back Up Now.';
+        }
       } else {
         title = 'Your backup is up to date';
         message = 'The last backup finished successfully.';
@@ -1473,12 +1479,22 @@
     reconnect.hidden = active || setupPending || !missing.length || info.demo || !state.accountsOnline;
     reconnect.textContent = missing.length ? `Connect ${providers[missing[0]].name}` : 'Reconnect account';
 
-    const schedule = state.profile?.schedule;
-    const enabled = Boolean(state.profile?.auto_sync_enabled && !state.profile.automation_paused && schedule !== 'disabled');
     const toggle = authElement('homeAutoSwitch');
     toggle.setAttribute('aria-checked', String(enabled));
     toggle.disabled = state.autoActionPending || !state.profile || info.demo || (!enabled && !ready);
     authElement('homeAutoState').textContent = enabled ? 'On' : 'Off';
+    const scheduler = state.status.scheduler;
+    const autoStatus = authElement('autoBackupStatus');
+    autoStatus.hidden = !enabled || !ready || active || !scheduler;
+    if (!autoStatus.hidden) {
+      if (scheduler.last_action === 'environment_blocked') {
+        autoStatus.textContent = `Auto-Backup will retry. ${scheduler.last_skip_reason || ''}`;
+      } else if (scheduler.next_run_at) {
+        autoStatus.textContent = `Next automatic check: ${formatDateTime(scheduler.next_run_at)}`;
+      } else {
+        autoStatus.textContent = scheduler.running ? 'Auto-Backup is preparing its next check.' : 'Auto-Backup scheduler is stopped.';
+      }
+    }
 
     const progress = authElement('homeProgressBar');
     const total = sync.items_pending || 0;
@@ -1672,7 +1688,7 @@
       renderHome();
       try {
         const updated = !enabled && state.profile.schedule === 'disabled'
-          ? await apiJson(endpoints.settings, 'PATCH', { auto_sync_enabled: true, schedule: 'hourly' })
+          ? await apiJson(endpoints.settings, 'PATCH', { auto_sync_enabled: true, schedule: 'realtime' })
           : await apiJson(endpoints.autoSync, 'POST', { mode: enabled ? 'disabled' : 'enabled' });
         state.profile = updated.settings;
       } catch (error) {
@@ -1680,6 +1696,7 @@
       } finally {
         state.autoActionPending = false;
         renderHome();
+        queueStatusRefresh();
       }
     });
 
@@ -1840,7 +1857,7 @@
         const current = switchBtn.getAttribute('aria-checked') === 'true';
         switchBtn.setAttribute('aria-checked', String(!current));
         if (!current && switchBtn.id === 'setting-auto_sync_enabled' && authElement('setting-schedule').value === 'disabled') {
-          authElement('setting-schedule').value = 'hourly';
+          authElement('setting-schedule').value = 'realtime';
         }
         checkSettingsDirty();
       });

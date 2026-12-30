@@ -1761,6 +1761,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 self.app.scheduler.prompt_wake()
             except Exception:
                 pass
+        self.app.events.publish("settings_updated", {"keys": sorted(patch)})
         self.send_json(200, {"ok": True, "mode": mode, "settings": updated})
 
     def _get_upload_detail(self, path: str) -> None:
