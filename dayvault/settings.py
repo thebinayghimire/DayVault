@@ -42,7 +42,7 @@ SCHEDULE_OPTIONS = [
 SCHEDULE_VALUES = {option["value"] for option in SCHEDULE_OPTIONS}
 UPLOAD_MODES = ("preview", "document")
 MEDIA_TYPES = ("all", "photos", "videos")
-MEDIA_SOURCES = ("icloud", "gphotos", "both")
+MEDIA_SOURCES = ("icloud", "gphotos", "usb", "both")
 _INFERRED_SOURCE_KEY = "_media_source_inferred"
 _AUTO_BACKUP_REQUEST_KEY = "_auto_backup_requested_at"
 
@@ -310,6 +310,7 @@ def _options_metadata() -> Dict[str, Any]:
         "media_sources": [
             {"value": "icloud", "label": "Apple iCloud Photos"},
             {"value": "gphotos", "label": "Google Photos (append-only)"},
+            {"value": "usb", "label": "USB Plug-In (iPhone / Camera)"},
             {"value": "both", "label": "Both iCloud & Google Photos"},
         ],
     }

@@ -27,6 +27,7 @@ from dayvault.sources.gphotos_source import (
     GooglePhotosError,
     GooglePhotosManager,
 )
+from dayvault.sources.usb_source import UsbPhotosManager
 
 
 def _ask_yes_no(prompt: str, *, default: bool = True, input_fn: Callable[[str], str] = input) -> bool:
@@ -81,13 +82,14 @@ def _check_existing_gphotos() -> bool:
 
 
 def _choose_media_source(*, input_fn: Callable[[str], str] = input) -> str:
-    """Prompt the user to pick iCloud Photos, Google Photos, or Both."""
+    """Prompt the user to pick iCloud Photos, Google Photos, USB Plug-In, or Both."""
     print("\n[Step 0] Choose Photo Source")
     print("  [1] Apple iCloud Photos (existing zero-storage stream)")
     print("  [2] Google Photos (auto-sync new additions; append-only, never deletes)")
-    print("  [3] Both iCloud Photos & Google Photos")
-    choice = input_fn("Choose an option [1/2/3] (default: 1): ").strip() or "1"
-    mapping = {"1": "icloud", "2": "gphotos", "3": "both"}
+    print("  [3] USB Plug-In (direct iPhone/camera USB cable; zero cloud storage)")
+    print("  [4] Both iCloud Photos & Google Photos")
+    choice = input_fn("Choose an option [1/2/3/4] (default: 1): ").strip() or "1"
+    mapping = {"1": "icloud", "2": "gphotos", "3": "usb", "4": "both"}
     return mapping.get(choice, "icloud")
 
 
@@ -244,7 +246,13 @@ def run_setup_wizard(
         except KeyboardInterrupt:
             print("\nSetup cancelled.", file=sys.stderr)
             return 1
-    if selected_source in ("icloud", "gphotos", "both"):
+    effective_source = selected_source or ("gphotos" if skip_icloud else "icloud")
+    if effective_source == "usb":
+        issue = UsbPhotosManager().setup_issue()
+        if issue:
+            print(issue, file=sys.stderr)
+            return 1
+    if selected_source in ("icloud", "gphotos", "usb", "both"):
         try:
             store = SettingsStore()
             patch = {"media_source": selected_source}
@@ -258,7 +266,6 @@ def run_setup_wizard(
             store.update(patch)
         except Exception:
             pass
-    effective_source = selected_source or ("gphotos" if skip_icloud else "icloud")
 
     try:
         telegram_ok = _setup_telegram(open_browser=open_browser, input_fn=input_fn)
@@ -271,7 +278,10 @@ def run_setup_wizard(
 
     icloud_ok = False
     gphotos_ok = False
-    if skip_icloud or effective_source == "gphotos":
+    if effective_source == "usb":
+        print("\n[Step 2/3] USB Plug-In")
+        print("  Connect and unlock your iPhone. DayVault sends photos and videos as Telegram previews.")
+    elif skip_icloud or effective_source == "gphotos":
         if skip_icloud:
             print("\n[Step 2/3] Apple iCloud Photos\n  Skipped (--skip-icloud).")
     else:

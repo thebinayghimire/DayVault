@@ -226,8 +226,8 @@ CREATE INDEX IF NOT EXISTS idx_uploads_sha256 ON uploads(source_sha256);
 CREATE INDEX IF NOT EXISTS idx_uploads_filename ON uploads(original_filename);
 CREATE INDEX IF NOT EXISTS idx_source_aliases_canonical ON source_aliases(canonical_uuid);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_started ON sync_sessions(started_at);
-CREATE INDEX IF NOT EXISTS idx_sync_sessions_full_scan ON sync_sessions(started_at)
-    WHERE trigger IN ('manual', 'scheduled');
+CREATE INDEX IF NOT EXISTS idx_sync_sessions_catalog_scan ON sync_sessions(started_at)
+    WHERE trigger IN ('manual', 'scheduled', 'usb_plug_in');
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_status ON sync_sessions(status);
 CREATE INDEX IF NOT EXISTS idx_restores_upload ON restores(upload_id);
 CREATE INDEX IF NOT EXISTS idx_restores_started ON restores(started_at);
@@ -1054,7 +1054,7 @@ class UploadTracker:
     def get_last_sync_session(self, *, full_scan_only: bool = False) -> Optional[Dict[str, Any]]:
         query = "SELECT * FROM sync_sessions"
         if full_scan_only:
-            query += " WHERE trigger IN ('manual', 'scheduled')"
+            query += " WHERE trigger IN ('manual', 'scheduled', 'usb_plug_in')"
         with self._lock:
             row = self.conn.execute(query + " ORDER BY started_at DESC LIMIT 1").fetchone()
         return dict(row) if row else None

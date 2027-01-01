@@ -154,6 +154,8 @@ def _is_owned_transient(path: Path) -> bool:
     # Verification downloads live under staging/verification/verify_*.
     if path.parent.name == "verification" and name.startswith("verify_"):
         return True
+    if path.parent.name.startswith("dayvault_usb_"):
+        return True
     return False
 
 
@@ -168,14 +170,16 @@ def _iter_owned_transient_files(staging_dir: Path) -> Iterable[Path]:
                 continue
             if entry.is_file(follow_symlinks=False) and entry.name.startswith("transient_"):
                 found.append(path)
-            elif entry.is_dir(follow_symlinks=False) and entry.name == "verification":
+            elif entry.is_dir(follow_symlinks=False) and (
+                entry.name == "verification" or entry.name.startswith("dayvault_usb_")
+            ):
                 try:
                     for sub in os.scandir(entry.path):
                         subpath = Path(sub.path)
                         if (
                             not sub.is_symlink()
                             and sub.is_file(follow_symlinks=False)
-                            and sub.name.startswith("verify_")
+                            and _is_owned_transient(subpath)
                         ):
                             found.append(subpath)
                 except OSError:
@@ -411,6 +415,16 @@ class SystemMonitor:
             except OSError as exc:
                 failed += 1
                 errors.append(f"{path.name}: {sanitize_error(exc, 120)}")
+
+        for directory in root.glob("dayvault_usb_*"):
+            try:
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                if include_all or now - directory.stat().st_mtime >= older_than_seconds:
+                    directory.rmdir()
+            except OSError:
+                # Active or nonempty staging directories have their own cleanup.
+                continue
 
         return {
             "removed": removed,

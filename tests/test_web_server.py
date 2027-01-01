@@ -994,3 +994,28 @@ def test_web_server_port_fallback_when_port_in_use(tmp_path, web_env):
             fallback_server.stop()
     finally:
         blocker.close()
+
+
+def test_usb_auto_backup_requires_the_setup_tools(web_env):
+    from types import SimpleNamespace
+
+    settings = web_env["settings"]
+    settings.update({"media_source": "usb"})
+    manager = SimpleNamespace(setup_issue=lambda: "Install the tools with xcode-select --install.")
+    web_env["app"].engine = SimpleNamespace(get_usb_manager=lambda: manager)
+
+    for method, endpoint, body in (
+        ("POST", "/api/sync/auto", {"mode": "enabled"}),
+        ("PATCH", "/api/settings", {"auto_sync_enabled": True}),
+    ):
+        response, payload, _ = http_request(web_env["port"], method, endpoint, body=body)
+        assert response.status == 409
+        assert "xcode-select --install" in payload["error"]
+        assert not settings.get()["auto_sync_enabled"]
+
+    manager.setup_issue = lambda: None
+    response, payload, _ = http_request(
+        web_env["port"], "POST", "/api/sync/auto", body={"mode": "enabled"},
+    )
+    assert response.status == 200
+    assert payload["settings"]["auto_sync_enabled"]
