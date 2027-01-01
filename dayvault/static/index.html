@@ -122,7 +122,7 @@
       <div class="setup-progress" id="setupProgress"></div>
       <section id="setupNameStep" hidden>
         <h1>Welcome to DayVault</h1>
-        <p>Back up your iCloud and Google Photos to your private Telegram Saved Messages without filling up your Mac.</p>
+        <p>Back up photos and videos from iCloud, Google Photos, or USB to your private Telegram Saved Messages.</p>
         <form id="setupNameForm">
           <label for="setupNameInput">What should we call you?</label>
           <input class="os-input" id="setupNameInput" placeholder="Your first name" autocomplete="given-name" required maxlength="60">
@@ -131,7 +131,7 @@
       </section>
       <section id="setupPhotosStep" hidden>
         <h1 id="setupPhotosHeading" tabindex="-1"></h1>
-        <p>Connect one or both. DayVault adds new items and keeps your existing backups.</p>
+        <p>Connect a cloud library or select USB Plug-In. DayVault adds new items and keeps your existing backups.</p>
         <div id="setupPhotosAccounts"></div>
         <div class="consumer-actions">
           <button type="button" class="btn btn--primary" id="setupToTelegramBtn" disabled>Next: Connect Telegram</button>
@@ -188,6 +188,11 @@
                   <label><input type="checkbox" id="includeOlderGphotos" aria-describedby="gphotosBackupScopeHint"> Include existing Google Photos</label>
                   <p id="gphotosBackupScopeHint"></p>
                 </div>
+              </article>
+              <article class="consumer-card account-card">
+                <h3>USB Plug-In</h3>
+                <p id="usbAccountStatus" role="status">Back up an iPhone or camera as Telegram previews.</p>
+                <button type="button" class="btn btn--ghost btn--sm" id="selectUsbBtn">Use USB Plug-In</button>
               </article>
               <article class="consumer-card account-card" id="telegramAccountCard">
                 <h3>Telegram</h3>
@@ -774,6 +779,7 @@
             <div class="setting-row">
               <div class="setting-row__copy">
                 <label class="setting-row__label" for="setting-upload_mode">Quality</label>
+                <p class="setting-row__desc" id="usbPreviewHint" hidden>USB backups always appear as inline photos and playable videos.</p>
               </div>
               <select class="os-select" id="setting-upload_mode" data-setting-key="upload_mode">
                 <option value="preview">Fast preview</option>
@@ -794,7 +800,8 @@
               <select class="os-select" id="setting-media_source" data-setting-key="media_source">
                 <option value="icloud">iCloud Photos</option>
                 <option value="gphotos">Google Photos</option>
-                <option value="both">Both</option>
+                <option value="usb">USB Plug-In (iPhone / Camera)</option>
+                <option value="both">iCloud and Google Photos</option>
               </select>
             </div>
           </section>

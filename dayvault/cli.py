@@ -1175,6 +1175,7 @@ def cmd_web(args):
         settings=settings_store,
         events=events,
         monitor=monitor,
+        usb_probe=lambda: engine.get_usb_manager().usb_connection_id(),
     )
     restore_service = RestoreService(
         tracker=tracker,
@@ -1428,7 +1429,7 @@ def main():
         help="Guided first-time setup wizard (Telegram, iCloud, dashboard/daemon)",
     )
     parser_setup.add_argument("--port", type=int, default=8080, help="Loopback dashboard port (default: 8080)")
-    parser_setup.add_argument("--source", choices=["icloud", "gphotos", "both"], help="Photo source to configure (icloud, gphotos, or both)")
+    parser_setup.add_argument("--source", choices=["icloud", "gphotos", "usb", "both"], help="Photo source to configure")
     parser_setup.add_argument("--skip-icloud", action="store_true", help="Skip iCloud Photos setup during the wizard")
     parser_setup.add_argument("--no-browser", action="store_true", help="Do not automatically open browser tabs")
     parser_setup.add_argument("--web", action="store_true", help="Complete setup directly in the local web dashboard")

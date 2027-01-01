@@ -765,7 +765,8 @@ class ICloudZeroStorageUploader:
         """
         already_uploaded = self.tracker.is_uploaded(uuid=item.id)
 
-        if self.upload_mode == "preview":
+        upload_mode = "preview" if getattr(item, "source_provider", None) == "usb" else self.upload_mode
+        if upload_mode == "preview":
             if item.is_video:
                 if item.extension.upper() in ("MOV", "QT"):
                     method = "AVFoundation MOV->MP4 transcode -> send_file(force_document=False, supports_streaming=True) # inline playable video"
@@ -789,7 +790,7 @@ class ICloudZeroStorageUploader:
             "created": item.created.isoformat() if item.created else "N/A",
             "already_uploaded": already_uploaded,
             "destination": "Telegram Saved Messages ('me')",
-            "upload_mode": self.upload_mode,
+            "upload_mode": upload_mode,
             "upload_method": method,
             "mac_storage_policy": "Zero persistent storage: transient file deleted immediately after Telegram delivery",
         }
@@ -877,7 +878,7 @@ class ICloudZeroStorageUploader:
             _emit_progress(None, "verifying")
             downloaded = await client.client.download_media(msg, file=str(target))
             path = Path(downloaded) if downloaded else target
-            if not path.exists():
+            if not path.is_file() or path.stat().st_size == 0:
                 return {
                     "verified": False,
                     "error": "Telegram media could not be downloaded for verification.",
@@ -953,6 +954,9 @@ class ICloudZeroStorageUploader:
         source_sha256 = ""
         actual_size = 0
         upload_target = transient_path
+        source_provider = getattr(item, "source_provider", "icloud") or "icloud"
+        usb_preview = source_provider == "usb"
+        upload_mode = "preview" if usb_preview else self.upload_mode
         cancel = should_cancel or (lambda: False)
 
         _emit_progress(
@@ -964,13 +968,12 @@ class ICloudZeroStorageUploader:
         )
 
         try:
-            source_provider = getattr(item, "source_provider", "icloud") or "icloud"
             source_item_id = getattr(item, "source_item_id", None) or item.id
             stream_fn = getattr(item, "_stream_fn", None) or stream_icloud_asset_to_file
 
             if source_provider == "icloud":
                 download_version = "original"
-                if self.upload_mode == "preview" and not item.is_video and item.extension == "DNG":
+                if upload_mode == "preview" and not item.is_video and item.extension == "DNG":
                     if hasattr(item.asset, "versions") and "medium" in item.asset.versions:
                         download_version = "medium"
                 setattr(item, "_download_version", download_version)
@@ -1034,13 +1037,18 @@ class ICloudZeroStorageUploader:
                     }
 
             converted = False
-            if self.upload_mode == "preview" and not item.is_video:
+            if upload_mode == "preview" and not item.is_video:
                 _emit_progress(
                     progress_callback,
                     "converting",
                     filename=item.filename,
                 )
-                if item.extension in ("HEIC", "HEIF"):
+                if usb_preview:
+                    upload_target = preview_converted_path = await asyncio.to_thread(
+                        _prepare_photo_preview, transient_path, self.staging_dir, require_jpeg=True
+                    )
+                    converted = True
+                elif item.extension in ("HEIC", "HEIF"):
                     preview_converted_path = await asyncio.to_thread(
                         _convert_heic_to_jpeg, transient_path, self.staging_dir
                     )
@@ -1058,7 +1066,7 @@ class ICloudZeroStorageUploader:
                         converted = True
                     else:
                         preview_converted_path = None
-            elif self.upload_mode == "preview" and item.is_video:
+            elif upload_mode == "preview" and item.is_video:
                 _emit_progress(
                     progress_callback,
                     "converting",
@@ -1072,6 +1080,8 @@ class ICloudZeroStorageUploader:
                     converted = True
                 else:
                     preview_converted_path = None
+                if usb_preview and upload_target.suffix.lower() != ".mp4":
+                    raise ICloudError("Could not convert this video to a playable Telegram preview.")
             _check_cancel(cancel)
 
             final_caption: Optional[str] = None
@@ -1080,7 +1090,7 @@ class ICloudZeroStorageUploader:
             elif include_caption:
                 date_str = item.created.strftime("%Y-%m-%d %H:%M") if item.created else "N/A"
                 final_caption = (
-                    f"☁️ DayVault iCloud Stream ({self.upload_mode})\n"
+                    f"☁️ DayVault iCloud Stream ({upload_mode})\n"
                     f"File: {item.filename}\n"
                     f"Date: {date_str}\n"
                     f"Orig Size: {_format_size(actual_size)}\n"
@@ -1094,7 +1104,13 @@ class ICloudZeroStorageUploader:
                 except Exception:
                     pass
 
-            source_label = "Google Photos" if source_provider == "gphotos" else "iCloud"
+            source_label = (
+                "Google Photos"
+                if source_provider == "gphotos"
+                else "USB Device"
+                if source_provider == "usb"
+                else "iCloud"
+            )
             row_id = self.tracker.record_upload(
                 uuid=item.id,
                 original_filename=item.filename,
@@ -1104,11 +1120,11 @@ class ICloudZeroStorageUploader:
                 original_filesize=actual_size,
                 source_sha256=source_sha256,
                 exported_path=f"{source_provider}_stream_transient",
-                upload_mode=self.upload_mode,
+                upload_mode=upload_mode,
                 status="pending",
                 notes=(
                     f"Streamed directly from {source_label} (Zero Mac Storage)"
-                    + ("; HEIC converted to JPEG preview" if converted else "")
+                    + ("; Converted to a Telegram preview" if converted else "")
                     + ("; Live Photo twin" if item.is_live_photo else "")
                 ),
                 sync_session_id=sync_session_id,
@@ -1164,7 +1180,7 @@ class ICloudZeroStorageUploader:
                 )
 
             logger.info("Uploading %s to Telegram Saved Messages...", item.filename)
-            if self.upload_mode == "document":
+            if upload_mode == "document":
                 msg = await client.client.send_file(
                     "me",
                     upload_target,
@@ -1233,7 +1249,7 @@ class ICloudZeroStorageUploader:
                         "original_video",
                     )
                     comp_upload_target = transient_companion_path
-                    if self.upload_mode == "preview":
+                    if upload_mode == "preview":
                         companion_converted_path = await asyncio.to_thread(
                             _convert_mov_to_mp4, transient_companion_path, self.staging_dir
                         )
@@ -1287,8 +1303,8 @@ class ICloudZeroStorageUploader:
 
             status = "uploaded"
             verification: Optional[Dict[str, Any]] = None
-            if verify:
-                expected_sha256 = await asyncio.to_thread(compute_sha256, upload_target)
+            if verify or usb_preview:
+                submitted_sha256 = await asyncio.to_thread(compute_sha256, upload_target)
                 _emit_progress(
                     progress_callback,
                     "verifying",
@@ -1296,9 +1312,39 @@ class ICloudZeroStorageUploader:
                     telegram_message_id=msg.id,
                 )
                 verification = await self._verify_delivery(
-                    client, msg, expected_sha256, upload_total, item
+                    client, msg, submitted_sha256, upload_total, item
                 )
-                if verification.get("verified"):
+                if usb_preview:
+                    downloaded_sha = verification.get("downloaded_sha256") or ""
+                    telegram_changed_bytes = bool(downloaded_sha and downloaded_sha != submitted_sha256)
+                    original_matches = downloaded_sha == source_sha256
+                    inline_type = "video_preview" if item.is_video else "photo_preview"
+                    delivered_preview = bool(downloaded_sha and delivered_type == inline_type)
+                    if delivered_type != inline_type:
+                        notes = "Telegram did not return the requested inline preview."
+                    elif not downloaded_sha:
+                        notes = verification["error"]
+                    elif original_matches:
+                        status = "verified"
+                        notes = "Telegram preview matches the original SHA-256."
+                    else:
+                        status = "verified_preview"
+                        notes = "Downloaded the Telegram preview and recorded its SHA-256. Its bytes differ from the original."
+                    verification.update(
+                        verified=delivered_preview,
+                        integrity_match=original_matches,
+                        recompression_detected=telegram_changed_bytes,
+                        error=None if delivered_preview else notes,
+                    )
+                    self.tracker.update_verification(
+                        row_id,
+                        downloaded_sha256=downloaded_sha,
+                        integrity_match=original_matches,
+                        recompression_detected=telegram_changed_bytes,
+                        notes=notes,
+                        status=status,
+                    )
+                elif verification.get("verified"):
                     self.tracker.update_verification(
                         row_id,
                         downloaded_sha256=verification["downloaded_sha256"],

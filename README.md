@@ -1,6 +1,6 @@
 # DayVault
 
-A local-first macOS backup utility and photo gallery that mirrors your **Apple iCloud Photos** and **Google Photos** libraries to your private Telegram **Saved Messages** (`me`), with zero persistent Mac media staging, SHA-256 integrity tracking, and verified restore.
+A local-first macOS backup utility and photo gallery that backs up photos and videos from **Apple iCloud Photos**, **Google Photos**, and **USB-connected devices** to your private Telegram **Saved Messages** (`me`), with zero persistent Mac media staging, SHA-256 integrity tracking, and verified restore.
 
 Every credential stays in your macOS Keychain (or local `0700` browser profile for Google Photos), every database and session file stays on your Mac under `~/.dayvault/`, and the built-in web dashboard binds strictly to `127.0.0.1`.
 
@@ -22,9 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/thebinayghimire/DayVault/main/insta
 
 The installer sets up DayVault in `~/.dayvault/app`, starts its macOS background service, and opens the dashboard. You can close Terminal after installation. DayVault starts again when you log in after a Mac restart.
 
-1. Enter your name and connect **Apple iCloud Photos**, **Google Photos**, or both.
+1. Enter your name and connect **Apple iCloud Photos**, **Google Photos**, or both. To back up from an iPhone or camera over USB, select **USB Plug-In**.
 2. Connect **Telegram** by scanning the QR code or signing in with your phone number.
-3. Turn on **Auto-Backup** to back up automatically while your Mac is awake and online.
+3. Turn on **Auto-Backup** to back up automatically while your Mac is awake and online. With USB Plug-In selected, a backup starts when you connect your device.
 
 **Already using DayVault?** Rerun the same command to upgrade the default GitHub installation and move a Terminal-run dashboard to the background service. Your settings, connected accounts, and backup history are preserved.
 
@@ -50,7 +50,8 @@ This creates an isolated Python virtual environment in `.venv`, generates 250 sy
 
 ## Features
 
-- **Multi-source append-only backup:** Sync from **Apple iCloud Photos**, **Google Photos**, or **both**. Deleting an item in Google Photos or iCloud never deletes your archived backup in Telegram.
+- **Multi-source append-only backup:** Sync from **Apple iCloud Photos**, **Google Photos**, or a **USB-connected iPhone or camera**. You can sync both cloud libraries together. Deleting an item from a source never deletes your backup in Telegram.
+- **Read-only USB previews:** USB Plug-In sends photos as inline images and videos as playable previews. DayVault records SHA-256 hashes for the source and the delivered preview. Conversion or Telegram compression can change the delivered bytes.
 - **Zero persistent Mac staging:** Streams one item at a time into `~/.dayvault/staging`, uploads it to Telegram Saved Messages, and verifies deletion of the temporary file immediately afterward.
 - **Live Photo & video fidelity:** Pairs Apple Live Photo stills (`.HEIC`/`.JPG`) with their companion `.MOV` motion clips, converts `.HEIC` previews cleanly, and transcodes `.MOV` videos to streamable `.MP4` via macOS `AVFoundation`.
 - **SQLite-first local Gallery:** Browse backed-up media by date, heatmap, places, tags, and search directly from `~/.dayvault/dayvault.db` and `~/.dayvault/thumbs.db`. Telegram is contacted only on demand when opening full previews or originals, backed by a bounded local LRU cache (`~/.dayvault/cache/`).
@@ -64,9 +65,10 @@ This creates an isolated Python virtual environment in `.venv`, generates 250 sy
 - **Operating system:** macOS (uses macOS Keychain, `sips`, `AVFoundation`, `pmset`, `osascript`, and optional `launchd` LaunchAgent).
 - **Python:** Python **3.10 or newer** (`python3 --version`, or `brew install python`).
 - **Telegram API credentials:** A free personal `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) under **API development tools**.
-- **Media source account (at least one):**
+- **Media source (at least one):**
   - **Apple iCloud Photos:** An Apple ID with iCloud Photos enabled.
   - **Google Photos:** A Google account signed in via a local Chrome, Brave, or Playwright Chromium session (DayVault prompts to install Chromium automatically if Chrome or Brave is not installed).
+  - **USB Plug-In:** A USB cable that carries data and Apple’s Swift compiler and macOS SDK. If USB setup reports that the tools are missing, run `xcode-select --install` in Terminal. Unlock your iPhone and tap **Trust** if iOS prompts you.
 - **Full Disk Access (optional, for local Apple Photos watcher):** To monitor `~/Pictures/Photos Library.photoslibrary/database/Photos.sqlite-wal` for instant local sync triggers, grant Full Disk Access to your Terminal app (and Python binary if using `install-daemon`) in **System Settings > Privacy & Security > Full Disk Access**.
 
 ---

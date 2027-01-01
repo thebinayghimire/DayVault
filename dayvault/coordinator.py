@@ -46,6 +46,13 @@ from dayvault.sources.gphotos_source import (
     gphotos_interactive_auth_active,
     wait_for_gphotos_interactive_auth,
 )
+from dayvault.sources.usb_source import (
+    UsbDeviceLockedError,
+    UsbDeviceNotFoundError,
+    UsbError,
+    UsbPhotosManager,
+    UsbTimeoutError,
+)
 from dayvault.keychain import KeychainError
 from dayvault.notifications import Notifier
 from dayvault.security import sanitize_error, sanitize_filename, sanitize_text
@@ -54,6 +61,8 @@ from dayvault.system_monitor import SystemMonitor, evaluate_power_policy
 from dayvault.tracker import UploadTracker
 
 logger = logging.getLogger("dayvault.coordinator")
+
+USB_PLUG_IN_TRIGGER = "usb_plug_in"
 
 MAX_CONSECUTIVE_FAILURES = 5
 MAX_REPORT_FAILURES = 10
@@ -77,6 +86,10 @@ class ICloudReauthRequired(SyncError):
 
 class GooglePhotosReauthRequired(SyncError):
     """Raised when the saved Google Photos browser session is missing or expired."""
+
+
+class UsbConnectionRequired(SyncError):
+    """Raised when no unlocked USB iPhone or camera is ready."""
 
 
 class SyncState:
@@ -151,15 +164,18 @@ class DayVaultEngine:
         client_factory: Optional[Callable[[], DayVaultTelegramClient]] = None,
         icloud_factory: Optional[Callable[[], ICloudPhotosManager]] = None,
         gphotos_factory: Optional[Callable[[], GooglePhotosManager]] = None,
+        usb_factory: Optional[Callable[[], UsbPhotosManager]] = None,
     ):
         self.tracker = tracker
         self.staging_dir = staging_dir
         self._client_factory = client_factory
         self._icloud_factory = icloud_factory
         self._gphotos_factory = gphotos_factory
+        self._usb_factory = usb_factory
         self._telegram: Optional[DayVaultTelegramClient] = None
         self._icloud: Optional[ICloudPhotosManager] = None
         self._gphotos: Optional[GooglePhotosManager] = None
+        self._usb: Optional[UsbPhotosManager] = None
         self._uploaders: Dict[str, ICloudZeroStorageUploader] = {}
         self._account: Optional[str] = None
         self._lock = threading.RLock()
@@ -179,6 +195,18 @@ class DayVaultEngine:
         if self._gphotos_factory is not None:
             return self._gphotos_factory()
         return GooglePhotosManager()
+
+    def _create_usb(self) -> UsbPhotosManager:
+        if self._usb_factory is not None:
+            return self._usb_factory()
+        return UsbPhotosManager()
+
+    def get_usb_manager(self) -> UsbPhotosManager:
+        """Return the shared USB device manager for this process."""
+        with self._lock:
+            if self._usb is None:
+                self._usb = self._create_usb()
+            return self._usb
 
     def get_gphotos_manager(self) -> GooglePhotosManager:
         """Return the shared Google Photos manager for this process.
@@ -302,6 +330,27 @@ class DayVaultEngine:
         logger.info("Google Photos ready for synchronization.")
         return {"authenticated": True}
 
+    async def ensure_usb(self) -> Dict[str, Any]:
+        usb = self.get_usb_manager()
+        try:
+            await asyncio.to_thread(usb.authenticate, interactive=False)
+        except (UsbDeviceNotFoundError, UsbDeviceLockedError) as exc:
+            raise UsbConnectionRequired(str(exc)) from exc
+        except UsbTimeoutError as exc:
+            raise UsbConnectionRequired(
+                "Image Capture timed out. Unlock your iPhone and tap Trust if prompted."
+            ) from exc
+        except UsbError as exc:
+            raise SyncError(
+                f"USB device error: {sanitize_error(exc, 200)}"
+            ) from exc
+        except Exception as exc:
+            raise SyncError(
+                f"Could not connect to USB device: {sanitize_error(exc, 200)}"
+            ) from exc
+        logger.info("USB device ready for synchronization (%s).", usb.device_name or "USB")
+        return {"authenticated": True, "device": usb.device_name}
+
     async def _disconnect_telegram(self) -> None:
         with self._lock:
             telegram = self._telegram
@@ -403,6 +452,39 @@ class DayVaultEngine:
             raise SyncError(f"Google Photos discovery failed: {message}") from exc
         return items
 
+    async def discover_usb_media(
+        self, media_type: str, should_cancel: Optional[Callable[[], bool]] = None
+    ) -> List[Any]:
+        return await self.discover_new_usb_media(
+            self.tracker, media_type, should_cancel=should_cancel
+        )
+
+    async def discover_new_usb_media(
+        self,
+        tracker: UploadTracker,
+        media_type: str,
+        limit: Optional[int] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> List[Any]:
+        usb = self.get_usb_manager()
+        try:
+            return await asyncio.to_thread(
+                usb.discover_new_media, tracker, media_type=media_type, limit=limit,
+                should_cancel=should_cancel, keep_open=True,
+            )
+        except SourceCancelled:
+            raise
+        except (UsbDeviceNotFoundError, UsbDeviceLockedError) as exc:
+            raise UsbConnectionRequired(str(exc)) from exc
+        except UsbTimeoutError as exc:
+            raise UsbConnectionRequired(
+                "Image Capture timed out. Unlock your iPhone and tap Trust if prompted."
+            ) from exc
+        except Exception as exc:
+            raise SyncError(
+                f"Failed to scan USB device: {sanitize_error(exc, 200)}"
+            ) from exc
+
     async def discover_new_media(
         self, tracker: UploadTracker, media_type: str, limit: Optional[int] = None
     ) -> List[ICloudMediaItem]:
@@ -478,6 +560,7 @@ class DayVaultEngine:
             telegram = self._telegram
             icloud = self._icloud
             gphotos = self._gphotos
+            usb = self._usb
             account = self._account
         return {
             "telegram_connected": bool(
@@ -490,6 +573,8 @@ class DayVaultEngine:
             "gphotos_authenticated": bool(
                 gphotos is not None and gphotos.is_authenticated
             ),
+            "usb_connected": bool(usb is not None and usb.is_authenticated),
+            "usb_device": usb.device_name if usb is not None else None,
         }
 
     async def close(self) -> None:
@@ -499,6 +584,8 @@ class DayVaultEngine:
             self._icloud = None
             gphotos = self._gphotos
             self._gphotos = None
+            usb = self._usb
+            self._usb = None
         if icloud is not None:
             try:
                 await asyncio.to_thread(icloud.close)
@@ -509,11 +596,19 @@ class DayVaultEngine:
                 await asyncio.to_thread(gphotos.close)
             except Exception:
                 pass
+        if usb is not None:
+            try:
+                await asyncio.to_thread(usb.close)
+            except Exception:
+                pass
 
     async def release_idle_resources(self) -> None:
-        """Release transient browser resources between sync sessions."""
+        """Release source sessions between sync runs."""
         with self._lock:
             gphotos = self._gphotos
+            usb = self._usb
+        if usb is not None:
+            await asyncio.to_thread(usb.close)
         if gphotos is not None and hasattr(gphotos, "close_browser"):
             try:
                 await asyncio.to_thread(gphotos.close_browser)
@@ -734,13 +829,21 @@ class SyncCoordinator:
         started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
         session_id = _new_session_id()
         settings = self.settings.get()
-        upload_mode = settings.get("upload_mode", "preview")
         media_type = settings.get("media_type", "all")
         media_source = settings.get("media_source", "icloud")
-        if media_source not in ("icloud", "gphotos", "both"):
+        if media_source not in ("icloud", "gphotos", "usb", "both"):
             media_source = "icloud"
         use_icloud = media_source in ("icloud", "both")
         use_gphotos = media_source in ("gphotos", "both")
+        use_usb = media_source == "usb"
+        upload_mode = "preview" if use_usb else settings.get("upload_mode", "preview")
+        if trigger == USB_PLUG_IN_TRIGGER and (
+            not use_usb
+            or not settings.get("auto_sync_enabled")
+            or settings.get("automation_paused")
+            or settings.get("schedule") == "disabled"
+        ):
+            return
         strict_dedup = bool(settings.get("strict_sha256_dedup", True))
         dry_run = bool(settings.get("dry_run"))
         max_retries = int(settings.get("max_retries", 3) or 0)
@@ -904,6 +1007,31 @@ class SyncCoordinator:
                             setattr(it, "_strict_sha256_dedup", True)
                     inventory.extend(gphotos_items)
 
+                if use_usb:
+                    self.events.publish(
+                        "sync_preflight",
+                        {
+                            "step": "inventory",
+                            "message": "Loading the USB catalog. Unlock your iPhone and tap Trust if prompted.",
+                        },
+                    )
+                    if (
+                        is_realtime and trigger != USB_PLUG_IN_TRIGGER
+                        and hasattr(self.engine, "discover_new_usb_media")
+                    ):
+                        usb_items = await self.engine.discover_new_usb_media(
+                            self.tracker, media_type, limit=max_items if max_items > 0 else 50,
+                            should_cancel=lambda: self._cancel_requested,
+                        )
+                    else:
+                        usb_items = await self.engine.discover_usb_media(
+                            media_type, should_cancel=lambda: self._cancel_requested
+                        )
+                    if strict_dedup:
+                        for it in usb_items:
+                            setattr(it, "_strict_sha256_dedup", True)
+                    inventory.extend(usb_items)
+
                 inventory = [item for item in inventory if getattr(item, "id", None)]
                 inventory.sort(key=_created_sort_key, reverse=True)
                 discovered = len(inventory)
@@ -982,7 +1110,7 @@ class SyncCoordinator:
                                 session_id=session_id,
                                 max_retries=max_retries,
                             )
-                        except (TelegramAuthRequired, ICloudReauthRequired, GooglePhotosReauthRequired):
+                        except (TelegramAuthRequired, ICloudReauthRequired, GooglePhotosReauthRequired, UsbConnectionRequired):
                             raise
                         except SyncError as exc:
                             items_failed += 1
@@ -1026,7 +1154,7 @@ class SyncCoordinator:
                                         "status": result.get("status"),
                                         "telegram_message_id": result.get("telegram_message_id"),
                                         "size_bytes": size,
-                                        "verified": result.get("status") == "verified",
+                                        "verified": result.get("status") in ("verified", "verified_preview"),
                                     },
                                     level="success",
                                 )
@@ -1096,6 +1224,19 @@ class SyncCoordinator:
                     "action": "dayvault gphotos-auth",
                 },
                 level="error",
+            )
+        except UsbConnectionRequired as exc:
+            status = "failed"
+            auth_required = "usb"
+            error_message = str(exc)
+            self.events.publish(
+                "auth_required",
+                {
+                    "provider": "usb",
+                    "message": str(exc),
+                    "action": "Connect and unlock your iPhone via USB",
+                },
+                level="warning",
             )
         except SyncError as exc:
             status = "failed"
@@ -1295,7 +1436,10 @@ class SyncCoordinator:
     ) -> Dict[str, Any]:
         attempt = 1
         base_delay = int(settings.get("retry_delay_seconds", 30) or 30)
-        verify = bool(settings.get("verify_after_upload", False))
+        verify = (
+            getattr(item, "source_provider", None) == "usb"
+            or bool(settings.get("verify_after_upload", False))
+        )
 
         while True:
             self._check_cancel()
@@ -1311,6 +1455,8 @@ class SyncCoordinator:
                 )
             except (ICloudCancelled, GooglePhotosCancelled, SourceCancelled):
                 raise
+            except (UsbDeviceLockedError, UsbDeviceNotFoundError) as exc:
+                raise UsbConnectionRequired(str(exc)) from exc
             except (TelegramAuthRequired, ICloudReauthRequired, GooglePhotosReauthRequired):
                 raise
             except FloodWaitError as exc:

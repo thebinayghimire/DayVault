@@ -20,7 +20,7 @@ import logging
 import threading
 from typing import Any, Callable, Dict, Optional
 
-from dayvault.coordinator import SyncBusyError, SyncCoordinator
+from dayvault.coordinator import USB_PLUG_IN_TRIGGER, SyncBusyError, SyncCoordinator
 from dayvault.events import EventBus
 from dayvault.settings import SettingsStore
 from dayvault.system_monitor import SystemMonitor, evaluate_power_policy
@@ -38,6 +38,8 @@ DAILY_TIMES = {"daily_02": (2, 0), "daily_08": (8, 0)}
 RETRY_SOON_SECONDS = 300
 MAX_IDLE_SECONDS = 300
 BUSY_RECHECK_SECONDS = 5
+USB_POLL_SECONDS = 1.0
+USB_RETRY_SECONDS = 20
 
 
 def _now_utc() -> _dt.datetime:
@@ -128,6 +130,7 @@ class Scheduler:
         monitor: Optional[SystemMonitor] = None,
         *,
         now: Optional[Callable[[], _dt.datetime]] = None,
+        usb_probe: Optional[Callable[[], Optional[int]]] = None,
     ):
         self.coordinator = coordinator
         self.tracker = tracker
@@ -135,6 +138,12 @@ class Scheduler:
         self.events = events
         self.monitor = monitor or SystemMonitor()
         self._now = now or _now_utc
+        self._usb_probe = usb_probe
+        self._usb_monitoring = False
+        self._usb_connection_id: Optional[int] = None
+        self._usb_pending = False
+        self._usb_attempted = False
+        self._usb_retry_at: Optional[_dt.datetime] = None
 
         self._lock = threading.RLock()
         self._status: Dict[str, Any] = {
@@ -292,23 +301,56 @@ class Scheduler:
             pass
         return None
 
+    def _set_usb_connection(self, connection_id: Optional[int]) -> None:
+        if connection_id != self._usb_connection_id:
+            self._usb_connection_id = connection_id
+            self._usb_pending = connection_id is not None
+            self._usb_attempted = False
+            self._usb_retry_at = None
+
+    def _retry_usb_after_delay(self, now: _dt.datetime) -> _dt.datetime:
+        self._usb_retry_at = now + _dt.timedelta(seconds=USB_RETRY_SECONDS)
+        return self._usb_retry_at
+
     async def tick(self) -> str:
-        """Evaluate the schedule once. Returns the action taken."""
+        """Evaluate the next scheduled run and any USB attachment."""
         now = self._now()
         settings, requested_at = self.settings.get_auto_backup_settings()
         self._set_status(last_tick_at=now.isoformat())
-        next_run, trigger = self._next_run(settings, requested_at, now)
+        usb_probe = self._usb_probe if settings.get("media_source") == "usb" else None
+        self._usb_monitoring = False
+        if usb_probe is None:
+            self._set_usb_connection(None)
 
         if not settings.get("auto_sync_enabled"):
+            self._set_usb_connection(None)
             self._set_status(next_run_at=None, last_action="disabled", last_skip_reason=None)
             return "disabled"
         if settings.get("automation_paused"):
             self._set_status(next_run_at=None, last_action="paused", last_skip_reason="Automation paused.")
             return "paused"
         if settings.get("schedule") == "disabled":
+            self._set_usb_connection(None)
             self._set_status(next_run_at=None, last_action="disabled", last_skip_reason="Schedule disabled.")
             return "disabled"
 
+        if usb_probe is not None:
+            self._usb_monitoring = True
+            try:
+                self._set_usb_connection(await asyncio.to_thread(usb_probe))
+            except Exception:
+                logger.debug("USB connection probe failed", exc_info=True)
+                return "usb_probe_failed"
+            if self._usb_connection_id is None:
+                self._set_status(
+                    next_run_at=None, last_action="usb_disconnected",
+                    last_skip_reason="Waiting for a USB iPhone or camera.",
+                )
+                return "usb_disconnected"
+            if self.settings.get() != settings:
+                return "settings_changed"
+
+        next_run, trigger = self._next_run(settings, requested_at, now)
         if self.coordinator.is_running():
             self._set_status(
                 next_run_at=next_run.isoformat() if next_run else None,
@@ -317,9 +359,34 @@ class Scheduler:
             )
             return "busy"
 
+        if self._usb_attempted:
+            self._usb_attempted = False
+            outcome = self.coordinator.snapshot()
+            if outcome.get("trigger") == USB_PLUG_IN_TRIGGER and (
+                outcome.get("auth_required") == "usb" or outcome.get("last_status") == "skipped"
+            ):
+                self._usb_pending = True
+                self._retry_usb_after_delay(now)
+
+        if usb_probe is not None:
+            if self._usb_retry_at is not None and self._usb_retry_at > now:
+                self._set_status(next_run_at=self._usb_retry_at.isoformat(), last_action="usb_retry_wait")
+                return "usb_retry_wait"
+            if self._usb_pending:
+                next_run, trigger = now, USB_PLUG_IN_TRIGGER
+            elif next_run is None or next_run > now:
+                self._set_status(
+                    next_run_at=next_run.isoformat() if next_run else None,
+                    last_action="waiting", last_skip_reason=None,
+                )
+                return "waiting"
+
         block = self._environment_block(settings)
         if block:
-            retry_at = now + _dt.timedelta(seconds=RETRY_SOON_SECONDS)
+            retry_at = (
+                self._retry_usb_after_delay(now) if usb_probe is not None
+                else now + _dt.timedelta(seconds=RETRY_SOON_SECONDS)
+            )
             self._set_status(
                 next_run_at=retry_at.isoformat(),
                 last_action="environment_blocked",
@@ -341,15 +408,21 @@ class Scheduler:
             self._set_status(last_action="busy", last_skip_reason="A sync session is already running.")
             return "busy"
 
+        if trigger == USB_PLUG_IN_TRIGGER:
+            self._usb_pending = False
+            self._usb_attempted = True
+        self._usb_retry_at = None
         self._refresh_next_run()
         self._set_status(last_action="started", last_skip_reason=None)
         self.events.publish(
             "scheduler_started_sync",
-            {"next_run_at": self.snapshot().get("next_run_at")},
+            {"trigger": trigger, "next_run_at": self.snapshot().get("next_run_at")},
         )
         return "started"
 
     def _idle_delay(self) -> float:
+        if self._usb_monitoring:
+            return USB_POLL_SECONDS
         with self._lock:
             next_run_at = self._status.get("next_run_at")
             busy = self._status.get("last_action") == "busy"

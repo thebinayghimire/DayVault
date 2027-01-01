@@ -1007,3 +1007,34 @@ def test_setup_completion_uses_existing_sessions_without_changing_preferences(
     assert payload["settings"]["onboarding_completed"]
     assert payload["settings"]["media_source"] == expected_source
     assert payload["settings"]["auto_sync_enabled"] == saved_settings.get("auto_sync_enabled", False)
+
+
+
+def test_browser_usb_setup_keeps_preview_and_can_enable_auto_backup_while_unplugged(auth_browser, monkeypatch):
+    from dayvault.coordinator import DayVaultEngine
+
+    page, expect, url, app = auth_browser
+    app.settings.update({"display_name": "Alex", "upload_mode": "document"})
+    app.engine = DayVaultEngine(tracker=app.tracker, staging_dir=app.staging_dir)
+    monkeypatch.setattr(app.coordinator, "snapshot", lambda: {"state": "idle", "engine": {}})
+    usb = {"usb_connected": False, "usb_device": None, "usb_setup_error": None, "usb_checking": False}
+    monkeypatch.setattr(app, "usb_status", lambda: usb.copy())
+    monkeypatch.setattr("dayvault.web_server.telegram_readiness", lambda: {"has_keys": True, "has_session": True})
+    monkeypatch.setattr("dayvault.web_server.icloud_readiness", lambda: {})
+    monkeypatch.setattr("dayvault.daemon.agent_status", lambda: {})
+
+    page.goto(url)
+    page.get_by_role("button", name="Use USB Plug-In").click()
+    expect(page.locator("#usbAccountStatus")).to_have_text("Connect your iPhone or camera via USB.")
+    page.locator("#setupToTelegramBtn").click()
+    expect(page.locator("#consumerHome")).to_be_visible()
+    expect(page.locator("#homeAutoSwitch")).to_be_enabled()
+    expect(page.locator("#syncNowBtn")).to_be_disabled()
+
+    usb.update(usb_connected=True, usb_device="Test iPhone")
+    expect(page.locator("#syncNowBtn")).to_be_enabled(timeout=8000)
+    page.locator("#openSettingsBtn").click()
+    page.locator("#settingsTab-backup").click()
+    expect(page.locator("#setting-upload_mode")).to_have_value("preview")
+    expect(page.locator("#setting-upload_mode")).to_be_disabled()
+    assert app.settings.get()["upload_mode"] == "document"

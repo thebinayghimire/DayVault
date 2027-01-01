@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from dayvault.setup_wizard import run_setup_wizard
+from dayvault.sources.usb_source import USB_TOOLCHAIN_MESSAGE
 
 
 def _inputs(answers):
@@ -86,6 +87,35 @@ def test_setup_wizard_installs_daemon_on_choice_2():
 
     assert code == 0
     mock_install.assert_called_once_with(port=8123, force=True)
+
+
+def test_usb_setup_reports_missing_tools_before_authentication(capsys):
+    with (
+        patch("dayvault.setup_wizard.enforce_session_permissions"),
+        patch("dayvault.setup_wizard.UsbPhotosManager.setup_issue", return_value=USB_TOOLCHAIN_MESSAGE),
+        patch("dayvault.setup_wizard._setup_telegram") as telegram,
+        patch("dayvault.setup_wizard.SettingsStore") as store,
+    ):
+        assert run_setup_wizard(media_source="usb", open_browser=False) == 1
+
+    telegram.assert_not_called()
+    store.assert_not_called()
+    assert "xcode-select --install" in capsys.readouterr().err
+
+
+def test_usb_setup_saves_the_source_and_skips_icloud():
+    with (
+        patch("dayvault.setup_wizard.enforce_session_permissions"),
+        patch("dayvault.setup_wizard.audit_session_permissions", return_value={"overall_secure": True}),
+        patch("dayvault.setup_wizard.UsbPhotosManager.setup_issue", return_value=None),
+        patch("dayvault.setup_wizard._setup_telegram", return_value=True),
+        patch("dayvault.setup_wizard.SettingsStore") as store,
+        patch("dayvault.setup_wizard._setup_icloud") as icloud,
+    ):
+        assert run_setup_wizard(media_source="usb", open_browser=False, input_fn=_inputs(["3"])) == 0
+
+    store.return_value.update.assert_called_once_with({"media_source": "usb"})
+    icloud.assert_not_called()
 
 
 def test_setup_script_exists_and_is_executable():

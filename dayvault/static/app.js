@@ -593,7 +593,7 @@
       if (t === 'settings_updated') {
         message = 'Preferences updated and synchronized';
       } else if (t === 'sync_inventory') {
-        message = `iCloud scan: ${evt.discovered ?? evt.data?.discovered ?? 0} found, ${evt.pending ?? evt.data?.pending ?? 0} pending`;
+        message = `Media scan: ${evt.discovered ?? evt.data?.discovered ?? 0} found, ${evt.pending ?? evt.data?.pending ?? 0} pending`;
       } else if (t === 'sync_started') {
         message = `Synchronization started (${evt.trigger ?? evt.data?.trigger ?? 'auto'})`;
       } else if (t === 'sync_completed') {
@@ -966,6 +966,16 @@
         control.value = value;
       }
     });
+    renderSettingsUploadMode();
+  }
+
+  function renderSettingsUploadMode() {
+    const usbSelected = authElement('setting-media_source').value === 'usb';
+    const mode = authElement('setting-upload_mode');
+    if (usbSelected) mode.value = 'preview';
+    else if (mode.disabled && !state.sourcesInfo.demo) mode.value = state.profile?.upload_mode || 'preview';
+    mode.disabled = Boolean(state.sourcesInfo.demo || usbSelected);
+    authElement('usbPreviewHint').hidden = !usbSelected;
   }
 
   function collectSettingsDraft() {
@@ -984,8 +994,9 @@
   }
 
   function settingsPatch() {
-    return Object.fromEntries(Object.entries(collectSettingsDraft())
-      .filter(([key, value]) => value !== state.settings.original[key]));
+    const draft = collectSettingsDraft();
+    return Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+      value !== state.settings.original[key] && !(key === 'upload_mode' && draft.media_source === 'usb')));
   }
 
   function checkSettingsDirty() {
@@ -1205,6 +1216,9 @@
         if (!state.status.ok || !state.sseConnected || activeBackupStates.has(state.systemState)) refreshStatus();
       }, 5000);
       setInterval(() => fetchSourcesStatus({ syncAuthState: true }), 30000);
+      setInterval(() => {
+        if (!document.hidden && state.sourcesInfo.media_source === 'usb') fetchSourcesStatus();
+      }, 2000);
     } catch {
       authElement('startupMessage').textContent = 'Could not load DayVault. Check that it is running and try again.';
       authElement('retryStartupBtn').hidden = false;
@@ -1352,17 +1366,32 @@
   let completingSetup = false;
   let setupSaveFailed = false;
 
+  function usbSetupReady(info) {
+    return !info.usb_checking && !info.usb_setup_error;
+  }
+
+  function usbConnectionMessage(info) {
+    if (info.usb_checking) return 'Checking USB setup…';
+    if (info.usb_setup_error) return info.usb_setup_error;
+    if (!info.usb_connected) return 'Connect your iPhone or camera via USB.';
+    return (info.usb_device || 'USB device') + ' connected. Unlock your iPhone and tap Trust if prompted.';
+  }
+
   function hasPhotoSource(info) {
-    return Boolean(info.icloud_authenticated || info.gphotos_authenticated);
+    return info.media_source === 'usb'
+      ? usbSetupReady(info)
+      : Boolean(info.icloud_authenticated || info.gphotos_authenticated);
   }
 
   function missingAccounts(info, selected = info.media_source) {
-    const required = selected === 'both' ? ['icloud', 'gphotos'] : [selected || 'icloud'];
+    const required = selected === 'both' ? ['icloud', 'gphotos'] : selected === 'usb' ? [] : [selected || 'icloud'];
     return [...required, 'telegram'].filter((key) => !info[providers[key].flag]);
   }
 
   function backupReady(info, selected) {
-    return state.accountsOnline && !info.demo && missingAccounts(info, selected).length === 0;
+    return state.accountsOnline && !info.demo
+      && missingAccounts(info, selected).length === 0
+      && ((selected || info.media_source) !== 'usb' || usbSetupReady(info));
   }
 
   function renderSourceChooser(info = state.sourcesInfo) {
@@ -1370,6 +1399,12 @@
     authElement('homeGreeting').textContent = name ? `Hi, ${name}` : '';
     authElement('setupPhotosHeading').textContent = `Hi ${name || 'there'}, where are your photos?`;
     authElement('setupToTelegramBtn').disabled = !hasPhotoSource(info);
+    const usbSelected = info.media_source === 'usb';
+    const selectUsb = authElement('selectUsbBtn');
+    selectUsb.disabled = Boolean(info.demo || usbSelected);
+    selectUsb.textContent = usbSelected ? 'USB Plug-In selected' : 'Use USB Plug-In';
+    authElement('usbAccountStatus').textContent = usbSelected
+      ? usbConnectionMessage(info) : 'Back up an iPhone or camera as Telegram previews.';
     for (const [key, provider] of Object.entries(providers)) {
       const connected = Boolean(info[provider.flag]);
       const status = authElement(`${key}AccountStatus`);
@@ -1410,6 +1445,7 @@
     const sync = state.status.sync || {};
     const active = activeBackupStates.has(state.systemState);
     const ready = backupReady(info);
+    const usbSelected = info.media_source === 'usb';
     const schedule = state.profile?.schedule;
     const enabled = Boolean(state.profile?.auto_sync_enabled && !state.profile.automation_paused && schedule !== 'disabled');
     const missing = missingAccounts(info);
@@ -1437,6 +1473,9 @@
     } else if (!state.status.ok || !state.accountsOnline) {
       title = 'Checking your backup connection';
       message = 'DayVault will check again when the connection returns.';
+    } else if (usbSelected && (!usbSetupReady(info) || !info.usb_connected || sync.auth_required === 'usb')) {
+      title = info.usb_setup_error ? 'USB setup needs attention' : 'Waiting for your USB device';
+      message = usbConnectionMessage(info);
     } else if (!ready) {
       const names = missing.map((key) => providers[key].name).join(' and ');
       title = setupPending ? 'Finish setting up your backup' : 'An account needs your attention';
@@ -1468,7 +1507,7 @@
     authElement('heroSubtitle').textContent = message;
     dom.syncNowLabel.textContent = action;
     const actionable = state.systemState === 'running' || (
-      ready && (!active || state.systemState === 'paused')
+      ready && (!usbSelected || info.usb_connected) && (!active || state.systemState === 'paused')
     );
     dom.syncNowBtn.disabled = state.syncActionPending || !state.status.ok || !actionable;
     authElement('cleanupStagingBtn').disabled = active || Boolean(info.demo);
@@ -1487,7 +1526,11 @@
     const autoStatus = authElement('autoBackupStatus');
     autoStatus.hidden = !enabled || !ready || active || !scheduler;
     if (!autoStatus.hidden) {
-      if (scheduler.last_action === 'environment_blocked') {
+      if (usbSelected && !info.usb_connected) {
+        autoStatus.textContent = 'Auto-Backup starts when you connect a USB device.';
+      } else if (scheduler.last_action === 'usb_retry_wait') {
+        autoStatus.textContent = 'Auto-Backup will retry USB access.';
+      } else if (scheduler.last_action === 'environment_blocked') {
         autoStatus.textContent = `Auto-Backup will retry. ${scheduler.last_skip_reason || ''}`;
       } else if (scheduler.next_run_at) {
         autoStatus.textContent = `Next automatic check: ${formatDateTime(scheduler.next_run_at)}`;
@@ -1643,6 +1686,19 @@
       }
     });
 
+    authElement('selectUsbBtn').addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const result = await apiJson(endpoints.settings, 'PATCH', { media_source: 'usb' });
+        state.profile = result.settings;
+        await fetchSourcesStatus();
+      } catch (error) {
+        showToast({ title: 'Could not select USB Plug-In', message: error.message, variant: 'error' });
+      } finally {
+        renderSourceChooser();
+      }
+    });
     authElement('setupToTelegramBtn').addEventListener('click', () => showSetupStep('Telegram'));
     authElement('setupBackBtn').addEventListener('click', () => showSetupStep('Photos'));
     authElement('finishSetupBtn').addEventListener('click', finishSetup);
@@ -1865,6 +1921,7 @@
 
     dom.settingsForm.addEventListener('input', (event) => {
       if (!event.target.matches('[data-setting-key]')) return;
+      if (event.target.id === 'setting-media_source') renderSettingsUploadMode();
       if (event.target.id === 'setting-schedule' && event.target.value === 'disabled') {
         authElement('setting-auto_sync_enabled').setAttribute('aria-checked', 'false');
       }
@@ -2294,8 +2351,9 @@
       tgDrawer.hidden = true;
       icDrawer.hidden = !icDrawer.hidden;
       if (icDrawer.hidden) return;
+      const focusAtOpen = document.activeElement;
       const snap = await refreshAuthState(icloudAuth);
-      if (icDrawer.hidden || icloudAuth.busy) return;
+      if (icDrawer.hidden || icloudAuth.busy || document.activeElement !== focusAtOpen) return;
       if (!snap) {
         setDrawerFeedback(authElement(icloudAuth.feedback), 'Could not load iCloud sign-in. Close this panel and try again.', 'error');
       } else if (snap.state === 'needs_2fa') {

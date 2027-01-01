@@ -222,7 +222,7 @@ def _auto_orient_preview_image(image_path: Path) -> Path:
     return image_path
 
 
-def _prepare_photo_preview(image_path: Path, dest_dir: Path) -> Path:
+def _prepare_photo_preview(image_path: Path, dest_dir: Path, *, require_jpeg: bool = False) -> Path:
     """
     Prepare an image for inline Telegram photo preview:
     1. Converts HEIC, DNG, TIFF, or RAW formats to JPEG via macOS `sips`.
@@ -238,11 +238,12 @@ def _prepare_photo_preview(image_path: Path, dest_dir: Path) -> Path:
     )
     working_path = image_path
     temp_sips: Optional[Path] = None
+    preview_path = dest_dir / f"{image_path.stem}_preview.jpg"
 
     try:
         if ext in (".heic", ".heif"):
+            temp_sips = preview_path
             working_path = _convert_heic_to_jpeg(image_path, dest_dir)
-            temp_sips = working_path
         elif needs_sips:
             sips_name = f"{image_path.stem}_sips.jpg"
             temp_sips = dest_dir / sips_name
@@ -267,31 +268,38 @@ def _prepare_photo_preview(image_path: Path, dest_dir: Path) -> Path:
                 orient = exif.get(274) if exif else None
                 is_mpo = (getattr(img, "format", None) == "MPO")
 
-                if orient in (2, 3, 4, 5, 6, 7, 8) or is_mpo or temp_sips:
-                    preview_name = f"{image_path.stem}_preview.jpg"
-                    out_path = dest_dir / preview_name
+                if require_jpeg or orient in (2, 3, 4, 5, 6, 7, 8) or is_mpo or temp_sips:
                     transposed = ImageOps.exif_transpose(img)
                     if transposed.mode not in ("RGB", "L"):
                         transposed = transposed.convert("RGB")
-                    transposed.save(out_path, format="JPEG", quality=95)
+                    if require_jpeg:
+                        transposed.thumbnail((2560, 2560))
+                    transposed.save(preview_path, format="JPEG", quality=95)
                     try:
-                        os.chmod(out_path, 0o600)
+                        os.chmod(preview_path, 0o600)
                     except OSError:
                         pass
 
-                    if temp_sips and temp_sips != out_path and temp_sips.exists():
+                    if temp_sips and temp_sips != preview_path and temp_sips.exists():
                         try:
                             temp_sips.unlink()
                         except OSError:
                             pass
-                    return out_path
+                    return preview_path
         except Exception as e:
+            if require_jpeg:
+                raise
             logger.warning("Could not auto-orient photo %s with Pillow: %s", image_path.name, e)
             if temp_sips and temp_sips.exists():
                 return temp_sips
 
         return image_path
     except Exception as e:
+        if require_jpeg:
+            preview_path.unlink(missing_ok=True)
+            if temp_sips and temp_sips != preview_path:
+                temp_sips.unlink(missing_ok=True)
+            raise RuntimeError("Could not prepare this image as a Telegram photo preview.") from e
         logger.warning("Failed to prepare photo preview for %s: %s", image_path.name, e)
         return image_path
 

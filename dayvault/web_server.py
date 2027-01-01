@@ -240,6 +240,10 @@ class WebApp:
         self._system_lock = threading.Lock()
         self._system_cache: Optional[Dict[str, Any]] = None
         self._system_cache_at = 0.0
+        self._usb_status_lock = threading.Lock()
+        self._usb_status: Dict[str, Any] = {"usb_connected": False, "usb_device": None}
+        self._usb_status_at = 0.0
+        self._usb_probe_running = False
         self._sse_lock = threading.Lock()
         self._sse_clients = 0
         self._gphotos_auth_lock = threading.Lock()
@@ -260,6 +264,35 @@ class WebApp:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def usb_status(self) -> Dict[str, Any]:
+        """Return the latest physical USB observation and refresh it off the request thread."""
+        with self._usb_status_lock:
+            if not self._usb_probe_running and time.monotonic() - self._usb_status_at >= 3:
+                self._usb_probe_running = True
+                threading.Thread(target=self._refresh_usb_status, daemon=True).start()
+            return {
+                **self._usb_status,
+                "usb_checking": self._usb_status_at == 0,
+            }
+
+    def _refresh_usb_status(self) -> None:
+        try:
+            manager = self.engine.get_usb_manager()
+            setup_error = manager.setup_issue()
+            try:
+                status = manager.probe()
+            except Exception as exc:
+                logger.debug("USB connection check failed: %s", sanitize_error(exc, 120))
+                status = {"usb_connected": False, "usb_device": None}
+            status["usb_setup_error"] = setup_error
+        except Exception as exc:
+            logger.debug("USB prerequisite check failed: %s", sanitize_error(exc, 120))
+            status = {"usb_connected": False, "usb_device": None}
+        with self._usb_status_lock:
+            self._usb_status = status
+            self._usb_status_at = time.monotonic()
+            self._usb_probe_running = False
+
     def run_coro(self, coro, timeout: float = 8.0):
         loop = self.loop
         if loop is None or not loop.is_running():
@@ -1477,7 +1510,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
         if not row:
             raise RequestError(404, "Asset not found.")
         exported = row.get("exported_path")
-        if not exported or exported in ("icloud_stream_transient", "gphotos_stream_transient"):
+        if not exported or exported in ("icloud_stream_transient", "gphotos_stream_transient", "usb_stream_transient"):
             return row, None
         path = Path(str(exported)).expanduser()
         if not path.is_absolute() or not path.exists():
@@ -1746,10 +1779,17 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _check_usb_setup(self, source: str) -> None:
+        get_usb_manager = getattr(self.app.engine, "get_usb_manager", None)
+        if source == "usb" and not self.app.demo and get_usb_manager is not None:
+            if issue := get_usb_manager().setup_issue():
+                raise RequestError(409, issue)
+
     def _update_auto_sync(self) -> None:
         body = self._read_json()
         mode = str(body.get("mode", "enabled")).lower()
         if mode == "enabled":
+            self._check_usb_setup(self.app.settings.get()["media_source"])
             patch = {"auto_sync_enabled": True, "automation_paused": False}
         elif mode == "paused":
             patch = {"auto_sync_enabled": True, "automation_paused": True}
@@ -1877,7 +1917,9 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
                 elif sources["gphotos_authenticated"]:
                     app.settings.record_photo_connection("gphotos", other_connected=False)
                 current = app.settings.get()
-            target_source = patch.get("media_source", current.get("media_source"))
+            target_source = patch.get("media_source", current["media_source"])
+            if patch.get("auto_sync_enabled") is True:
+                self._check_usb_setup(target_source)
             include_older = patch.get(
                 "gphotos_include_older", current.get("gphotos_include_older", False)
             )
@@ -1943,6 +1985,8 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             tg_ready = telegram_readiness()
             ic_ready = icloud_readiness()
 
+        usb = app.usb_status() if not app.demo and is_real_engine and settings.get("media_source") == "usb" else {}
+
         tg_auth_snap = app.telegram_auth.snapshot() if is_real_engine else {}
         ic_auth_snap = app.icloud_auth.snapshot() if is_real_engine else {}
         telegram_connected = bool(engine.get("telegram_connected", False)) or (
@@ -1995,6 +2039,7 @@ class DayVaultRequestHandler(BaseHTTPRequestHandler):
             "icloud_has_credentials": bool(ic_ready.get("has_credentials", False)),
             "gphotos_authenticated": connected["gphotos"],
             "gphotos_detail": gphotos.get("detail"),
+            **usb,
             "daemon_installed": bool(daemon_info.get("installed", False)),
             "daemon_running": bool(daemon_info.get("running", False)),
         }

@@ -20,6 +20,13 @@ from dayvault.sources.gphotos_source import (
     GooglePhotosSource,
 )
 from dayvault.sources.icloud_source import ICloudSource
+from dayvault.sources.usb_source import (
+    UsbDeviceLockedError,
+    UsbDeviceNotFoundError,
+    UsbError,
+    UsbPhotosManager,
+    UsbSource,
+)
 
 __all__ = [
     "GPHOTOS_AUTH_MESSAGE",
@@ -34,4 +41,9 @@ __all__ = [
     "SourceAuthError",
     "SourceCancelled",
     "SourceError",
+    "UsbDeviceLockedError",
+    "UsbDeviceNotFoundError",
+    "UsbError",
+    "UsbPhotosManager",
+    "UsbSource",
 ]

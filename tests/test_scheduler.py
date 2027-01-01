@@ -7,9 +7,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from dayvault.coordinator import USB_PLUG_IN_TRIGGER
 from dayvault.events import EventBus
 from dayvault.scheduler import (
     RETRY_SOON_SECONDS,
+    USB_POLL_SECONDS,
+    USB_RETRY_SECONDS,
     Scheduler,
     compute_next_run,
 )
@@ -113,6 +116,7 @@ class FakeCoordinator:
     def __init__(self):
         self.running = False
         self.starts = []
+        self.outcome = {}
 
     def is_running(self):
         return self.running
@@ -120,6 +124,9 @@ class FakeCoordinator:
     async def request_start(self, trigger="manual"):
         self.starts.append(trigger)
         return {"trigger": trigger}
+
+    def snapshot(self):
+        return self.outcome
 
 
 class FakeMonitor:
@@ -153,7 +160,7 @@ def events():
     return EventBus(history_size=100)
 
 
-def build_scheduler(tracker, settings, events, clock):
+def build_scheduler(tracker, settings, events, clock, usb_probe=None):
     coordinator = FakeCoordinator()
     monitor = FakeMonitor()
     scheduler = Scheduler(
@@ -163,6 +170,7 @@ def build_scheduler(tracker, settings, events, clock):
         events=events,
         monitor=monitor,
         now=lambda: clock[0],
+        usb_probe=usb_probe,
     )
     return scheduler, coordinator, monitor
 
@@ -242,6 +250,88 @@ async def test_tick_starts_due_session(tracker, settings, events):
     assert action == "started"
     assert coordinator.starts == ["scheduled"]
     assert scheduler.snapshot()["last_action"] == "started"
+
+
+async def test_usb_attachment_starts_before_schedule_without_repeating(tracker, settings, events):
+    clock = [datetime(2026, 11, 14, 12, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
+    record_past_session(tracker, clock[0] - timedelta(minutes=1))
+    settings.update({"media_source": "usb", "auto_sync_enabled": True})
+    attachment = [None]
+    scheduler, coordinator, _ = build_scheduler(
+        tracker, settings, events, clock, usb_probe=lambda: attachment[0],
+    )
+
+    assert await scheduler.tick() == "usb_disconnected"
+    assert scheduler._idle_delay() == USB_POLL_SECONDS
+    attachment[0] = 100
+    assert await scheduler.tick() == "started"
+    assert coordinator.starts == [USB_PLUG_IN_TRIGGER]
+    record_past_session(tracker, clock[0], trigger=USB_PLUG_IN_TRIGGER)
+    coordinator.outcome = {"trigger": USB_PLUG_IN_TRIGGER, "last_status": "completed"}
+    assert await scheduler.tick() == "waiting"
+
+    # A rapid replug has a new registry entry even if no poll saw a disconnect.
+    attachment[0] = 101
+    coordinator.running = True
+    assert await scheduler.tick() == "busy"
+    coordinator.running = False
+    assert await scheduler.tick() == "started"
+    assert coordinator.starts == [USB_PLUG_IN_TRIGGER, USB_PLUG_IN_TRIGGER]
+
+
+async def test_usb_attachment_waits_through_pause_offline_and_access_restriction(tracker, settings, events):
+    clock = [datetime(2026, 11, 14, 12, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
+    settings.update({"media_source": "usb", "auto_sync_enabled": True, "automation_paused": True})
+    scheduler, coordinator, monitor = build_scheduler(
+        tracker, settings, events, clock, usb_probe=lambda: 200,
+    )
+    assert await scheduler.tick() == "paused"
+    assert not coordinator.starts
+
+    settings.update({"automation_paused": False})
+    monitor.network = "offline"
+    assert await scheduler.tick() == "environment_blocked"
+    monitor.network = "online"
+    assert await scheduler.tick() == "usb_retry_wait"
+    clock[0] += timedelta(seconds=USB_RETRY_SECONDS)
+    assert await scheduler.tick() == "started"
+
+    coordinator.outcome = {
+        "trigger": USB_PLUG_IN_TRIGGER, "last_status": "failed", "auth_required": "usb",
+    }
+    assert await scheduler.tick() == "usb_retry_wait"
+    assert coordinator.starts == [USB_PLUG_IN_TRIGGER]
+    clock[0] += timedelta(seconds=USB_RETRY_SECONDS)
+    assert await scheduler.tick() == "started"
+    session_id = "cancelled-usb"
+    tracker.create_sync_session(session_id, USB_PLUG_IN_TRIGGER, "preview", "all", started_at=clock[0].isoformat())
+    tracker.finish_sync_session(session_id, "cancelled")
+    coordinator.outcome = {"trigger": USB_PLUG_IN_TRIGGER, "last_status": "cancelled"}
+    assert await scheduler.tick() == "waiting"
+    assert coordinator.starts == [USB_PLUG_IN_TRIGGER, USB_PLUG_IN_TRIGGER]
+
+
+async def test_usb_trigger_is_inactive_for_other_sources_and_respects_disabled_schedule(tracker, settings, events):
+    clock = [datetime(2026, 11, 14, 12, tzinfo=timezone.utc)]
+    settings = SettingsStore(settings.path, clock=lambda: clock[0].isoformat())
+    probes = []
+
+    def probe():
+        probes.append(300)
+        return 300
+
+    scheduler, coordinator, _ = build_scheduler(tracker, settings, events, clock, usb_probe=probe)
+    settings.update({"media_source": "usb", "auto_sync_enabled": False})
+    assert await scheduler.tick() == "disabled"
+    settings.update({"auto_sync_enabled": True, "schedule": "disabled"})
+    assert await scheduler.tick() == "disabled"
+    settings.update({"media_source": "icloud", "schedule": "hourly"})
+    record_past_session(tracker, clock[0])
+    assert await scheduler.tick() == "waiting"
+    assert not probes
+    assert not coordinator.starts
 
 
 @pytest.mark.asyncio
